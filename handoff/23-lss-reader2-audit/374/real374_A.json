@@ -1,0 +1,484 @@
+{
+ "guard": {
+  "phi": [
+   0.0,
+   -3.4516235237951136,
+   -6.089397763753022,
+   -8.36440100571651,
+   -9.5073414538832,
+   -10.734450274588138,
+   -12.332336740706307
+  ],
+  "phi_sd": [
+   0.0,
+   0.0035272525301305612,
+   0.00413344292838272,
+   0.0053961678334640455,
+   0.006349138407045735,
+   0.010052716612685022,
+   0.04745541262412094
+  ],
+  "joins": [
+   {
+    "delta": -3.4516235237951136,
+    "err": 0.0035272525301305612,
+    "err_counting": 0.0035272525301305612,
+    "order": 4,
+    "n_ext": 0,
+    "chi2_dof": 0.7768445217786513,
+    "p": 0.45985478607692676,
+    "flags": [
+     "order 4, 0 either side: the best fit of the ladder (chi2 p 0.46, chi2/dof 0.78; none reached p 0.7)"
+    ]
+   },
+   {
+    "delta": -2.6377742399579076,
+    "err": 0.0021549570833045996,
+    "err_counting": 0.0020117442707533657,
+    "order": 2,
+    "n_ext": 0,
+    "chi2_dof": 1.1474445421904753,
+    "p": 0.33263370371707335,
+    "flags": [
+     "order 2, 0 either side: the best fit of the ladder (chi2 p 0.33, chi2/dof 1.15; none reached p 0.7), error inflated \u00d71.07"
+    ]
+   },
+   {
+    "delta": -2.2750032419634896,
+    "err": 0.0034689013887274083,
+    "err_counting": 0.0027897467843419096,
+    "order": 5,
+    "n_ext": 1,
+    "chi2_dof": 1.5461596564300104,
+    "p": 0.17170923917138045,
+    "flags": [
+     "order 5, 1 either side: the best fit of the ladder (chi2 p 0.17, chi2/dof 1.55; none reached p 0.7), error inflated \u00d71.24"
+    ]
+   },
+   {
+    "delta": -1.14294044816669,
+    "err": 0.003345583839169361,
+    "err_counting": 0.003345583839169361,
+    "order": 2,
+    "n_ext": 0,
+    "chi2_dof": 0.8208110643963802,
+    "p": 0.584042510264141,
+    "flags": [
+     "order 2, 0 either side: the best fit of the ladder (chi2 p 0.58, chi2/dof 0.82; none reached p 0.7)"
+    ]
+   },
+   {
+    "delta": -1.2271088207049352,
+    "err": 0.007793943339743378,
+    "err_counting": 0.007793943339743378,
+    "order": 6,
+    "n_ext": 2,
+    "chi2_dof": 0.9462147476541777,
+    "p": 0.4602930891897825,
+    "flags": [
+     "order 6, 2 either side: the best fit of the ladder (chi2 p 0.46, chi2/dof 0.95; none reached p 0.7)"
+    ]
+   },
+   {
+    "delta": -1.5978864661181709,
+    "err": 0.04637843330720243,
+    "err_counting": 0.03190712894033594,
+    "order": 6,
+    "n_ext": 2,
+    "chi2_dof": 2.1127917524414324,
+    "p": 0.0607446122708093,
+    "flags": [
+     "order 6, 2 either side: the best fit of the ladder (chi2 p 0.06, chi2/dof 2.11; none reached p 0.7), error inflated \u00d71.45"
+    ]
+   }
+  ]
+ },
+ "ma": {
+  "phi": [
+   0.0,
+   -3.4516235237951136,
+   -6.089397763753022,
+   -8.36440100571651,
+   -9.5073414538832,
+   -10.734450274588138,
+   -12.332336740706307
+  ],
+  "phi_sd": [
+   0.0,
+   0.0035272525301305612,
+   0.00413344292838272,
+   0.0053961678334640455,
+   0.006349138407045735,
+   0.010052716612685022,
+   0.04745541262412094
+  ],
+  "joins": [
+   {
+    "delta": -3.4516235237951136,
+    "err": 0.0035272525301305612,
+    "err_counting": 0.0035272525301305612,
+    "order": 4,
+    "n_ext": 0,
+    "chi2_dof": 0.7768445217786513,
+    "p": 0.45985478607692676,
+    "flags": [
+     "order 4, 0 either side: the best fit of the ladder (chi2 p 0.46, chi2/dof 0.78; none reached p 0.7)"
+    ]
+   },
+   {
+    "delta": -2.6377742399579076,
+    "err": 0.0021549570833045996,
+    "err_counting": 0.0020117442707533657,
+    "order": 2,
+    "n_ext": 0,
+    "chi2_dof": 1.1474445421904753,
+    "p": 0.33263370371707335,
+    "flags": [
+     "order 2, 0 either side: the best fit of the ladder (chi2 p 0.33, chi2/dof 1.15; none reached p 0.7), error inflated \u00d71.07"
+    ]
+   },
+   {
+    "delta": -2.2750032419634896,
+    "err": 0.0034689013887274083,
+    "err_counting": 0.0027897467843419096,
+    "order": 5,
+    "n_ext": 1,
+    "chi2_dof": 1.5461596564300104,
+    "p": 0.17170923917138045,
+    "flags": [
+     "order 5, 1 either side: the best fit of the ladder (chi2 p 0.17, chi2/dof 1.55; none reached p 0.7), error inflated \u00d71.24"
+    ]
+   },
+   {
+    "delta": -1.14294044816669,
+    "err": 0.003345583839169361,
+    "err_counting": 0.003345583839169361,
+    "order": 2,
+    "n_ext": 0,
+    "chi2_dof": 0.8208110643963802,
+    "p": 0.584042510264141,
+    "flags": [
+     "order 2, 0 either side: the best fit of the ladder (chi2 p 0.58, chi2/dof 0.82; none reached p 0.7)"
+    ]
+   },
+   {
+    "delta": -1.2271088207049352,
+    "err": 0.007793943339743378,
+    "err_counting": 0.007793943339743378,
+    "order": 6,
+    "n_ext": 2,
+    "chi2_dof": 0.9462147476541777,
+    "p": 0.4602930891897825,
+    "flags": [
+     "order 6, 2 either side: the best fit of the ladder (chi2 p 0.46, chi2/dof 0.95; none reached p 0.7)"
+    ]
+   },
+   {
+    "delta": -1.5978864661181709,
+    "err": 0.04637843330720243,
+    "err_counting": 0.03190712894033594,
+    "order": 6,
+    "n_ext": 2,
+    "chi2_dof": 2.1127917524414324,
+    "p": 0.0607446122708093,
+    "flags": [
+     "order 6, 2 either side: the best fit of the ladder (chi2 p 0.06, chi2/dof 2.11; none reached p 0.7), error inflated \u00d71.45"
+    ]
+   }
+  ]
+ },
+ "ma2": {
+  "phi": [
+   0.0,
+   -3.4554517714317314,
+   -6.09487800725345,
+   -8.370254710428325,
+   -9.514491178151811,
+   -10.743456031253361,
+   -12.341730716394121
+  ],
+  "phi_sd": [
+   0.0,
+   0.003119078714228416,
+   0.0037891337334963553,
+   0.0052537504146994325,
+   0.006168823289776516,
+   0.010019484061932432,
+   0.05017267573996518
+  ],
+  "joins": [
+   {
+    "delta": -3.4554517714317314,
+    "err": 0.003119078714228416,
+    "err_counting": 0.0026456350049221308,
+    "order": 5,
+    "n_ext": 2,
+    "chi2_dof": 1.2600627901106962,
+    "p": 0.2780839603324344,
+    "flags": [
+     "AIC average of 4 orders at 2 either side"
+    ]
+   },
+   {
+    "delta": -2.6394262358217184,
+    "err": 0.002151483772833818,
+    "err_counting": 0.001799849924749849,
+    "order": 4,
+    "n_ext": 2,
+    "chi2_dof": 1.3225421811928226,
+    "p": 0.2346735464189653,
+    "flags": [
+     "AIC average of 4 orders at 2 either side"
+    ]
+   },
+   {
+    "delta": -2.275376703174876,
+    "err": 0.003639280007039089,
+    "err_counting": 0.0028091726553197784,
+    "order": 7,
+    "n_ext": 2,
+    "chi2_dof": 1.5500085691239756,
+    "p": 0.17055993970821653,
+    "flags": [
+     "AIC average of 4 orders at 2 either side"
+    ]
+   },
+   {
+    "delta": -1.1442364677234864,
+    "err": 0.0032330306773265703,
+    "err_counting": 0.003203174631310463,
+    "order": 5,
+    "n_ext": 2,
+    "chi2_dof": 0.9729941594580728,
+    "p": 0.4600059715486283,
+    "flags": [
+     "AIC average of 4 orders at 2 either side"
+    ]
+   },
+   {
+    "delta": -1.2289648531015482,
+    "err": 0.007895294806834565,
+    "err_counting": 0.007777759764964368,
+    "order": 4,
+    "n_ext": 2,
+    "chi2_dof": 0.9849198293749369,
+    "p": 0.4453427202536797,
+    "flags": [
+     "AIC average of 4 orders at 2 either side"
+    ]
+   },
+   {
+    "delta": -1.5982746851407608,
+    "err": 0.04916205172732697,
+    "err_counting": 0.03271645001241945,
+    "order": 6,
+    "n_ext": 2,
+    "chi2_dof": 2.1127917524414324,
+    "p": 0.0607446122708093,
+    "flags": [
+     "AIC average of 2 orders at 2 either side"
+    ]
+   }
+  ]
+ },
+ "boot2": {
+  "phi": [
+   0.0,
+   -3.4516235237951136,
+   -6.089397763753022,
+   -8.36440100571651,
+   -9.5073414538832,
+   -10.734450274588138,
+   -12.332336740706307
+  ],
+  "phi_sd": [
+   0.0,
+   0.0030784581377796293,
+   0.004552488975646145,
+   0.005952220029147144,
+   0.00707703672588632,
+   0.011705858652505154,
+   0.05512787034745346
+  ],
+  "joins": [
+   {
+    "delta": -3.4516235237951136,
+    "err": 0.0030784581377796293,
+    "err_counting": 0.0035272525301305612,
+    "order": 4,
+    "n_ext": 0,
+    "chi2_dof": 0.7768445217786513,
+    "p": 0.45985478607692676,
+    "flags": [
+     "order 4, 0 either side: the best fit of the ladder (chi2 p 0.46, chi2/dof 0.78; none reached p 0.7)",
+     "error from a 400-draw bootstrap of the guard"
+    ]
+   },
+   {
+    "delta": -2.6377742399579076,
+    "err": 0.003353841285349989,
+    "err_counting": 0.0020117442707533657,
+    "order": 2,
+    "n_ext": 0,
+    "chi2_dof": 1.1474445421904753,
+    "p": 0.33263370371707335,
+    "flags": [
+     "order 2, 0 either side: the best fit of the ladder (chi2 p 0.33, chi2/dof 1.15; none reached p 0.7), error inflated \u00d71.07",
+     "error from a 400-draw bootstrap of the guard"
+    ]
+   },
+   {
+    "delta": -2.2750032419634896,
+    "err": 0.0038345491784564116,
+    "err_counting": 0.0027897467843419096,
+    "order": 5,
+    "n_ext": 1,
+    "chi2_dof": 1.5461596564300104,
+    "p": 0.17170923917138045,
+    "flags": [
+     "order 5, 1 either side: the best fit of the ladder (chi2 p 0.17, chi2/dof 1.55; none reached p 0.7), error inflated \u00d71.24",
+     "error from a 400-draw bootstrap of the guard"
+    ]
+   },
+   {
+    "delta": -1.14294044816669,
+    "err": 0.003828253589322856,
+    "err_counting": 0.003345583839169361,
+    "order": 2,
+    "n_ext": 0,
+    "chi2_dof": 0.8208110643963802,
+    "p": 0.584042510264141,
+    "flags": [
+     "order 2, 0 either side: the best fit of the ladder (chi2 p 0.58, chi2/dof 0.82; none reached p 0.7)",
+     "error from a 400-draw bootstrap of the guard"
+    ]
+   },
+   {
+    "delta": -1.2271088207049352,
+    "err": 0.0093243057635883,
+    "err_counting": 0.007793943339743378,
+    "order": 6,
+    "n_ext": 2,
+    "chi2_dof": 0.9462147476541777,
+    "p": 0.4602930891897825,
+    "flags": [
+     "order 6, 2 either side: the best fit of the ladder (chi2 p 0.46, chi2/dof 0.95; none reached p 0.7)",
+     "error from a 400-draw bootstrap of the guard"
+    ]
+   },
+   {
+    "delta": -1.5978864661181709,
+    "err": 0.05387072453803836,
+    "err_counting": 0.03190712894033594,
+    "order": 6,
+    "n_ext": 2,
+    "chi2_dof": 2.1127917524414324,
+    "p": 0.0607446122708093,
+    "flags": [
+     "order 6, 2 either side: the best fit of the ladder (chi2 p 0.06, chi2/dof 2.11; none reached p 0.7), error inflated \u00d71.45",
+     "error from a 400-draw bootstrap of the guard"
+    ]
+   }
+  ]
+ },
+ "boot2n": {
+  "phi": [
+   0.0,
+   -3.4516235237951136,
+   -6.089397763753022,
+   -8.36440100571651,
+   -9.5073414538832,
+   -10.734450274588138,
+   -12.332336740706307
+  ],
+  "phi_sd": [
+   0.0,
+   0.0030784581377796293,
+   0.00439087417004519,
+   0.005365597781689857,
+   0.006591294645139029,
+   0.011418749628217812,
+   0.038780819635787965
+  ],
+  "joins": [
+   {
+    "delta": -3.4516235237951136,
+    "err": 0.0030784581377796293,
+    "err_counting": 0.0035272525301305612,
+    "order": 4,
+    "n_ext": 0,
+    "chi2_dof": 0.7768445217786513,
+    "p": 0.45985478607692676,
+    "flags": [
+     "order 4, 0 either side: the best fit of the ladder (chi2 p 0.46, chi2/dof 0.78; none reached p 0.7)",
+     "error from a 400-draw bootstrap of the guard"
+    ]
+   },
+   {
+    "delta": -2.6377742399579076,
+    "err": 0.003130953763808788,
+    "err_counting": 0.0020117442707533657,
+    "order": 2,
+    "n_ext": 0,
+    "chi2_dof": 1.1474445421904753,
+    "p": 0.33263370371707335,
+    "flags": [
+     "order 2, 0 either side: the best fit of the ladder (chi2 p 0.33, chi2/dof 1.15; none reached p 0.7), error inflated \u00d71.07",
+     "error from a 400-draw bootstrap of the guard"
+    ]
+   },
+   {
+    "delta": -2.2750032419634896,
+    "err": 0.0030838066699624784,
+    "err_counting": 0.0027897467843419096,
+    "order": 5,
+    "n_ext": 1,
+    "chi2_dof": 1.5461596564300104,
+    "p": 0.17170923917138045,
+    "flags": [
+     "order 5, 1 either side: the best fit of the ladder (chi2 p 0.17, chi2/dof 1.55; none reached p 0.7), error inflated \u00d71.24",
+     "error from a 400-draw bootstrap of the guard"
+    ]
+   },
+   {
+    "delta": -1.14294044816669,
+    "err": 0.003828253589322856,
+    "err_counting": 0.003345583839169361,
+    "order": 2,
+    "n_ext": 0,
+    "chi2_dof": 0.8208110643963802,
+    "p": 0.584042510264141,
+    "flags": [
+     "order 2, 0 either side: the best fit of the ladder (chi2 p 0.58, chi2/dof 0.82; none reached p 0.7)",
+     "error from a 400-draw bootstrap of the guard"
+    ]
+   },
+   {
+    "delta": -1.2271088207049352,
+    "err": 0.0093243057635883,
+    "err_counting": 0.007793943339743378,
+    "order": 6,
+    "n_ext": 2,
+    "chi2_dof": 0.9462147476541777,
+    "p": 0.4602930891897825,
+    "flags": [
+     "order 6, 2 either side: the best fit of the ladder (chi2 p 0.46, chi2/dof 0.95; none reached p 0.7)",
+     "error from a 400-draw bootstrap of the guard"
+    ]
+   },
+   {
+    "delta": -1.5978864661181709,
+    "err": 0.03706162609157338,
+    "err_counting": 0.03190712894033594,
+    "order": 6,
+    "n_ext": 2,
+    "chi2_dof": 2.1127917524414324,
+    "p": 0.0607446122708093,
+    "flags": [
+     "order 6, 2 either side: the best fit of the ladder (chi2 p 0.06, chi2/dof 2.11; none reached p 0.7), error inflated \u00d71.45",
+     "error from a 400-draw bootstrap of the guard"
+    ]
+   }
+  ]
+ }
+}
