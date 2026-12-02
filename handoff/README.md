@@ -119,6 +119,7 @@ recommendation.
 | 20 | `20-spec-ws2-reporting.md` | design spec (approved 2026-11-11, amended the same day for the exact likelihood) for roadmap WS2: the per-dataset χ² and −2 ln L split under covariance (sequential vs marginal), the exact model-mode likelihood, calibrated comparison, end-of-fit diagnostics, LOO; implemented (4347d9d..02abcf5) | `joint_fit_stats.py` (new), `Joint_Fit_Routines.py` |
 | 21 | `21-plan-ws2-reporting.md` | task-by-task implementation plan for doc 20 (10 tasks, tests Q/P/K/M/R/D/I/F/L); implemented (4347d9d..02abcf5) | `joint_fit_stats.py` (new), `Joint_Fit_Routines.py`, `joint_fit_io.py`, `joint_fit_spec.py` |
 | 22 | `22-gixos.md` | the upstream GIXOS model (`origin/main` `681f84c`) brought in: why a file checkout, the one-line `filepaths` fix, joint/cov/mask validation, gotchas | `Functions/GIXOS/GIXOS.py`, `validate_gixos.py` |
+| 23 | `23-spec-lss-reader2-error-audit.md` | audit (2026-12-02) of LSS_Reader2 `04b4a1d`'s reflectivity error propagation against the covariance contract (doc 19): Monte Carlo verification, the issues filed there (Dave-J-W/LSS_Reader2#372–#380), and the XModJointFit-side work | `handoff/23-lss-reader2-audit/` (scripts, read-only against an LSS_Reader2 clone) |
 | 15 | `15-plan-ws0-test-safety-net.md` | task-by-task plan for roadmap WS0: shared `check()`, runner, synthetic GLS regression, baseline | `tests/` |
 
 Two research write-ups that `05-xpr-julia.md` summarises — `STAGE2_SEEDING_PLAN.md` and
