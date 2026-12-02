@@ -719,7 +719,8 @@ re-review found no new Critical or Important issues. Remaining minors from it: c
   does not pin index-before-data ordering; windows compared as exact floats; `rescale` dict not
   type-guarded; `_jitter_of` on unsymmetrised C; model_blocks substitution notes dropped in the
   snapshot; `worst_dataset` is the largest |d_i|; unweighted IC adds the prior to RSS;
-  `joint_fit_stats.py` has mixed CRLF/LF line endings; R2 +-15% band is seed-picked; `_rescale_rows`
+  (`joint_fit_stats.py` mixed CRLF/LF line endings: checked 2026-12-02, not so; the index is all LF
+and the working copy all CRLF via `core.autocrlf`); R2 +-15% band is seed-picked; `_rescale_rows`
   recomputed per residual call; tension and Fisher tables truncate names to 12 characters; C is
   rebuilt several times per pass in uncached paths; uses private `cc._loading/_same_term`; LOO
   window rebuilt from x[imin]/x[imax] assumes sorted x, `fit_kws` not recorded per LOO row, no
