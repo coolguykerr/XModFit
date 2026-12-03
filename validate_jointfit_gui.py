@@ -425,12 +425,25 @@ def section_io5(xmodfit):
         w.dataset_fits[names[1]]._xmod_xexpr = logx
         cols = list(w.dlg_data[names[0]]['data'].columns)
         p = os.path.join(tmp, "io5.jpar")
+        _sp = w.jointFitPanel.spec
+        _before = [e.model.__dict__.get('_xmod_xexpr', 'unset') for e in _sp.datasets]
         reset()
         w.saveJointFit(fname=p)
         txt = open(p).read()
-        check('IO5 same text as jpar_text',
-              txt == jio.jpar_text(w.jointFitPanel.spec, w._joint_settings(),
-                                   base_dir=os.path.dirname(p)))
+        check('IO5 save leaves the live models x expression as it was',
+              [e.model.__dict__.get('_xmod_xexpr', 'unset') for e in _sp.datasets]
+              == _before, _before)
+        # the save sets each model's x expression for the write only; do the same here
+        for e in _sp.datasets:
+            e.model._xmod_xexpr = (getattr(w.dataset_fits.get(e.name), '_xmod_xexpr', None)
+                                   or w.xLineEdit.text())
+        _expect = jio.jpar_text(_sp, w._joint_settings(), base_dir=os.path.dirname(p))
+        for e, b in zip(_sp.datasets, _before):
+            if b == 'unset':
+                e.model.__dict__.pop('_xmod_xexpr', None)
+            else:
+                e.model._xmod_xexpr = b
+        check('IO5 same text as jpar_text', txt == _expect)
         check('IO5 full-precision window', '0.0123456789' in txt)
         check('IO5 rescale written', '#RescaleErrors: per_dataset' in txt)
         check('IO5 columns written', '#Columns=x:' in txt)
@@ -477,15 +490,42 @@ def section_io5(xmodfit):
         check('IO5 no file prompt when every file exists', not FILE_PROMPTS)
 
         # declined (No): only the loaded dataset is associated; nothing is read
-        # from disk behind the user's back
+        # from disk or built for the declined one (it is unreadable here, and its
+        # block carries a saved value the model lacks)
         pc = os.path.join(tmp, "io5_other.txt")      # two files: addData shows no dialog
         shutil.copy(pa, pc)
+        lines = txt.splitlines()
+        i_b = lines.index('#Dataset: io5_b.txt')
+        i_s = lines.index('#Single fitting parameters:', i_b)
+        lines.insert(i_s + 2, 'zzb\t1\t0\t-inf\tinf\tNone\t0.1')
+        pno = os.path.join(tmp, "io5_no.jpar")
+        open(pno, 'w').write('\n'.join(lines) + '\n')
+        good_b = open(pb).read()
+        open(pb, 'w').write('this is not a data file\n')
         w3 = xmodfit.XModFit()
         w3.addData(fnames=[pa, pc])
         reset()
+        _orig_sfj, _got = jio.spec_from_jpar, []
+        def _spy(*a, **k):
+            r = _orig_sfj(*a, **k)
+            _got.append(r)
+            return r
+        jio.spec_from_jpar = _spy
         _MB.answer[0] = _SB.No
-        w3.loadJointFit(fname=p)
-        _MB.answer[0] = _SB.Yes
+        try:
+            w3.loadJointFit(fname=pno)
+        finally:
+            jio.spec_from_jpar = _orig_sfj
+            _MB.answer[0] = _SB.Yes
+            open(pb, 'w').write(good_b)
+        _rep = _got[0][3] if _got else None
+        check('IO5 No: nothing read from disk, no build note for the declined dataset',
+              _rep is not None and not _rep.loaded_from_disk
+              and not any('zzb' in n for n in _rep.notes)
+              and 'zzb' not in info_text() and 'could not read' not in info_text(),
+              (None if _rep is None else (_rep.loaded_from_disk, _rep.notes), info_text()))
+        check('IO5 No: the unreadable declined file is listed as not loaded',
+              'Skipped (not loaded in the Data list):\n  io5_b.txt' in info_text(), info_text())
         s3 = w3.jointFitPanel.spec
         check('IO5 No: only the loaded dataset is associated',
               len(s3.datasets) == 1 and s3.dataset_names[0] in w3.data
@@ -509,7 +549,29 @@ def section_io5(xmodfit):
               and any('io5_b_renamed' in n for n in s4.dataset_names), s4.dataset_names)
         check('IO5 moved file: compiled', getattr(w4, 'jointFit', None) is not None
               and len(w4.jointFit.objectives) == 2)
+        # the moved-file prompt cancelled: listed as not found, the other still loads
+        w6 = xmodfit.XModFit()
+        w6.addData(fnames=[pa, pc])
+        reset()
+        w6.loadJointFit(fname=p)
+        check('IO5 cancelled prompt: "Could NOT be found", one dataset associated',
+              len(FILE_PROMPTS) == 1 and 'Could NOT be found' in info_text()
+              and 'io5_b.txt' in info_text().split('Could NOT be found')[1]
+              and len(w6.jointFitPanel.spec.datasets) == 1, info_text())
         shutil.move(moved, pb)
+
+        # a covariance sidecar shared by two datasets and missing: asked about once
+        lines = txt.splitlines()
+        for i in [k for k, l in enumerate(lines) if l.startswith('#FitRange=')][::-1]:
+            lines.insert(i + 1, '#Cov: gone.cov')
+        pcov = os.path.join(tmp, "io5_cov.jpar")
+        open(pcov, 'w').write('\n'.join(lines) + '\n')
+        w7 = xmodfit.XModFit()
+        w7.addData(fnames=[pa, pb])
+        reset()
+        w7.loadJointFit(fname=pcov)
+        check('IO5 a shared missing sidecar is asked about once',
+              len(FILE_PROMPTS) == 1 and 'gone.cov' in str(FILE_PROMPTS[0]), FILE_PROMPTS)
 
         # a model that cannot be built, and a saved value the model lacks
         bad = os.path.join(tmp, "io5_bad.jpar")

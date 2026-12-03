@@ -499,6 +499,10 @@ class JointSettings:
     rescale_errors: str | None = None
 
 
+# the LoadReport.skipped reason of spec_from_jpar(read_unmatched=False)
+NOT_IN_HOST = 'not loaded in the Data list'
+
+
 @dataclass
 class LoadReport:
     """What ``spec_from_jpar`` did with each dataset block (paths as resolved)."""
@@ -823,7 +827,8 @@ def _next_number(data):
     return (max(nums) + 1) if nums else 0
 
 
-def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedded=None):
+def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedded=None,
+                   read_unmatched=True):
     """Rebuild a ``JointFitSpec`` from ``.jpar`` text, without the GUI (what
     ``xmodfit.loadJointFit`` does, minus the dialogs).
 
@@ -843,7 +848,12 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
     None``. ``classes`` is passed to ``build_model``. ``embedded`` is
     ``{label: {'x','y','yerr','cov','mask'}}`` for ``#Embedded*`` blocks, keyed by
     the block's ``#Dataset:`` label (``block['path']``). Notes from ``build_model``
-    (saved values that could not be applied) go to ``report.notes``."""
+    (saved values that could not be applied) go to ``report.notes``.
+
+    ``read_unmatched=False`` is for a host that loads files itself (the GUI): a
+    block whose file is not in ``data`` (after ``resolve`` for a missing one) is
+    put in ``report.skipped`` as 'not loaded in the Data list' before its model is
+    built, and nothing is read from disk for it."""
     import joint_data_io as jdio
     from joint_fit_spec import JointFitSpec
 
@@ -899,6 +909,9 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
                 # a file the host has already loaded from its new place keeps the
                 # host's key (the GUI loads a moved file before calling this)
                 host_key = loaded_key_for_path(data, path) if data else None
+                if host_key is None and not read_unmatched:
+                    report.skipped.append((path, NOT_IN_HOST))
+                    continue
         try:
             model = build_model(b, classes=classes, base_dir=base_dir,
                                 notes=report.notes)

@@ -7681,10 +7681,12 @@ class XModFit(QWidget):
         if os.path.splitext(fname)[1] == '':
             fname += '.jpar'
         main_limits = {}            # main-window limits stand in for unset per-dataset ones
+        prev_x = {}                 # the dataset's x expression stands in for the write only
         for e in spec.datasets:
             if e.model is None:
                 continue
             src = self.dataset_fits.get(e.name)
+            prev_x[e.name] = e.model.__dict__.get('_xmod_xexpr', prev_x)
             e.model._xmod_xexpr = getattr(src, '_xmod_xexpr', None) or self.xLineEdit.text()
             cols = self._joint_columns_of(e.name)
             if cols is not None:
@@ -7706,6 +7708,11 @@ class XModFit(QWidget):
             for e in spec.datasets:
                 if e.name in main_limits:
                     e.limits = main_limits[e.name]
+                if e.name in prev_x:
+                    if prev_x[e.name] is prev_x:        # it had none
+                        e.model.__dict__.pop('_xmod_xexpr', None)
+                    else:
+                        e.model._xmod_xexpr = prev_x[e.name]
         QMessageBox.information(self, 'Joint fit', 'Saved joint fit to\n%s' % fname)
 
     def _ask_moved_file(self, path):
@@ -7767,27 +7774,25 @@ class XModFit(QWidget):
             else:
                 declined = True
 
+        asked = {}
+
         def _resolve(p):            # data files were settled above; sidecars are asked for
             if p in moved:
                 return moved[p]
             if declined or p in not_found or p in unloaded:
                 return None
-            return self._ask_moved_file(p)
+            if p not in asked:      # once per path (several datasets may share a sidecar)
+                asked[p] = self._ask_moved_file(p)
+            return asked[p]
         try:
+            # only datasets in the Data list join the fit: nothing else is read or built
             spec, settings, _data, report = jio.spec_from_jpar(
-                text, base, data=self.data, resolve=_resolve)
+                text, base, data=self.data, resolve=_resolve, read_unmatched=False)
         except Exception:
             QMessageBox.warning(self, 'Joint fit', 'Could not load joint fit:\n'
                                 + traceback.format_exc())
             return
-        # only datasets in the Data list join the fit (spec_from_jpar would read the
-        # others from disk; the user declined that or the load failed)
-        skipped = [(p, 'not loaded in the Data list') for p in report.not_found
-                   if p not in not_found]
-        for e in list(spec.datasets):
-            if e.name not in self.data:
-                skipped.append((e.name.split('<>', 1)[-1], 'not loaded in the Data list'))
-                spec.remove_dataset(e.name)
+        skipped = [(p, jio.NOT_IN_HOST) for p in report.not_found if p not in not_found]
         for path, reason in report.skipped:
             skipped.append((path, ('model build failed: ' + reason)
                             if 'could not be built' in reason else reason))
@@ -7821,8 +7826,8 @@ class XModFit(QWidget):
         if not_found:
             msg += ('\n\nCould NOT be found on disk (skipped):\n'
                     + '\n'.join('  ' + p for p in not_found))
-        unl = [p for p, r in skipped if r == 'not loaded in the Data list']
-        other = [(p, r) for p, r in skipped if r != 'not loaded in the Data list']
+        unl = [p for p, r in skipped if r == jio.NOT_IN_HOST]
+        other = [(p, r) for p, r in skipped if r != jio.NOT_IN_HOST]
         if unl:
             msg += ('\n\nSkipped (not loaded in the Data list):\n'
                     + '\n'.join('  ' + os.path.basename(p) for p in unl))
