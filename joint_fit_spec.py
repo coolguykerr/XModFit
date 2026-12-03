@@ -610,11 +610,12 @@ def _cov_file(cov, data_path):
     return src, raw, None
 
 
-def _file_curves(path):
-    """``(x, y, yerr, frame)`` of ``path``'s first curve, or None when unreadable."""
+def _file_curves(path, columns=None):
+    """``(x, y, yerr, frame)`` of ``path``'s first curve (from ``columns`` when given),
+    or None when unreadable."""
     import joint_data_io as jdio
     try:
-        curves, frame, _meta = jdio.read_data_file(path)
+        curves, frame, _meta = jdio.read_data_file(path, columns=columns)
     except (OSError, ValueError, KeyError):
         return None
     d = next(iter(curves.values()))
@@ -703,7 +704,12 @@ def spec_from_jointfit(jf, sources=None, settings=None):
     * ``notes`` -- what could not be kept as it was (a file that no longer holds
       the data, a stale limit text, an index window, ...).
 
-    ``sources`` is ``{objective name: path}`` or ``{name: (path, limit_text)}``.
+    ``sources`` is ``{objective name: path}``, ``{name: (path, limit_text)}`` or
+    ``{name: {'path': str, 'limits': str | None, 'columns': dict | None, 'xrange':
+    str | None}}`` (WS3 T13, the GUI's form; every key optional). ``columns`` (the
+    ``{'x', 'y', 'yerr'}`` column names the data was read from) is used to read the file
+    back and becomes the entry's ``columns`` (``#Columns=``); ``xrange`` (the model
+    x-grid expression) is set as ``_xmod_xexpr`` on the copied model (``#Xrange=``).
     The data source is ``sources[name]``, else the path part of the name (a GUI
     ``'<n><>'`` prefix stripped), accepted only when ``read_data_file`` reproduces the
     objective's ``x``, ``y`` and ``yerr`` exactly; otherwise the data is embedded. A
@@ -744,7 +750,12 @@ def spec_from_jointfit(jf, sources=None, settings=None):
         cov, mask = o.get('cov'), o.get('mask')
         legacy = bool(o.get('legacy_y'))
         src, limit_text = sources.get(name), None
-        if isinstance(src, (tuple, list)):
+        columns = xrange_expr = None
+        if isinstance(src, dict):
+            src, limit_text, columns, xrange_expr = (
+                src.get('path'), src.get('limits'), src.get('columns'), src.get('xrange'))
+            columns = dict(columns) if columns else None
+        elif isinstance(src, (tuple, list)):
             src, limit_text = (tuple(src) + (None,))[:2]
         cand = src if src is not None else jio._path_part(name)
         path = _norm_path(cand) if cand and os.path.isfile(cand) else None
@@ -758,7 +769,7 @@ def spec_from_jointfit(jf, sources=None, settings=None):
                 notes.append('%s: %s; the covariance is embedded' % (name, why))
         frame = None
         if path is not None:
-            got = _file_curves(path)
+            got = _file_curves(path, columns)
             if legacy:
                 ok = got is not None and cov_path is not None and _arrays_equal(got[0], x)
             else:
@@ -809,8 +820,12 @@ def spec_from_jointfit(jf, sources=None, settings=None):
 
         model = models[idx]
         model.x = x
+        if xrange_expr:
+            model._xmod_xexpr = str(xrange_expr)     # on the copy only (jpar_text's #Xrange=)
         e = spec.add_dataset(ename, model=model, cov_path=cov_path, raw_path=raw_path)
         e.model_class = type(model)
+        if path is not None and columns:
+            e.columns = columns
         imin, imax = int(o['imin']), int(o['imax'])
         e.fit_xmin, e.fit_xmax = float(x[imin]), float(x[imax])
         with contextlib.redirect_stdout(io.StringIO()):     # it prints when clamped

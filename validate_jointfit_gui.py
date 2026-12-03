@@ -107,6 +107,9 @@ def main():
     w.run_joint_fit()
     jf = w.jointFit
     check("jointFit persisted with 2 objectives", jf is not None and len(jf.objectives) == 2)
+    check("no library open: the GUI fit has no library, parent or sources (G1)",
+          getattr(jf, 'library', 1) is None and getattr(jf, 'library_parent', 1) is None
+          and getattr(jf, 'library_sources', 1) is None)
     check("per-dataset objective models are independent",
           jf.objectives[0]["func"] is not jf.objectives[1]["func"])
 
@@ -361,6 +364,7 @@ def main():
     check("fitCallback is JointFit-safe (progress works for joint fits)", _jc and len(w.fitData) == 1)
 
     section_io5(xmodfit)
+    section_g1(xmodfit)
     return finish()
 
 
@@ -606,6 +610,360 @@ def section_io5(xmodfit):
               w._loaded_key_for_path(pa) == jio.loaded_key_for_path(w.data, pa) == names[0])
     finally:
         xmodfit.QMessageBox = saved_mb
+
+
+def section_g1(xmodfit):
+    """G1 (WS3 T13): the File > Fit library submenu and autosave of GUI joint fits."""
+    import shutil
+    import PyQt5.QtWidgets as _QtW
+    import joint_fit_library as jlib
+    calls = {'warning': [], 'information': [], 'question': []}
+
+    class _SB:
+        Ok, Yes, No, Cancel = 0x400, 0x4000, 0x10000, 0x400000
+
+    class _MB(_SB):
+        StandardButton = _SB
+        answer = [_SB.Yes]
+        warning = staticmethod(lambda *a, **k: calls['warning'].append(a) or 0)
+        information = staticmethod(lambda *a, **k: calls['information'].append(a) or 0)
+        question = staticmethod(
+            lambda *a, **k: calls['question'].append(a) or _MB.answer[0])
+
+    items_asked, item_answers = [], []
+
+    class _ID:                  # QInputDialog: getItem answers from item_answers
+        @staticmethod
+        def getItem(parent, title, label, items, current=0, editable=True, *a, **k):
+            items_asked.append((label, list(items), current))
+            if item_answers:
+                return item_answers.pop(0)(list(items)), True
+            return '', False
+
+        @staticmethod
+        def getText(*a, **k):
+            return '', False
+
+        @staticmethod
+        def getMultiLineText(*a, **k):
+            return '', False
+
+    class _Settings:            # QSettings stand-in (the real one is the user's registry)
+        store = {}
+
+        def value(self, k, default=None):
+            return self.store.get(k, default)
+
+        def setValue(self, k, v):
+            self.store[k] = v
+
+    dir_prompts = []
+
+    class _FD:
+        @staticmethod
+        def getOpenFileName(*a, **k):
+            FILE_PROMPTS.append(a[1] if len(a) > 1 else '')
+            return (FILE_ANSWERS.pop(0) if FILE_ANSWERS else ''), ''
+
+        @staticmethod
+        def getExistingDirectory(*a, **k):
+            dir_prompts.append(a[2] if len(a) > 2 else k.get('directory'))
+            return FILE_ANSWERS.pop(0) if FILE_ANSWERS else ''
+
+    shown = []
+
+    def reset():
+        for v in calls.values():
+            del v[:]
+        del FILE_PROMPTS[:]
+        del FILE_ANSWERS[:]
+        del items_asked[:]
+        del item_answers[:]
+
+    def captured(fn, **kw):
+        """Run ``fn(**kw)`` and return the text it sends to ``_showLibraryText``."""
+        del shown[:]
+        fn(**kw)
+        return shown[-1][1] if shown else ''
+
+    saved = xmodfit.QMessageBox, xmodfit.QFileDialog, _QtW.QInputDialog
+    xmodfit.QMessageBox, xmodfit.QFileDialog, _QtW.QInputDialog = _MB, _FD, _ID
+    try:
+        tmp = os.path.join(os.environ.get("TEMP", ROOT), "jf_g1")
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        q = np.linspace(0.02, 0.30, 40)
+        pa, pb = os.path.join(tmp, "g1_a.txt"), os.path.join(tmp, "g1_b.txt")
+        for p, amp in ((pa, 1.0), (pb, 2.0)):
+            np.savetxt(p, np.c_[q, amp * np.exp(-((q - 0.1) ** 2) / 0.002) + 0.01,
+                                np.full_like(q, 0.02), np.linspace(0.01, 0.05, q.size)],
+                       header="q R dR dR2")
+        w = xmodfit.XModFit()
+        w._librarySettings = lambda: _Settings()
+        w._showLibraryText = lambda title, text, **k: shown.append((title, text, k)) or text
+
+        # the submenu, after "Load .par into Joint Fit"
+        acts = [a.text() for a in w.fileMenu.actions()]
+        sub = next((a.menu() for a in w.fileMenu.actions() if a.menu() is not None
+                    and a.text() == 'Fit &library'), None)
+        check('G1 Fit library submenu after Load .par into Joint Fit',
+              sub is not None and acts.index('Fit &library') ==
+              acts.index('Load .par &into Joint Fit') + 1, acts)
+        sub_texts = [a.text() for a in sub.actions() if not a.isSeparator()] if sub else []
+        sub_texts = [t.replace('&', '') for t in sub_texts]
+        check('G1 submenu actions', len(sub_texts) == 14 and sub_texts[0].startswith('New')
+              and any(t.startswith('Load values from library entry') for t in sub_texts)
+              and any(t.startswith('Export dataset as .par') for t in sub_texts), sub_texts)
+        check('G1 no library at start', w.fitLibrary is None)
+        reset()
+        w.storeJointFit(name='x')
+        check('G1 store with no library warns, no raise', len(calls['warning']) == 1)
+
+        w.addData(fnames=[pa, pb])
+        names = [w.dataListWidget.item(i).text() for i in range(w.dataListWidget.count())]
+        w.categoryListWidget.setCurrentItem(w.categoryListWidget.findItems("XRR", Qt.MatchExactly)[0])
+        w.funcListWidget.setCurrentItem(w.funcListWidget.findItems("XLayers", Qt.MatchExactly)[0])
+        w.dataListWidget.clearSelection()
+        for i in range(w.dataListWidget.count()):
+            w.dataListWidget.item(i).setSelected(True)
+        # dataset b is plotted with the non-default error column dR2 (combo index 4:
+        # the yerr combo starts with 'None'), and its model grid is a logspace
+        cur = list(w.plotColIndex[names[1]].keys())[0]
+        w.plotColIndex[names[1]][cur] = list(w.plotColIndex[names[1]][cur])
+        w.plotColIndex[names[1]][cur][2] = 4
+        cols = [str(c) for c in w.dlg_data[names[1]]['data'].columns]
+        dr2 = np.asarray(w.dlg_data[names[1]]['data'][cols[3]], float)
+        w.data[names[1]][cur]['yerr'] = dr2.copy()
+        logx = 'np.logspace(-2, -0.5, 37)'
+        w.dataset_fits[names[1]]._xmod_xexpr = logx
+        w.jointFitPanel.add_selected_datasets()
+        spec = w.jointFitPanel.spec
+        for e in spec.datasets:
+            e.model.params['qoff'].set(vary=1)
+            e.model.params['bkg'].set(vary=1)       # per dataset: free x shared correlations
+        spec.set_shared('qoff')
+        w.fitIterationLineEdit.setText("20")
+        w.jointFitEnabled = True
+
+        libdir = os.path.join(tmp, 'g.jfits')
+        reset()
+        w.openFitLibrary(path=libdir)
+        check('G1 library opened', w.fitLibrary is not None
+              and os.path.normcase(w.fitLibrary.path) == os.path.normcase(libdir))
+        check('G1 last folder remembered', _Settings.store.get('fitLibrary/last') == libdir,
+              _Settings.store)
+        w.run_joint_fit()                                   # 2 datasets, shared qoff
+        lib = w.fitLibrary
+        auto = lib.list(kind='autosaved')
+        check('G1 autosaved', len(auto) == 1, [s.name for s in lib.list()])
+        check('G1 the fit carries the library sources',
+              isinstance(getattr(w.jointFit, 'library_sources', None), dict)
+              and set(w.jointFit.library_sources) == set(names))
+        rec = lib.get(auto[0].id) if auto else None
+        check('G1 autosave: DatasetRef.columns from the plotted columns (yerr offset)',
+              rec is not None and rec.datasets[1].columns == {'x': cols[0], 'y': cols[1], 'yerr': cols[3]}
+              and rec.datasets[0].columns == {'x': cols[0], 'y': cols[1], 'yerr': cols[2]}
+              and not rec.datasets[1].embedded,
+              None if rec is None else [(d.columns, d.embedded) for d in rec.datasets])
+        jtext = lib._jpar(auto[0].id) if auto else ''
+        check('G1 autosave .jpar: #Columns= and the logspace #Xrange=',
+              ('#Columns=x:%s;y:%s;yerr:%s' % (cols[0], cols[1], cols[3])) in jtext and ('#Xrange=%s' % logx) in jtext,
+              [l for l in jtext.splitlines() if l.startswith(('#Columns', '#Xrange'))])
+        check('G1 the live models keep their x expression',
+              all(o['func'].__dict__.get('_xmod_xexpr') != logx
+                  for o in w.jointFit.objectives))
+        # reopened headless through live: the error column and the model grid come back
+        lib2 = jlib.FitLibrary(libdir)
+        jfh, reph = lib2.live(auto[0].id)
+        check('G1 headless live reopen: dR2 errors, result restored',
+              jfh is not None and np.array_equal(np.asarray(jfh.objectives[1]['yerr']), dr2)
+              and jfh.result is not None, None if jfh is None else reph.notes)
+        sph = lib2.spec(auto[0].id)[0]
+        check('G1 headless reopen: the model grid is the logspace',
+              np.array_equal(np.asarray(sph.datasets[1].model.x), np.logspace(-2, -0.5, 37)))
+
+        reset()
+        w.storeJointFit(name='kept', notes='n')
+        kept = [s for s in lib.list() if s.name == 'kept']
+        check('G1 stored', any(s.name == 'kept' and s.kind == 'saved' for s in lib.list()))
+        kid = kept[0].id if kept else None
+        check('G1 stored notes and columns', kid is not None and lib.get(kid).notes == 'n'
+              and lib.get(kid).datasets[1].columns['yerr'] == cols[3])
+
+        txt = captured(w.showFitLibrary)
+        check('G1 contents text: table and ids', 'kept' in txt and 'auto' in txt
+              and (kid or '?') in txt, txt)
+
+        # reopen 'kept': installed as the current joint fit, bound to the Data list
+        reset()
+        jf_prev = w.jointFit
+        w.reopenLibraryFit('kept')
+        check('G1 reopened installed', w.jointFit is w.fit and w.fit.result is not None)
+        check('G1 reopened: the installed fit is the entry reopened by live',
+              w.jointFit is not jf_prev and getattr(w.jointFit, 'library_parent', None) == kid
+              and getattr(getattr(w.jointFit, 'library_record', None), 'id', None) == kid)
+        check('G1 reopened: bound to the loaded datasets, no prompt, no extra data',
+              w.jointFitPanel.spec.dataset_names == names and not FILE_PROMPTS
+              and w.dataListWidget.count() == 2, (w.jointFitPanel.spec.dataset_names, FILE_PROMPTS))
+        check('G1 reopened: lineage remembered', w._library_parent == kid)
+        before = len(lib.list(kind='autosaved'))
+        w.run_joint_fit()
+        newest = lib.list(kind='autosaved')[-1]
+        check('G1 lineage', len(lib.list(kind='autosaved')) == before + 1
+              and lib.get(newest.id).parent == kid)
+
+        txt = captured(w.compareLibraryFits, names=['kept', newest.id])
+        check('G1 compare text', 'Sum d' in txt or 'not comparable' in txt, txt)
+        check('G1 compare of two shows the parameter diff', 'A: kept' in txt, txt)
+        txt = captured(w.showDatasetHistory, dataset=pb, correlations=False)
+        check('G1 history text', 'chi2/n' in txt, txt)
+        check('G1 history offers the correlations toggle',
+              shown and callable(shown[-1][2].get('toggle')), shown[-1][2] if shown else None)
+        tog = shown[-1][2].get('toggle') if shown else None
+        check('G1 history toggle re-renders with correlations',
+              tog is not None and 'correlations of free with shared' in tog(True), tog and tog(True))
+        txt = captured(w.showDatasetHistory, dataset=names[1], correlations=True)
+        check('G1 history by Data-list key', 'chi2/n' in txt, txt)
+
+        # the real text dialog: read-only monospace text, the checkbox re-renders
+        dlg = xmodfit.XModFit._showLibraryText(w, 'History', 'plain',
+                                               toggle=lambda c: 'with' if c else 'without')
+        from PyQt5.QtWidgets import QPlainTextEdit, QCheckBox
+        ed = dlg.findChild(QPlainTextEdit) if dlg is not None else None
+        cb = dlg.findChild(QCheckBox) if dlg is not None else None
+        ok = ed is not None and cb is not None and ed.isReadOnly() and ed.toPlainText() == 'plain'
+        if cb is not None:
+            cb.setChecked(True)
+        check('G1 text dialog: read-only text and a correlations checkbox that re-renders',
+              ok and ed.toPlainText() == 'with', None if ed is None else ed.toPlainText())
+        if dlg is not None:
+            dlg.close()
+
+        # load values from an entry onto the joint fit: values only, no prompt
+        for e in w.jointFitPanel.spec.datasets:
+            e.model.params['qoff'].set(value=0.123)      # away from the entry's value
+        want = lib.get(kid).params['qoff']['value']
+        reset()
+        txt = captured(w.loadValuesFromEntry, id_or_name='kept', settings=False, dataset_map={})
+        check('G1 load values', 'copied' in txt and w.fit.result is None, txt)
+        check('G1 load values: recompiled joint fit carries the entry value',
+              w.fit is w.jointFit and abs(want - 0.123) > 1e-3
+              and abs(w.fit.master_params['qoff'].value - want) < 1e-12,
+              (w.fit.master_params['qoff'].value, want))
+        check('G1 load values: both datasets identity-matched (non-default columns too)',
+              '0 datasets unmatched' in txt, txt)
+        # an ambiguous name warns, listing the matches, and changes nothing
+        w.storeJointFit(name='kept', notes='')     # a fit with no snapshot: refused
+        lib.update(newest.id, name='kept')
+        reset()
+        jf_before = w.jointFit
+        w.reopenLibraryFit('kept')
+        check('G1 ambiguous name warns with the matches, fit untouched',
+              len(calls['warning']) == 1 and kid in str(calls['warning'][0][2])
+              and newest.id in str(calls['warning'][0][2]) and w.jointFit is jf_before,
+              calls['warning'])
+        lib.update(newest.id, name='second')
+
+        # load values from a .par: asks values only / plus settings, then which
+        # source dataset for each unmatched target dataset (leave untouched default)
+        par = os.path.join(tmp, 'g1.par')
+        w.exportEntryPar(id_or_name='kept', dataset=0, fname=par)
+        ptxt = open(par).read() if os.path.exists(par) else ''
+        check('G1 export dataset as .par', '#Function: XLayers' in ptxt, ptxt[:200])
+        ptxt = '\n'.join(('qoff\t0.0777\t1\t-inf\tinf\tNone\t0.1' if l.startswith('qoff\t')
+                          else l) for l in ptxt.splitlines()) + '\n'
+        open(par, 'w').write(ptxt)
+        reset()
+        _MB.answer[0] = _SB.Yes                    # values only
+        item_answers.append(lambda items: items[1])   # first target <- source 0
+        item_answers.append(lambda items: items[0])   # second: leave untouched
+        txt = captured(w.loadValuesFromFile, fname=par)
+        check('G1 load values asked values-only vs plus settings once',
+              len(calls['question']) == 1, calls['question'])
+        check('G1 which-source prompt per unmatched dataset, leave untouched default',
+              len(items_asked) == 2 and items_asked[0][2] == 0
+              and items_asked[0][1][0] == 'leave untouched', items_asked)
+        sd = w.jointFitPanel.spec.datasets
+        check('G1 .par values: mapped dataset copied, the other untouched',
+              abs(sd[0].model.params['qoff'].value - 0.0777) < 1e-12 and 'unmatched' in txt
+              and 'values only' in txt, (txt, [e.model.params['qoff'].value for e in sd]))
+
+        # onto an individual fit (no joint fit active): values plus settings
+        reset()
+        w.dataListWidget.clearSelection()
+        w.dataListWidget.item(0).setSelected(True)
+        w._activate_dataset_fit(w.dataset_fits[names[0]])
+        txt = captured(w.loadValuesFromFile, fname=par, settings=True)
+        check('G1 individual target: values plus settings applied to self.fit.func',
+              not hasattr(w.fit, 'objectives')
+              and abs(w.fit.func.params['qoff'].value - 0.0777) < 1e-12
+              and 'values plus settings' in txt, txt)
+        tv = None
+        for r in range(w.sfitParamTableWidget.rowCount()):
+            if w.sfitParamTableWidget.item(r, 0).text() == 'qoff':
+                tv = w.sfitParamTableWidget.item(r, 1).text()
+        check('G1 individual target: the table shows the value',
+              tv is not None and abs(float(tv) - 0.0777) < 1e-6, tv)
+
+        # entry edits
+        reset()
+        w.editLibraryEntry('promote', id_or_name=newest.id, value='promoted')
+        check('G1 promote', lib.get(newest.id).kind == 'saved'
+              and lib.get(newest.id).name == 'promoted')
+        w.editLibraryEntry('rename', id_or_name='promoted', value='renamed')
+        w.editLibraryEntry('notes', id_or_name='renamed', value='note 2')
+        check('G1 rename and notes', lib.get(newest.id).name == 'renamed'
+              and lib.get(newest.id).notes == 'note 2')
+        exp = os.path.join(tmp, 'exported', 'r.jpar')
+        w.editLibraryEntry('export', id_or_name='renamed', value=exp)
+        check('G1 export', os.path.exists(exp))
+        w.editLibraryEntry('remove', id_or_name='renamed', value=True)
+        check('G1 remove', all(s.id != newest.id for s in lib.list()))
+        check('G1 edits raised no warning', not calls['warning'], calls['warning'])
+        reset()
+        w.editLibraryEntry('rename', id_or_name='no such entry', value='z')
+        check('G1 unknown entry warns', len(calls['warning']) == 1)
+
+        # a reopen that cannot compile: the report is shown, the current fit kept
+        reset()
+        jf_before = w.jointFit
+        real_live = lib.live
+
+        def _bad_live(eid, **k):
+            r = types.SimpleNamespace(notes=['the entry cannot be reopened as a live fit '
+                                             '(KeyError: NoSuchModel)'],
+                                      skipped=[], not_found=[])
+            return None, r
+        lib.live = _bad_live
+        try:
+            txt = captured(w.reopenLibraryFit, id_or_name='kept')
+        finally:
+            lib.live = real_live
+        check('G1 reopen failure: report shown, current joint fit untouched',
+              'NoSuchModel' in txt and w.jointFit is jf_before and len(shown) == 1
+              and not calls['warning'], (txt, calls['warning']))
+
+        # a .jpar loaded after a reopen is not a library entry: no parent for its fits
+        check('G1 the reopened lineage is still current', w._library_parent == kid)
+        pj = os.path.join(tmp, 'g1.jpar')
+        w.saveJointFit(fname=pj)
+        w.loadJointFit(fname=pj)
+        w.run_joint_fit()
+        last = lib.list(kind='autosaved')[-1]
+        check('G1 a fit of a loaded .jpar has no library parent',
+              w._library_parent is None and lib.get(last.id).parent is None,
+              lib.get(last.id).parent)
+
+        # New/Open library offers the remembered folder
+        reset()
+        w2 = xmodfit.XModFit()
+        w2._librarySettings = lambda: _Settings()
+        FILE_ANSWERS.append(os.path.join(tmp, 'other.jfits'))
+        w2.openFitLibrary()
+        check('G1 open dialog starts in the remembered folder',
+              dir_prompts and dir_prompts[-1] == libdir and w2.fitLibrary is not None, dir_prompts)
+    finally:
+        xmodfit.QMessageBox, xmodfit.QFileDialog, _QtW.QInputDialog = saved
 
 
 if __name__ == "__main__":

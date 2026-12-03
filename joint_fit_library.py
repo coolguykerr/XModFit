@@ -856,11 +856,12 @@ class FitLibrary:
         self._write_index()
         return eid
 
-    def autosave(self, jf, parent=None):
+    def autosave(self, jf, parent=None, sources=None):
         """``add`` as an autosaved entry named ``'autosave <local time>'``, then drop
-        the oldest autosaved entries beyond ``autosave_cap`` (saved ones never)."""
+        the oldest autosaved entries beyond ``autosave_cap`` (saved ones never).
+        ``sources`` as for ``add`` (``spec_from_jointfit``)."""
         name = 'autosave ' + _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        eid = self.add(jf, name, kind='autosaved', parent=parent)
+        eid = self.add(jf, name, kind='autosaved', parent=parent, sources=sources)
         auto = self._listed('autosaved')
         for s in auto[:max(0, len(auto) - max(0, self.autosave_cap))]:
             self.remove(s.id)

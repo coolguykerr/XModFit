@@ -238,6 +238,9 @@ class JointFit(QObject):
         self.library_parent = None
         self.library_record = None
         self.library_autosave_id = None      # the entry the last fit was autosaved as
+        # the ``sources`` the autosave passes to spec_from_jointfit (the GUI sets the
+        # data path, limit text, columns and x expression of each dataset; WS3 T13)
+        self.library_sources = None
 
     # ----------------------------------------------------------------- #
     #  dataset registration
@@ -1685,7 +1688,8 @@ class JointFit(QObject):
                 msg = 'library autosave skipped: no snapshot'
             else:
                 self.library_autosave_id = self.library.autosave(
-                    self, parent=self.library_parent)
+                    self, parent=self.library_parent,
+                    sources=getattr(self, 'library_sources', None))
                 return report
         except Exception as e:                  # noqa: BLE001 -- degrade, report
             msg = 'library autosave failed: %s' % e

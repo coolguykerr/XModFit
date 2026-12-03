@@ -56,11 +56,16 @@ class ValueSource:
     ``[(source dataset position, local key)]`` (an entry's expressions are in that
     master namespace); with ``local_exprs`` True (a ``.par`` or ``.jpar`` block line)
     a name in a dataset's expression is that dataset's own local key. ``apply_values``
-    translates every name through these to the target's own names."""
+    translates every name through these to the target's own names.
+
+    ``columns``: per source dataset, the ``{'x', 'y', 'yerr'}`` column names its
+    ``file_hash`` was taken with (None: the reader's default), so that a target file is
+    hashed the same way when it is matched by identity (WS3 T13)."""
     datasets: list
     shared: dict
     masters: dict = dataclasses.field(default_factory=dict)
     local_exprs: bool = False
+    columns: list = dataclasses.field(default_factory=list)
 
 
 def _num(v):
@@ -121,7 +126,8 @@ def values_from_entry(lib, eid) -> ValueSource:
     for mk, lks in first.items():
         if len(lks) > 1 and mk in rec.params:
             shared.setdefault(lks[0], _state(rec.params[mk]))
-    return ValueSource(datasets=datasets, shared=shared, masters=masters)
+    return ValueSource(datasets=datasets, shared=shared, masters=masters,
+                       columns=[ref.columns for ref in rec.datasets])
 
 
 def values_from_jpar(path) -> ValueSource:
@@ -163,7 +169,8 @@ def values_from_jpar(path) -> ValueSource:
         if len(eps) > 1:
             k, lk = eps[0]
             shared.setdefault(lk, datasets[k][3][lk])
-    return ValueSource(datasets=datasets, shared=shared, local_exprs=True)
+    return ValueSource(datasets=datasets, shared=shared, local_exprs=True,
+                       columns=[b.get('columns') for b in blocks])
 
 
 def values_from_par(path) -> ValueSource:
@@ -357,9 +364,10 @@ def _match(kind, target, names, source, dataset_map, notes):
     out, used, unmatched = {}, set(), []
     for k, name in enumerate(names):
         qpath, qhash = _identity_of(kind, target, k, name)
+        cols = list(source.columns or [])
         hits = [j for j, d in enumerate(source.datasets)
-                if jlib._same_dataset(qpath, qhash, d[0][0],
-                                      types.SimpleNamespace(columns=None, file_hash=d[0][1]))]
+                if jlib._same_dataset(qpath, qhash, d[0][0], types.SimpleNamespace(
+                    columns=cols[j] if j < len(cols) else None, file_hash=d[0][1]))]
         if hits:
             j = next((j for j in hits if j not in used), hits[0])
             if dmap.get(name) is not None:
