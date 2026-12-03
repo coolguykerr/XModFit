@@ -1,6 +1,6 @@
 # 27 — Optional covariance terms: read `optional_terms` from v1 sidecars
 
-**Status:** spec, ready to implement (written 2026-12-03). **Origin:** LSS_Reader2 #375 and
+**Status:** implemented 2026-12-03 (plan doc 28; record in §8). Written 2026-12-03. **Origin:** LSS_Reader2 #375 and
 the check recorded in doc 23 §4.1. **Scope:** XModFit only. LSS_Reader2 needs no change.
 
 ## 1. The defect
@@ -109,10 +109,17 @@ addition:
   `_apply_loaded_covariance`):
   - Write `Covariance Optional=<policy>` **only when it is not `'applied'`**. A list is
     written comma-separated.
+    *(Amended in implementation, 2026-12-03, ruling R3 of §8.3:)* the line is also written,
+    as `applied`, whenever the attached covariance offers optional terms. Its absence
+    together with an applied entry then marks a file saved before this change, so the
+    note of §3.4 does not fire on every reload. A sidecar without `optional_terms` still
+    writes no line.
   - Without the line, reload uses `'applied'`. That keeps every file written so far
     byte-identical on save.
 - **`.jpar`** (`joint_fit_io.py` blocks, `joint_fit_spec.add_dataset`):
-  - Add a per-dataset `cov_optional` field, written only when it is not `'applied'`.
+  - Add a per-dataset `cov_optional` field, written only when it is not `'applied'`
+    (amended in implementation, 2026-12-03: or when the sidecar offers optional terms, as
+    for `.xpar`; the line is `#CovOptional: <policy>`).
   - `JointFitSpec` entries carry it. `compile` → `load_or_note` and
     `build_jointfit_from_selection` pass it to `load_covariance`.
 - **Reload equality:** `joint_fit_spec._cov_file` reloads the sidecar and checks
@@ -141,6 +148,14 @@ of an applied entry. Do not add a version field for this.
   `attach_covariance_to`, so the x/y match runs again.
 - Also add it to the joint panel's `covTable`, if that is cheap; otherwise leave it for WS4
   and say so in the report.
+- *(Amended in implementation, 2026-12-03; §8.4, T3 choices 1 to 3.)* The control is
+  `covOptionalComboBox`, labelled "Optional terms", on its own row under the covariance
+  mode; label and combo are hidden unless the selected dataset's covariance offers
+  optional terms. A named-subset policy shows as an extra item `custom (<names>)`, and the
+  combo is disabled while it is selected. A choice made in the control drops a pending
+  §3.4 note. A refused reload (the sidecar moved or changed) keeps the attached covariance
+  and puts the combo back. The joint panel's `covTable` is left for WS4: an inherited entry
+  already carries the attached policy.
 
 ## 4. Not in scope
 
@@ -175,7 +190,8 @@ in §6:
 6. **Pass-through:** `subset(index)` and `without_terms()` keep `optional_offered` and
    `optional_policy`.
 7. **Persistence round trips:**
-   - `.xpar` and `.jpar` with the default write no new line;
+   - `.xpar` and `.jpar` with the default write no new line (amended 2026-12-03: on a
+     sidecar with `optional_terms` they write the `applied` line, §3.3);
    - with `'none'` they write it and reload to the same terms;
    - `_cov_file` reports equality for a promoted covariance.
 8. **Fit-level:** a single fit and a 2-dataset joint fit on the on file give χ² equal to a
@@ -210,3 +226,157 @@ Run `tests/run_all.py --quick` before and after (doc 09).
 - Whether `scope: 'shared'` optional terms will appear. If one does, it must follow the
   existing shared-term rules (conflicting cov → private, with a warning) once promoted.
   This is not tested, because no producer writes one.
+
+## 8. Implementation record
+
+Implemented 2026-12-03 by `28-plan-optional-covariance-terms.md`, commits `58ef4ad` (the
+plan) to the T3 commit that adds this record, on `develop` (nothing pushed). Each task had a
+review; T1 and T2 needed one fix round each, and their re-reviews were clean. `2b89c39`
+("doc 26 updated for LSS_Reader2 20205f78") is another session's docs commit interleaved on
+`develop`; it is not part of this work. Changed: `covariance_core.py`, `joint_fit_spec.py`,
+`joint_fit_io.py`, `joint_fit_orchestration.py`, `joint_fit_panel.py` (the mode-note
+filter only), `Joint_Fit_Routines.py` (4 lines: the §3.2 warnings), `xmodfit.py`.
+Harnesses: `validate_covariance.py` (C9, C10), `validate_covariance_gui.py` (G7, G8),
+`validate_joint_library.py` (O1). Not touched: `Fit_Routines.py`, `Data_Dialog.py`,
+`Functions/<category>/*`, LSS_Reader2.
+
+### 8.1 Commits
+
+- `58ef4ad` docs: plan doc 28.
+- `2659fd9` T1: the loader promotes applied entries and records the offered ones
+  (`normalize_optional`, the `optional_offered` / `optional_policy` fields, the
+  `optional=` keyword with the two-argument-loader fallback, the `report_block` lines).
+  `d4e105a` fix 1: a JSON `null` `optional_terms` is absent (R2); `subset` copies
+  provenance one level deeper; the optional label is keyed on `optional_offered`, not on
+  the term's provenance.
+- `67e7396` T2: the policy saved with fits (`.xpar` `Covariance Optional=`, `.jpar`
+  `#CovOptional:`), the §3.2 warning on every fit (single and joint), the §3.4 note,
+  `_cov_file` reloading with the attached policy, the WS3 library round trip.
+  `fbb86e2` fix 1: the line is written as `applied` when the sidecar offers optional
+  terms (R3); the joint panel's mode change keeps the §3.4 notes.
+- T3 (the commit that adds this record): the single-fit GUI control
+  `covOptionalComboBox` (§3.5), test section G8, this record, doc 23 §4.1 / §5 item 1, the
+  README index line for doc 28.
+
+### 8.2 Tests
+
+| Harness, section | Task | What it covers (spec §5 item) |
+|---|---|---|
+| `validate_covariance.py` C9 (63 checks) | T1 | C9.1 default promotes applied; Σ equals the reader's switched-on Σ (4.4e-16; `stitch` on vs off 6.06e-16) (§5.1). C9.2 the off file gives `[stitch]` and the exact `optional_offered` (§5.2). C9.3 `all` / `none` (§5.3). C9.4 names, and `('nonesuch',)` refused naming `between_scan` (§5.4). C9.5 refusals, including `null` / `{}` / `""` / `0` and a `stitch`-named entry (§5.5). C9.6 `subset` / `without_terms` pass-through, no aliasing (§5.6, review focus 5). C9.7 a promoted entry keeps its own W (review focus 1). C9.8 bad policy types and words. C9.9 a two-argument third-party loader. C9.10 `GOOD` unchanged (§5.9). C9.11 the library `_enc` / `_dec` round trip |
+| `validate_covariance.py` C10 (38 checks) | T2 | the policy text round trip; P2 `.jpar` lines, parse, restore, `compile`, the §3.2 warning on every fit (not DEGRADED, in the WS2 snapshot), the pre-change `.jpar` §3.4 note once per dataset; P3 `_cov_file` equal / changed for `applied`, `none`, a tuple (review focus 2); `spec_from_jointfit`, `build_jointfit_from_selection`; F1 χ² of a single and a 2-dataset joint fit equals a hand-built two-term covariance, model and data mode, relative difference 0.0 (§5.8) |
+| `validate_covariance_gui.py` G7 (16 checks) | T2 | P1 the `.xpar` line (`applied` on an offering sidecar; `none` and `all` round trips), the §3.2 warning in every report, the status line; P4 a pre-change `.xpar` (line stripped) reloads both terms and gives the §3.4 note once (review focus 4); `GOOD` writes no line; the joint panel's mode change keeps the §3.4 note |
+| `validate_covariance_gui.py` G8 (15 checks) | T3 | the control: hidden without a covariance and for `GOOD`; shown at `as produced` for `on_ref`, the status line naming `between_scan`; `none` reattaches `[stitch]` and the next fit warns; `all`, and back; a named subset shows `custom (between_scan)`, disabled, and the item goes away on reattach; a choice after a pre-change `.xpar` drops the §3.4 note; a removed sidecar is refused with a message, keeping the covariance and the combo; reselecting the dataset shows its policy; removing the covariance hides the control |
+| `validate_joint_library.py` O1 (23 checks) | T2 | P5: file-backed `applied`, embedded `applied` and file-backed `none` reopen via `live` with the result restored, a 1e-10 residual and `snapshots_equal`; the embedded record keeps both fields and both terms; the `#CovOptional:` lines; a pre-change stored `.jpar` reopens with one note per dataset (review focus 3) |
+
+Check counts at the T3 commit: `validate_covariance.py` 307, `validate_covariance_gui.py`
+101, `validate_joint_library.py` 826, `validate_jointfit_gui.py` 157,
+`validate_joint_ws1.py` 89. Every pre-existing check passes unchanged (§5.9).
+
+Revert evidence (scripted swap and restore, md5 checked each time). T1: the pre-T1
+`covariance_core.py` fails C9; dropping the `subset` pass-through fails C9.6; reusing
+`stitch`'s W fails C9.7; skipping validation of unpromoted entries fails C9.1. T2: the
+pre-T2 files fail 11 of 289 checks in `validate_covariance` (C10), G7, and O1 "file-backed
+none"; the pre-fix-round files fail 5 + 3 + 3 checks (the `applied` line, the reload
+without a note). T3: without the control G8 fails at "the window has
+covOptionalComboBox"; with the §3.4-note drop disabled, G8 "choosing none after an old
+.xpar" fails (the stale note is reported).
+
+### 8.3 Rulings (made during implementation)
+
+- **R1.** Execute on `develop` with explicit-path commits, as WS3 did: another session
+  commits docs in the same checkout. Cost if wrong: interleaved history (it happened:
+  `2b89c39`).
+- **R2.** (T1) A JSON `null` `optional_terms` is treated as absent, not refused (doc 19
+  §2.6 extension tolerance: a producer writing `null` means "nothing offered"). `{}`, `""`
+  and `0` are still refused as "not a list". Cost if wrong: a malformed file loads without
+  its optional terms (no offered entries recorded).
+- **R3.** (T2) The policy line is also written, as `applied`, whenever the attached
+  covariance has `optional_offered` entries, so the absence of the line together with an
+  applied entry identifies a pre-change save; saves on sidecars without `optional_terms`
+  stay byte-identical. Reason: the §3.4 note must not fire on every reload of a default
+  save. Cost if wrong: new `.xpar` / `.jpar` files on LSS sidecars carry one extra line.
+  (§3.3 and §5.7 amended.)
+
+### 8.4 Amendments to this spec and deviations from the plan
+
+Written into the sections above, each marked "amended in implementation, 2026-12-03":
+§3.3 (`.xpar` and `.jpar`, R3), §3.5 (the control as built), §5.7 (the `applied` line).
+
+T1 choices, accepted at review:
+
+- An entry named `stitch`, or the same entry twice, is refused whatever the policy, so a
+  file never loads under one policy and fails under another (§5.5 names only the promoted
+  case).
+- The informational "available" report line is written only for an entry that is neither
+  applied nor included; an applied but excluded entry gets the §3.2 warning instead.
+- `optional_policy` is stored normalised but not canonicalised: `()` stays `()`, not
+  `'none'`. Legacy loaders always report `'applied'`.
+
+T2 choices, accepted at review:
+
+- The §3.2 warnings are plain run warnings: not `_Downgrade` (no `DEGRADED FIT:` on a fit
+  that runs as asked) and not `cov_notes` (which would make `FitLibrary.live` treat the
+  entry as incomplete).
+- The joint §3.4 note is prefixed `dataset <name>: `, since two datasets would otherwise
+  give identical lines; the single-fit note is the verbatim text.
+- `DatasetEntry.cov_offers_optional` caches whether a `.jpar` entry's sidecar offers
+  terms, so `jpar_text` does not reload sidecars (it probes once, only when unknown).
+- `_cov_equal` also compares `optional_offered` (review focus 2: a `none` covariance would
+  otherwise still compare equal after its sidecar dropped `optional_terms`).
+
+T3 choices (implementer's, for the record):
+
+1. The control is its own row, "Optional terms", under "Covariance Mode". Label and combo
+   are hidden, not only disabled, unless the covariance offers optional terms, so the dock
+   is unchanged for every other covariance.
+2. A named subset adds an item `custom (<names>)` and disables the combo; selecting
+   another dataset or reattaching removes the item.
+3. A choice made in the control drops a pending §3.4 note ("now included"), which no
+   longer describes what the user chose; a pending downgrade or mode note is kept. A
+   refused reload (the sidecar moved, or was edited out of match) keeps the attached
+   covariance, says why in a message, and puts the combo back.
+4. The joint panel's `covTable` control is **left for WS4**. A covTable entry inherited
+   from the attached covariance already carries its policy (`inherit_covariances`); an
+   explicit `cov_path` takes `cov_optional` from a script or a `.jpar`.
+
+### 8.5 Reviews
+
+Every task was reviewed against the plan, this spec and the plan's review focus. T1 (one
+Important: `null` refused, against R2) and T2 (two Importants: R3 not implemented, and
+three tests asserting the opposite) each had one fix round, which closed every item. The
+five review-focus cases have tests: C9.7 (own W), C10 P3 (edited sidecar), O1 (library
+round trip), G7 P4 (pre-change `.xpar`), C9.6 (`subset`).
+
+### 8.6 Quick suite
+
+`tests/run_all.py --quick` (`QT_QPA_PLATFORM=offscreen`, cmc-py39 and cmcars as
+registered) on the working tree of the T3 commit, 2026-12-03, started on an idle machine
+(no other `python.exe` running): **61 PASS, 0 FAIL, 8 SKIP, 0 TIMEOUT**, 563 s of harness
+time. No re-run was needed.
+
+| Result | Harnesses |
+|---|---|
+| PASS (61) | every quick harness, including `validate_covariance.py`, `validate_covariance_gui.py`, `validate_cov_stitching.py`, `validate_joint_library.py`, `validate_jointfit_gui.py`, `validate_joint_ws1.py`, `validate_joint_gls.py`, `validate_joint_stats.py`, `validate_joint_diag.py` |
+| SKIP, slow (3) | `tests/recovered/compare_models.py`, `tests/recovered/test_joint_abort.py`, `validate_fastscan.py` |
+| SKIP, external data (5) | `tests/recovered/check_aproj.py`, `tests/recovered/test_xpr_fitting.py`, `tests/recovered/test_xpr_stage1.py`, `validate_xpr.py` (XPR-main test data), `validate_joint_library_real.py` (bilayer bundle and TIM3 files; also slow) |
+
+Longest rows: `tests/recovered/validate_parallel_sampling.py` 119 s,
+`tests/recovered/test_joint_emcee.py` 99 s, `tests/recovered/test_joint_parallel.py` 45 s.
+The full suite was not run for this work.
+
+### 8.7 Notes and open items
+
+- **Left to WS4:** the optional-terms control in the joint panel's `covTable` (T3 choice
+  4); an editor for a named subset (script and `.jpar` only, §3.5).
+- **Deferred minors** (ledger, T2 review): the sidecar is loaded twice for the §3.4 note;
+  the joint §3.2 warning names the full `<n><>path` data key rather than the basename; the
+  v1 loader does not keep the file's top-level `producer` key, so the warning names
+  `LSS_Reader2` from the fallback; re-picking the same sidecar path in the joint panel
+  keeps the inherited policy (undocumented); a term name containing a comma would not
+  round-trip through the policy line (no producer writes one).
+- **Upstream merge surface** (`xmodfit.py` is shared with upstream): against `58ef4ad`,
+  100 lines added and 12 removed in 11 hunks: `self.covariance_optional` in `__init__`; the `optional=` argument and the
+  status suffix in `attach_covariance_to`; `_cov_forget`; the `Covariance Optional=` line
+  in `_covariance_header_lines`, `loadParameters` and `_apply_loaded_covariance`; the §3.2
+  warnings in `_cov_set_x`; and T3's row in the fit dock with `_cov_sync_optional_combo` /
+  `_cov_optional_changed` (one call added to `_cov_sync_mode_combo`).

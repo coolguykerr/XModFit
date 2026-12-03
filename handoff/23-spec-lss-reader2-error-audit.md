@@ -229,7 +229,7 @@ pytest, openpyxl and matplotlib ≥ 3.6 on top of cmc-py39.
 | issue | state | what landed, and what was checked here |
 |---|---|---|
 | #373 | closed | Part 1 in 20401aa: foil-correlated known steps, Σ in the sidecar's provenance. Part 2 measured, with no code change: consecutive fitted steps share no points. Tests pass. |
-| #375 | closed | Covariates, the "sample moved" join flag, `optional_terms` / `between_scan` in the sidecar, and a window preference (off by default). The owner chose to apply the term to moved joins only (7b460697). **XModFit side, checked here:** when the term is *on* (`applied: true`), the sidecar's `stitch` block is Σ without it, and the term is only under `optional_terms`. `covariance_core.load_covariance` ignores that key, so XModFit silently fits without the term. On the test's bare-water chain, `stitch` differs from the reader's Σ by 81 % of its largest element. The opt-in in `covariance_core` is ours to add (§5; spec in doc 27). |
+| #375 | closed | Covariates, the "sample moved" join flag, `optional_terms` / `between_scan` in the sidecar, and a window preference (off by default). The owner chose to apply the term to moved joins only (7b460697). **XModFit side, checked here:** when the term is *on* (`applied: true`), the sidecar's `stitch` block is Σ without it, and the term is only under `optional_terms`. `covariance_core.load_covariance` ignores that key, so XModFit silently fits without the term. On the test's bare-water chain, `stitch` differs from the reader's Σ by 81 % of its largest element. The opt-in in `covariance_core` is ours to add (§5; spec in doc 27). **Implemented 2026-12-03** (`2659fd9`..`fbb86e2` and the T3 commit; record in doc 27 §8): an applied entry is now included by default, and leaving it out is a fit warning. |
 | #376 | closed | Dark points get one count's error (e1e1d2e). Water's Qc and the whole-variance scaling were measured and left unchanged. |
 | #377 | closed | Contract tests 5 and 6 vendored (bf021b9). The vendored `covariance_core.py`, `joint_covariance.py` and `lss_reference.py` are byte-identical to develop HEAD (720d2b0). |
 | #378 | closed | `normalisation`, `qoff` and `sqz` top-level keys (50aac6d). They load in `covariance_core` with `match_problems` empty (checked here); XModFit does not read them yet (§5). |
@@ -248,6 +248,11 @@ pytest, openpyxl and matplotlib ≥ 3.6 on top of cmc-py39.
    **Revised 2026-12-03 (§4.1):** an entry with `applied: true` must be promoted by default.
    The reader took it out of `stitch` on the user's instruction, so leaving it out
    understates C. Until this lands, report it whenever such an entry is dropped. **Implementation spec: doc 27.**
+   **Implemented 2026-12-03** (`2659fd9`..`fbb86e2` plus the T3 commit, plan doc 28;
+   record in doc 27 §8). The policy is `'applied'` (default), `'all'`, `'none'` or a
+   tuple of names; it is saved in `.xpar` (`Covariance Optional=`) and `.jpar`
+   (`#CovOptional:`), and the single-fit GUI has an "Optional terms" control. Leaving
+   out an applied entry is a fit warning on every fit.
 2. **Prefer the stitched export.** *Moot since 9ff6024f (#379): stitched is the reader's default.* Before that, document in `handoff/09` (and in the
    GUI's load hint) that `Experiment.save(covariance='contract', method='stitched')` is the
    fit-grade LSS output.

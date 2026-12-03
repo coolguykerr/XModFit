@@ -1027,6 +1027,20 @@ class XModFit(QWidget, FitLibraryGuiMixin):
         self.covModeComboBox.currentTextChanged.connect(self._cov_mode_changed)
         self.fitLayoutWidget.addWidget(self.covModeComboBox, col=1)
 
+        self.fitLayoutWidget.nextRow()               # spec 27 3.5: shown only when offered
+        self.covOptionalLabel = QLabel('Optional terms')
+        self.fitLayoutWidget.addWidget(self.covOptionalLabel)
+        self.covOptionalComboBox = QComboBox()
+        self.covOptionalComboBox.addItems(list(self._COV_OPTIONAL_ITEMS))
+        self.covOptionalComboBox.setToolTip("Selected dataset's covariance: which optional terms of "
+                                            "the file to include ('as produced': those the producer "
+                                            "applied)")
+        self.covOptionalComboBox.currentTextChanged.connect(self._cov_optional_changed)
+        self.fitLayoutWidget.addWidget(self.covOptionalComboBox, col=1)
+        self.covOptionalLabel.setVisible(False)
+        self.covOptionalComboBox.setVisible(False)
+        self.covOptionalComboBox.setEnabled(False)
+
         self.fitLayoutWidget.nextRow()
         fitIterationLabel = QLabel('Fit Iterations')
         self.fitLayoutWidget.addWidget(fitIterationLabel)
@@ -4531,6 +4545,56 @@ class XModFit(QWidget, FitLibraryGuiMixin):
         cb.setCurrentText(self.covariance_modes.get(key, 'model') if has else 'model')
         cb.blockSignals(False)
         cb.setEnabled(has)
+        self._cov_sync_optional_combo(key)
+
+    # the optional-terms control's items -> policy (spec 27 3.5); a named subset is
+    # script / .jpar only and shows as an extra, disabled 'custom (...)' item
+    _COV_OPTIONAL_ITEMS = {'as produced': 'applied', 'all': 'all', 'none': 'none'}
+
+    def _cov_sync_optional_combo(self, key):
+        """Show the selected dataset's optional-terms policy; hidden unless its
+        covariance offers optional terms."""
+        cb = getattr(self, 'covOptionalComboBox', None)
+        if cb is None:
+            return
+        cov = self.covariances.get(key)
+        offered = bool(cov is not None and getattr(cov, 'optional_offered', None))
+        pol = self.covariance_optional.get(key, 'applied') if offered else 'applied'
+        n = len(self._COV_OPTIONAL_ITEMS)
+        cb.blockSignals(True)
+        while cb.count() > n:
+            cb.removeItem(n)
+        if isinstance(pol, str):
+            cb.setCurrentText({v: k for k, v in self._COV_OPTIONAL_ITEMS.items()}[pol])
+        else:
+            cb.addItem('custom (%s)' % ', '.join(pol))
+            cb.setCurrentIndex(n)
+        cb.blockSignals(False)
+        cb.setEnabled(offered and isinstance(pol, str))
+        cb.setVisible(offered)
+        self.covOptionalLabel.setVisible(offered)
+
+    def _cov_optional_changed(self, text):
+        """Reattach the selected dataset's covariance with the chosen policy, so the
+        x/y match runs again (spec 27 3.5). A refusal keeps the old covariance."""
+        key = self.sfnames[-1] if getattr(self, 'sfnames', None) else None
+        pol = self._COV_OPTIONAL_ITEMS.get(text)
+        if key not in self.covariances or pol is None \
+                or pol == self.covariance_optional.get(key, 'applied'):
+            return
+        import covariance_core as cc
+        # an explicit choice supersedes a pending one-time 3.4 note ('now included')
+        stale = set(cc.optional_reload_notes(self.covariances[key]))
+        path, raw = self.covariance_paths.get(key, (self.covariances[key].source, None))
+        if self.attach_covariance_to(key, path, raw_path=raw, optional=pol):
+            left = [w for w in self._cov_pending_notes.get(key, []) if str(w) not in stale]
+            if left:
+                self._cov_pending_notes[key] = left
+            else:
+                self._cov_pending_notes.pop(key, None)
+            self.update_plot()
+        else:
+            self._cov_sync_mode_combo()
 
     def _cov_mode_changed(self, mode):
         key = self.sfnames[-1] if getattr(self, 'sfnames', None) else None

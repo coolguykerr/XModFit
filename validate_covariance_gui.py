@@ -30,6 +30,10 @@ validate_covariance_gui.py -- the single-fit GUI entry point for a covariance
     G7  optional covariance terms (spec 27): status line, '#Covariance Optional=' written
         only off the default and reloaded, the 3.2 warning on every fit, the one-time
         3.4 note for an .xpar without the line on an applied sidecar
+    G8  the optional-terms control (spec 27 3.5): covOptionalComboBox shown only for a
+        covariance offering optional terms; as produced / all / none reattach the
+        sidecar; a named subset shows as custom, disabled; a refused change keeps the
+        covariance
 
     QT_QPA_PLATFORM=offscreen python validate_covariance_gui.py
 """
@@ -910,6 +914,96 @@ def section_g7(w, kA, tmp):
     panel.spec.covariance_notes = keep
 
 
+def section_g8(w, kA, tmp):
+    """The single-fit GUI's optional-terms control (spec 27 3.5): covOptionalComboBox
+    beside the covariance mode, shown only for a covariance that offers optional terms;
+    changing it reattaches through attach_covariance_to; a named subset is shown as
+    custom and is not editable."""
+    from validate_covariance import ON_REF, C10_WARN, C10_NOTE, _c10_data
+    names = lambda d: [t.name for t in d.terms]
+    cb = getattr(w, 'covOptionalComboBox', None)
+    check('G8 the window has covOptionalComboBox', cb is not None)
+    if cb is None:
+        return
+    items = lambda: [cb.itemText(i) for i in range(cb.count())]
+    shown = lambda: not cb.isHidden()
+    sub = os.path.join(tmp, 'opt8')
+    os.makedirs(sub)
+    p = _c10_data(sub, names=('on_ref', 'on_ref_spare'))[3][0]
+    w.addData(fnames=[p, os.path.join(sub, 'on_ref_spare.txt')])
+    kO = next(w.dataListWidget.item(i).text() for i in range(w.dataListWidget.count())
+              if os.path.normpath(w.dataListWidget.item(i).text().split('<>', 1)[-1])
+              == os.path.normpath(p))
+    _select(w, kO)
+    check('G8 no covariance: the control is hidden and disabled',
+          not shown() and not cb.isEnabled())
+    side = os.path.join(sub, 'on_ref.cov.json')
+    shutil.copy(ON_REF, side)
+    MSGS.clear()
+    w.attach_covariance_to(kO, side)
+    lab = w.covStatusLabel.text()
+    check('G8 on_ref attached: shown, enabled, at "as produced"',
+          shown() and cb.isEnabled() and cb.currentText() == 'as produced'
+          and items() == ['as produced', 'all', 'none'], str(items()))
+    check('G8 ... with a status line naming between_scan', 'between_scan' in lab, lab)
+    cb.setCurrentText('none')
+    lab = w.covStatusLabel.text()
+    check('G8 choosing none reattaches with [stitch], policy none',
+          names(w.covariances[kO]) == ['stitch'] and w.covariance_optional.get(kO) == 'none'
+          and w.covariance_paths[kO][0] == os.path.abspath(side) and not MSGS
+          and 'Optional term' not in lab, '%s %s' % (lab, MSGS))
+    _fit(w, kO)
+    check('G8 the next fit warns that between_scan is left out',
+          w.fit_report.count(C10_WARN % os.path.basename(p)) == 1, ascii(w.fit_report[-500:]))
+    cb.setCurrentText('all')
+    check('G8 choosing all: both terms, policy all',
+          names(w.covariances[kO]) == ['stitch', 'between_scan']
+          and w.covariance_optional.get(kO) == 'all')
+    cb.setCurrentText('as produced')
+    check('G8 back to as produced: policy applied, both terms',
+          names(w.covariances[kO]) == ['stitch', 'between_scan']
+          and w.covariance_optional.get(kO) == 'applied')
+    # a named subset (script / .jpar only): shown as custom, not editable
+    w.attach_covariance_to(kO, side, optional=('between_scan',))
+    check('G8 a named subset shows as custom (between_scan), disabled',
+          shown() and not cb.isEnabled() and cb.currentText() == 'custom (between_scan)',
+          '%r %r' % (cb.currentText(), items()))
+    w.attach_covariance_to(kO, side)
+    check('G8 ... and the custom item goes away with it',
+          items() == ['as produced', 'all', 'none'] and cb.isEnabled(), str(items()))
+    # an explicit choice drops the pending one-time 3.4 note (it no longer holds)
+    xp = os.path.join(tmp, 'opt8.xpar')
+    w.saveParameters(fname=xp)
+    xpo = _strip(xp, os.path.join(tmp, 'opt8_old.xpar'), '#Covariance Optional=')
+    w.remove_covariance_from(kO)
+    _select(w, kO)
+    w.loadParameters(fname=xpo)
+    cb.setCurrentText('none')
+    _fit(w, kO)
+    check('G8 choosing none after an old .xpar: no 3.4 note, the 3.2 warning',
+          C10_NOTE not in w.fit_report
+          and w.fit_report.count(C10_WARN % os.path.basename(p)) == 1, ascii(w.fit_report[-500:]))
+    # the sidecar is gone: the change is refused, the covariance and combo stay
+    os.remove(side)
+    MSGS.clear()
+    cb.setCurrentText('all')
+    check('G8 sidecar gone: refused with a message; [stitch] and none kept, combo back',
+          bool(MSGS) and names(w.covariances[kO]) == ['stitch']
+          and w.covariance_optional.get(kO) == 'none' and cb.currentText() == 'none',
+          '%r %s' % (cb.currentText(), MSGS))
+    shutil.copy(ON_REF, side)
+    # the GOOD fixture has no optional_terms: hidden
+    _select(w, kA)
+    if kA not in w.covariances:
+        w.attach_covariance_to(kA, GOOD)
+    check('G8 GOOD attached: the control is hidden', not shown() and not cb.isEnabled())
+    _select(w, kO)
+    check('G8 reselecting the on_ref dataset shows its policy again',
+          shown() and cb.currentText() == 'none')
+    w.remove_covariance_from(kO)
+    check('G8 removing the covariance hides the control', not shown())
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     tmp = tempfile.mkdtemp(prefix='covgui_')
@@ -922,7 +1016,8 @@ def main():
                           (section_j1, (tmp,)),
                           (section_j2, (w, kA, kB, tmp)), (section_j4, (w, kA, kB)),
                           (section_j3, (w, kA, kB, tmp)),
-                          (section_j3_legacy, (tmp,)), (section_g7, (w, kA, tmp))):
+                          (section_j3_legacy, (tmp,)), (section_g7, (w, kA, tmp)),
+                          (section_g8, (w, kA, tmp))):
             try:
                 sec(*args)
             except Exception as e:
