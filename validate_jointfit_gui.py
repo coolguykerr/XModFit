@@ -442,7 +442,7 @@ def section_io5(xmodfit):
         for e in _sp.datasets:
             e.model._xmod_xexpr = (getattr(w.dataset_fits.get(e.name), '_xmod_xexpr', None)
                                    or w.xLineEdit.text())
-        _expect = jio.jpar_text(_sp, w._joint_settings(), base_dir=os.path.dirname(p))
+        _expect = jio.jpar_text(_sp, w._joint_settings(), base_dir=None)
         for e, b in zip(_sp.datasets, _before):
             if b == 'unset':
                 e.model.__dict__.pop('_xmod_xexpr', None)
@@ -457,8 +457,11 @@ def section_io5(xmodfit):
               (cols, [l for l in txt.splitlines() if l.startswith('#Columns')]))
         check('IO5 the dataset x expression (logspace) is written',
               ('#Xrange=%s' % logx) in txt)
-        check('IO5 relative dataset paths', '#Dataset: io5_a.txt' in txt
-              and '#Dataset: io5_b.txt' in txt and '<>' not in txt)
+        _dlines = [l[len('#Dataset: '):] for l in txt.splitlines() if l.startswith('#Dataset: ')]
+        check('IO5 absolute dataset paths (an older build can open the file; WS3 I3)',
+              len(_dlines) == 2 and all(os.path.isabs(d) and os.path.exists(d) for d in _dlines)
+              and [os.path.basename(d) for d in _dlines] == ['io5_a.txt', 'io5_b.txt']
+              and '<>' not in txt, _dlines)
         check('IO5 save shows the success box', len(calls['information']) == 1
               and not calls['warning'], calls)
 
@@ -493,6 +496,18 @@ def section_io5(xmodfit):
               'Loaded from disk' in info_text() and 'io5_a.txt' in info_text()
               and 'io5_b.txt' in info_text(), info_text())
         check('IO5 no file prompt when every file exists', not FILE_PROMPTS)
+        # load still accepts relative paths (a library export, or a file from a WS3 build)
+        prel = os.path.join(tmp, "io5_rel.jpar")
+        open(prel, 'w').write(jio.jpar_text(_sp, w._joint_settings(), base_dir=tmp))
+        check('IO5 the relative-path file really is relative',
+              '#Dataset: io5_a.txt' in open(prel).read())
+        w2r = xmodfit.XModFit()
+        reset()
+        w2r.loadJointFit(fname=prel)
+        check('IO5 a relative-path .jpar loads (both datasets associated)',
+              len(w2r.jointFitPanel.spec.datasets) == 2
+              and all(n in w2r.data for n in w2r.jointFitPanel.spec.dataset_names),
+              w2r.jointFitPanel.spec.dataset_names)
 
         # declined (No): only the loaded dataset is associated; nothing is read
         # from disk or built for the declined one (it is unreadable here, and its
@@ -500,7 +515,8 @@ def section_io5(xmodfit):
         pc = os.path.join(tmp, "io5_other.txt")      # two files: addData shows no dialog
         shutil.copy(pa, pc)
         lines = txt.splitlines()
-        i_b = lines.index('#Dataset: io5_b.txt')
+        i_b = next(k for k, l in enumerate(lines)
+                   if l.startswith('#Dataset: ') and l.endswith('io5_b.txt'))
         i_s = lines.index('#Single fitting parameters:', i_b)
         lines.insert(i_s + 2, 'zzb\t1\t0\t-inf\tinf\tNone\t0.1')
         pno = os.path.join(tmp, "io5_no.jpar")
@@ -581,7 +597,8 @@ def section_io5(xmodfit):
         # a model that cannot be built, and a saved value the model lacks
         bad = os.path.join(tmp, "io5_bad.jpar")
         lines = txt.splitlines()
-        i_b = lines.index('#Dataset: io5_b.txt')
+        i_b = next(k for k, l in enumerate(lines)
+                   if l.startswith('#Dataset: ') and l.endswith('io5_b.txt'))
         lines[i_b + 2] = '#Function: NoSuchModel'
         i_s = lines.index('#Single fitting parameters:')
         lines.insert(i_s + 2, 'zz\t1\t0\t-inf\tinf\tNone\t0.1')

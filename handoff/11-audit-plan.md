@@ -148,7 +148,13 @@ already found to be stated against a superseded implementation.
   direction: **PARTLY CONFIRMED 2026-12-03 by WS3** (`validate_joint_library.py` IO2, IO2b,
   IO2c: a pre-WS3 GUI-form file, including a block with no `#FitRange=`, loads in the new
   code; a new file read by a frozen copy of the pre-WS3 parser gives the same blocks, shares
-  and settings). Still open: a pre-August build (no column-limit code) reading a new file.
+  and settings). *Corrected 2026-12-03 (WS3 final review I3):* the second half is a check of
+  the old **parser** only (`parse_jpar`), not of an old build **loading** the file; path
+  resolution and model building were not exercised, and a pre-WS3 build resolves a relative
+  `#Dataset:` against the working directory. GUI Save Joint Fit writes absolute paths again
+  (IO5), so its files keep loading in older builds; library entries and `export` stay
+  relative and need a WS3 build. Still open: any older build (pre-WS3 or pre-August)
+  actually loading a new file.
 
 ## 7. P4 — never exercised live
 

@@ -7713,8 +7713,10 @@ class XModFit(QWidget, FitLibraryGuiMixin):
                     main_limits[e.name] = e.limits
                     e.limits = lim
         try:
-            text = jio.jpar_text(spec, self._joint_settings(),
-                                 base_dir=os.path.dirname(os.path.abspath(fname)))
+            # absolute paths, as before WS3, so an older build can still open the file;
+            # relative paths are written only inside library entries and by export
+            # (WS3 final review I3). Load accepts both.
+            text = jio.jpar_text(spec, self._joint_settings(), base_dir=None)
             with open(fname, 'w') as fh:
                 fh.write(text)
         except Exception:
