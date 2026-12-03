@@ -230,7 +230,8 @@ Run `tests/run_all.py --quick` before and after (doc 09).
 ## 8. Implementation record
 
 Implemented 2026-12-03 by `28-plan-optional-covariance-terms.md`, commits `58ef4ad` (the
-plan) to the T3 commit that adds this record, on `develop` (nothing pushed). Each task had a
+plan) to `e83ab34` (T3, which added this record), on `develop` (nothing pushed); the final
+review's fix wave (§8.8) followed in `40432b0`. Each task had a
 review; T1 and T2 needed one fix round each, and their re-reviews were clean. `2b89c39`
 ("doc 26 updated for LSS_Reader2 20205f78") is another session's docs commit interleaved on
 `develop`; it is not part of this work. Changed: `covariance_core.py`, `joint_fit_spec.py`,
@@ -254,7 +255,7 @@ Harnesses: `validate_covariance.py` (C9, C10), `validate_covariance_gui.py` (G7,
   `_cov_file` reloading with the attached policy, the WS3 library round trip.
   `fbb86e2` fix 1: the line is written as `applied` when the sidecar offers optional
   terms (R3); the joint panel's mode change keeps the §3.4 notes.
-- T3 (the commit that adds this record): the single-fit GUI control
+- `e83ab34` T3: the single-fit GUI control
   `covOptionalComboBox` (§3.5), test section G8, this record, doc 23 §4.1 / §5 item 1, the
   README index line for doc 28.
 
@@ -368,9 +369,15 @@ The full suite was not run for this work.
 
 - **Left to WS4:** the optional-terms control in the joint panel's `covTable` (T3 choice
   4); an editor for a named subset (script and `.jpar` only, §3.5).
+- **Deferred to WS4** (final review, finding 5): a §3.4 note pending on the host side
+  (from a `.xpar` loaded in the single-fit GUI, `_cov_pending_notes`) is consumed only by
+  the next single fit. A joint fit that inherits that covariance (`inherit_covariances`)
+  never reports it, so a user who goes straight from the old `.xpar` to a joint fit is not
+  told that `between_scan` is now included. The joint fit does include the term; only the
+  one-time note is lost.
 - **Deferred minors** (ledger, T2 review): the sidecar is loaded twice for the §3.4 note;
-  the joint §3.2 warning names the full `<n><>path` data key rather than the basename; the
-  v1 loader does not keep the file's top-level `producer` key, so the warning names
+  the joint §3.2 warning named the full `<n><>path` data key rather than the basename
+  (fixed in the final review's wave, §8.8); the v1 loader does not keep the file's top-level `producer` key, so the warning names
   `LSS_Reader2` from the fallback; re-picking the same sidecar path in the joint panel
   keeps the inherited policy (undocumented); a term name containing a comma would not
   round-trip through the policy line (no producer writes one).
@@ -380,3 +387,35 @@ The full suite was not run for this work.
   in `_covariance_header_lines`, `loadParameters` and `_apply_loaded_covariance`; the §3.2
   warnings in `_cov_set_x`; and T3's row in the fit dock with `_cov_sync_optional_combo` /
   `_cov_optional_changed` (one call added to `_cov_sync_mode_combo`).
+
+### 8.8 Final review fix wave
+
+The whole-branch review (after `e83ab34`) found one Important and five Minors. The
+reviewer's probes were a library entry fitted with `'none'` and stored without its
+`#CovOptional:` lines (a real pre-change entry: XModFit then ignored the term), and a GUI
+session loading an old `.xpar` and then a new one. Code and tests: `40432b0`; this record
+and the doc 23 wording: the docs commit that adds this subsection.
+
+| # | Finding | Change | Test (RED before, GREEN after) |
+|---|---|---|---|
+| 1 | (Important) A stale §3.4 note was reported for a file saved after this change. `attach_covariance_to` drops only the `_CovDowngrade` pending notes, and `_apply_loaded_covariance` wrote `_cov_pending_notes[key]` only when there were notes. Loading an old `.xpar` and then a new one with no fit between, or loading the old one, saving and reloading, left the note pending, and the next fit said "earlier XModFit versions ignored it". The pre-mode note ("saved before covariance modes existed") had the same latent pattern. | `_apply_loaded_covariance` replaces the dataset's pending reload notes with this load's, and pops the key when there are none: a parameter-file load supersedes an earlier one's reload notes (downgrades are already dropped by the attach). Covers both notes. | G7: "old .xpar then a new one, no fit between", "old .xpar resaved … and reloaded", "pre-mode .xpar then a new one" (no `remove_covariance_from` between the loads) |
+| 2 | (Minor) O1 did not test a real pre-change entry. Such an entry reopens without a result ("reproduction check failed … refit before MCMC"), with the §3.4 note in `jf.warnings`, and nothing linked the two. | `JointFit._optional_reload_hint`: when the reproduction check fails and a dataset's §3.4 note is on `warnings`, the warning ends "The entry was saved before XModFit read optional covariance terms, and between_scan is now included (applied by the producer), which explains the mismatch". | O1 "real pre-change entry": no result, one note per dataset, both terms in; the warning carries the sentence once, and is in the report's notes |
+| 3 | (Minor) The joint §3.2 warning and the joint §3.4 note printed the full `<n><>C:\…\D0.txt` key. | `covariance_core.dataset_label(key)` (the basename, as `xmodfit.py` names datasets) used by `Joint_Fit_Routines.perform_fit` and `joint_fit_io` (`.jpar` load). Two datasets on the same data file now give identical lines (accepted: the reviewer's choice of the GUI's naming). | C10.2: the warning names `D0.txt`; the old-`.jpar` notes are exactly `dataset D0.txt: <note>`, `dataset D1.txt: <note>`; the one-dataset note |
+| 4 | (Minor) An unrecognised policy word in a saved file (`Applied`) parsed as a one-name tuple and failed with "optional term 'Applied' is not in …". | `load_covariance`: a one-name tuple that matches no entry but matches a policy word case-insensitively is refused as "unknown optional-terms policy 'Applied' … the policy values are 'applied', 'all', 'none' (lower case)". Not accepted case-insensitively: the words stay exact, as `normalize_optional` requires. A future word that is not a case variant still gets the entries message (it is indistinguishable from a term name). | C9.8: `Applied`, `ALL`, `None` refused with the policy message; `('nonesuch',)` keeps the entries message |
+| 5 | (Minor) A host-side §3.4 note never reaches a joint fit that inherits the covariance. | Recorded, deferred to WS4 (§8.7). | — |
+| 6 | (Minor docs) Doc 23 §5 item 1 still said "Until this lands, report it whenever such an entry is dropped"; this record named "the T3 commit". | Sentence removed and the range given as `2659fd9`..`e83ab34` in doc 23 (only that hunk committed; another session's #440 row is left unstaged); `e83ab34` named here. | — |
+
+Revert evidence (scripted swap and restore, md5 checked after each): without the pop,
+G7 fails 3 of 104; without the hint, O1 fails 1 of 828; with the raw names, C10.2 fails 5
+of 312; without the policy-word branch, C9.8 fails 3 of 312.
+
+Check counts after the wave: `validate_covariance.py` 312, `validate_covariance_gui.py`
+104, `validate_joint_library.py` 828, `validate_jointfit_gui.py` 157,
+`validate_joint_ws1.py` 89, all passing.
+
+Quick suite (`tests/run_all.py --quick`, `QT_QPA_PLATFORM=offscreen`) on `40432b0`:
+**61 PASS, 0 FAIL, 8 SKIP, 0 TIMEOUT** (the same 8 skips as §8.6); no re-run needed. One
+other `python.exe` was running when it started, so the machine was not fully idle.
+
+Not changed: reopening the same pre-change entry again reports the §3.4 note again,
+because `live` does not rewrite the stored `.jpar` (an entry is immutable until updated).
