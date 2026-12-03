@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as _dt
 import glob
+import hashlib
 import json
 import os
 import uuid
@@ -306,7 +307,9 @@ class FitRecord:
 @dataclasses.dataclass
 class FitSummary:
     """One line of ``index.json`` / ``FitLibrary.list()``. ``refs`` are
-    ``(path, file_hash)`` per dataset; ``stale`` is filled by the staleness check."""
+    ``(path, file_hash)`` per dataset. ``stale`` (reasons) and ``stamps`` (per referenced
+    file ``[mtime, size, state]`` as last hashed, state ok/changed/unreadable/missing/
+    unknown) are written by ``FitLibrary.check_stale`` (spec 5.1, 5.2)."""
     id: str
     name: str
     kind: str
@@ -322,6 +325,7 @@ class FitSummary:
     stale: list
     portable: bool
     reopenable: bool
+    stamps: dict = dataclasses.field(default_factory=dict)
 
     def to_json(self):
         return {f.name: _jenc(getattr(self, f.name)) for f in dataclasses.fields(self)}
@@ -577,6 +581,51 @@ def dataset_file_hash(path, columns=None):
     return jdio.file_hash(d['x'], d['y'], d['yerr'])
 
 
+# ------------------------------------------------------------- staleness --
+_SETTLED = ('ok', 'changed', 'unreadable', 'unknown')
+_REASON = {'changed': '%s changed since this fit', 'missing': '%s not found',
+           'unreadable': '%s cannot be read'}
+
+
+def _sha1_file(path):
+    h = hashlib.sha1()
+    with open(path, 'rb') as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _aux_files(jtext, datasets, base):
+    """``[(what, abspath)]``: the non-data files an entry references (covariance, raw,
+    model files), in a fixed order, each path once; the order pairs them with the
+    ``aux`` hashes stored in ``result.json``."""
+    import joint_fit_io as jio
+    out = [(w, q) for w, q in _jpar_files(jtext, base) if w != 'data file']
+    for d in datasets:
+        for v in (d.model_files or {}).values():
+            if _pathlike(v) and v not in ('None', 'none'):
+                out.append(('model file', jio._resolve(v, base)))
+    seen, res = set(), []
+    for w, q in out:
+        if os.path.normcase(q) not in seen:
+            seen.add(os.path.normcase(q))
+            res.append((w, q))
+    return res
+
+
+def _aux_hashes(jtext, datasets, base):
+    """The ``aux`` list of ``result.json``: ``{'what', 'sha1'}`` per ``_aux_files``
+    entry (sha1 None when the file is not there to read)."""
+    out = []
+    for w, q in _aux_files(jtext, datasets, base):
+        try:
+            h = _sha1_file(q) if os.path.isfile(q) else None
+        except OSError:
+            h = None
+        out.append({'what': w, 'sha1': h})
+    return out
+
+
 def embedded_from_files(doc, arrays):
     """Rebuild the ``embedded`` dict ``joint_fit_io.spec_from_jpar(embedded=...)`` takes
     from an entry's ``result.json`` doc and ``.npz`` arrays: ``{label: {'x', 'y',
@@ -647,6 +696,7 @@ class FitLibrary:
         self._mem = {}          # in memory: {id: (jpar_text, result_doc, arrays)}
         self._docs = {}         # cache of result.json docs (on disk)
         self._summaries = {}    # {id: FitSummary}
+        self._checked = False   # check_stale has run since the last write
         if self.path is not None:
             os.makedirs(self.path, exist_ok=True)
             self._open()
@@ -691,7 +741,8 @@ class FitLibrary:
     def _scan(self):
         """Rebuild ``index.json`` from ``*.result.json``. An unreadable entry is listed
         in ``problems`` and ignored."""
-        self._summaries, self._docs = {}, {}
+        prev = self._summaries
+        self._summaries, self._docs, self._checked = {}, {}, False
         for eid in sorted(self._result_ids()):
             try:
                 doc = _read_json(self._file(eid, _EXT_RESULT))
@@ -700,7 +751,7 @@ class FitLibrary:
                 self.problems.append('%s: result.json unreadable (%s: %s); the entry is '
                                      'ignored' % (eid, type(e).__name__, e))
                 continue
-            self._summaries[eid] = _summary(rec)
+            self._summaries[eid] = _summary(rec, prev.get(eid))
         self._write_index()
 
     def _write_index(self):
@@ -711,7 +762,7 @@ class FitLibrary:
             return
         try:
             _atomic_json(os.path.join(self.path, _INDEX),
-                         {'format': FORMAT, 'entries': [s.to_json() for s in self.list()]})
+                         {'format': FORMAT, 'entries': [s.to_json() for s in self._listed()]})
         except OSError as e:
             msg = ('index.json not written (%s: %s); it is rebuilt from the entries on '
                    'the next open' % (type(e).__name__, e))
@@ -728,7 +779,9 @@ class FitLibrary:
             _atomic_text(self._file(eid, _EXT_JPAR), jtext)
             _atomic_json(self._file(eid, _EXT_RESULT), doc)
             self._docs[eid] = doc
-        self._summaries[eid] = _summary(FitRecord.from_json(doc['record']))
+        self._summaries[eid] = _summary(FitRecord.from_json(doc['record']),
+                                        self._summaries.get(eid))
+        self._checked = False
 
     def _write_doc(self, eid, doc):
         """Rewrite only ``result.json`` (a rename, notes, promote) and the index."""
@@ -738,7 +791,9 @@ class FitLibrary:
         else:
             _atomic_json(self._file(eid, _EXT_RESULT), doc)
             self._docs[eid] = doc
-        self._summaries[eid] = _summary(FitRecord.from_json(doc['record']))
+        self._summaries[eid] = _summary(FitRecord.from_json(doc['record']),
+                                        self._summaries.get(eid))
+        self._checked = False
         self._write_index()
 
     def _need(self, eid):
@@ -789,6 +844,7 @@ class FitLibrary:
                                           self.path, uuid.uuid4().hex, self._created())
         eid = doc['record']['id']
         self._write_entry(eid, jtext, doc, arrays)
+        self._refresh(eid, trust=True)          # the files are as they were just read
         self._write_index()
         return eid
 
@@ -797,7 +853,7 @@ class FitLibrary:
         the oldest autosaved entries beyond ``autosave_cap`` (saved ones never)."""
         name = 'autosave ' + _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         eid = self.add(jf, name, kind='autosaved', parent=parent)
-        auto = [s for s in self.list() if s.kind == 'autosaved']
+        auto = self._listed('autosaved')
         for s in auto[:max(0, len(auto) - max(0, self.autosave_cap))]:
             self.remove(s.id)
         return eid
@@ -836,9 +892,17 @@ class FitLibrary:
 
     def list(self, kind=None):
         """Summaries in creation order, optionally only ``kind`` ('saved'/'autosaved')."""
+        if not self._checked:
+            self.check_stale()
+        return self._listed(kind)
+
+    def _listed(self, kind=None):
+        """``list`` without the staleness check; copies, so a caller cannot alias the
+        internal summaries."""
         out = sorted(self._summaries.values(), key=_order)
         return [dataclasses.replace(s, displays=list(s.displays), refs=list(s.refs),
-                                    stale=list(s.stale))
+                                    stale=list(s.stale),
+                                    stamps={k: list(v) for k, v in s.stamps.items()})
                 for s in out if kind is None or s.kind == kind]
 
     def remove(self, eid):
@@ -854,7 +918,116 @@ class FitLibrary:
                     os.remove(p)
             self._docs.pop(eid, None)
         del self._summaries[eid]
+        self._checked = False
         self._write_index()
+
+    # ------------------------------------------------ staleness (Task 8) --
+    def check_stale(self):
+        """Spec 5.2: ``{id: [reason, ...]}`` for the entries with a referenced file
+        (data, covariance, raw, model file) that changed or is gone. A file is
+        re-hashed only when its ``(mtime, size)`` differs from the stamp in the index
+        (a changed mtime with the same content is not stale). Reasons read
+        ``'<file> changed since this fit'`` / ``'<file> not found'``; they and the
+        stamps are written to the summaries and ``index.json``. Embedded datasets have
+        no file. Never raises: a file that cannot be checked is reported in
+        ``problems`` (``list`` calls this once after each write)."""
+        memo, flagged, dirty = {}, {}, False
+        for eid in sorted(self._summaries):
+            try:
+                dirty |= self._check(eid, memo)
+            except Exception as e:               # noqa: BLE001 -- degrade, report
+                msg = '%s: cannot check for stale files (%s: %s)' % (eid, type(e).__name__, e)
+                if msg not in self.problems:
+                    self.problems.append(msg)
+            if self._summaries[eid].stale:
+                flagged[eid] = list(self._summaries[eid].stale)
+        self._checked = True
+        if dirty:
+            self._write_index()
+        return flagged
+
+    def _refresh(self, eid, trust=False, write=True):
+        """Check one entry now (and persist a change); its reasons. ``trust``: files
+        with no stamp are taken as unchanged (a fit just stored)."""
+        try:
+            if self._check(eid, {}, trust) and write:
+                self._write_index()
+        except Exception as e:                   # noqa: BLE001 -- degrade, report
+            self.problems.append('%s: cannot check for stale files (%s: %s)'
+                                 % (eid, type(e).__name__, e))
+        return list(self._summaries[eid].stale)
+
+    def _expect(self, eid):
+        """``{normcase path: (path, kind, expected hash | None, columns)}`` in a fixed
+        order: the data files of the record, then ``_aux_files`` with their ``aux``
+        hashes (None for an entry stored before they were recorded)."""
+        import joint_fit_io as jio
+        doc = self._doc(eid)
+        rec = FitRecord.from_json(doc['record'])
+        out = {}
+        for d in rec.datasets:
+            if not d.embedded and _pathlike(d.path):
+                q = jio._resolve(d.path, self.path)
+                out.setdefault(os.path.normcase(q), (q, 'data', d.file_hash, d.columns))
+        aux = doc.get('aux') or []
+        for n, (what, q) in enumerate(_aux_files(self._jpar(eid), rec.datasets, self.path)):
+            h = aux[n].get('sha1') if n < len(aux) and aux[n].get('what') == what else None
+            out.setdefault(os.path.normcase(q), (q, what, h, None))
+        return out
+
+    def _check(self, eid, memo, trust=False):
+        """Update one summary's ``stamps`` and ``stale``; True when either changed."""
+        s = self._summaries[eid]
+        exp = None
+        if trust or not s.stamps:
+            exp = self._expect(eid)
+            keys = [v[0] for v in exp.values()]
+        else:
+            keys = list(s.stamps)
+        new, reasons = {}, []
+        for q in keys:
+            try:
+                st = os.stat(q)
+                cur = (float(st.st_mtime), int(st.st_size))
+            except OSError:
+                cur = None
+            prev = s.stamps.get(q)
+            if cur is None:
+                state, cur = 'missing', (0.0, -1)
+            elif trust and prev is None:
+                state = 'ok'
+            elif prev and (prev[0], prev[1]) == cur and prev[2] in _SETTLED:
+                state = prev[2]
+            else:
+                if exp is None:
+                    exp = self._expect(eid)
+                _q, kind, want, cols = exp.get(os.path.normcase(q), (q, None, None, None))
+                state = self._hash_state(q, kind, want, cols, cur, memo)
+            new[q] = [cur[0], cur[1], state]
+            if state in _REASON:
+                reasons.append(_REASON[state] % os.path.basename(q))
+            elif state == 'unknown':
+                msg = ('cannot check %s: no hash of it was recorded with this entry'
+                       % os.path.basename(q))
+                if msg not in self.problems:
+                    self.problems.append(msg)
+        changed = new != s.stamps or reasons != s.stale
+        s.stamps, s.stale = new, reasons
+        return changed
+
+    @staticmethod
+    def _hash_state(q, kind, want, cols, cur, memo):
+        if want is None:
+            return 'unknown'
+        key = (os.path.normcase(q), cur, kind == 'data', repr(cols))
+        if key not in memo:
+            try:
+                memo[key] = (dataset_file_hash(q, cols) if kind == 'data'
+                             else _sha1_file(q))
+            except Exception:                    # noqa: BLE001 -- reported as unreadable
+                memo[key] = None
+        got = memo[key]
+        return 'unreadable' if got is None else ('ok' if got == want else 'changed')
 
     # ------------------------------------------------ reopening (Task 7) --
     def spec(self, eid, data=None, resolve=None, classes=None, relocate_all=True):
@@ -897,8 +1070,10 @@ class FitLibrary:
                                 % (type(e).__name__, e,
                                    ('; ' + '; '.join(why)) if why else ''))
             self._apply_moves(report, False, why='the entry could not be reopened')
+            report.notes.extend(self._refresh(eid, write=False))   # nothing on disk
             return None, report
         self._apply_moves(report, relocate_all)
+        report.notes.extend(self._refresh(eid))
         lost = [n for n in report.notes if 'fitted without it' in n]
         cov_lost = [w for o in jf.objectives for w in (o.get('cov_notes') or [])]
         complete = (not missing and not report.not_found and not report.skipped
@@ -1005,7 +1180,7 @@ class FitLibrary:
         fn = _prefix_fn(old_prefix, new_prefix, self.path, guard=guard, counts=counts)
         same = lambda p: p                      # noqa: E731
         changed = []
-        for s in self.list():
+        for s in self._listed():
             jtext, doc = self._jpar(s.id), self._doc(s.id)
             j0, d0 = _rewrite_entry(jtext, doc, same, self.path)
             j2, d2 = _rewrite_entry(jtext, doc, fn, self.path)
@@ -1018,6 +1193,8 @@ class FitLibrary:
             else:
                 _atomic_text(self._file(s.id, _EXT_JPAR), j2)
             self._write_doc(s.id, d2)
+            self._summaries[s.id].stamps = {}     # the paths moved: re-stamp them
+            self._summaries[s.id].stale = []
             changed.append(s.id)
         return changed, counts
 
@@ -1045,7 +1222,7 @@ class FitLibrary:
         new = os.path.normpath(os.path.abspath(path))
         os.makedirs(new, exist_ok=True)
         moved = [(s.id,) + _rebase(*self._load(s.id)[:2], self.path, new)
-                 + (self._arrays(s.id),) for s in self.list()]
+                 + (self._arrays(s.id),) for s in self._listed()]
         # a write that fails part-way leaves this library as it was: nothing is lost
         old = self.path, self._mem, self._docs, self._summaries
         self.path, self._mem, self._docs, self._summaries = new, {}, {}, {}
@@ -1058,7 +1235,9 @@ class FitLibrary:
         self._write_index()
 
 
-def _summary(rec):
+def _summary(rec, prev=None):
+    """The index line of ``rec``; the staleness state of ``prev`` (the entry's earlier
+    summary) is carried over, so a rebuild never loses it."""
     res = rec.result or {}
     return FitSummary(
         id=rec.id, name=rec.name, kind=rec.kind, created=rec.created,
@@ -1067,8 +1246,10 @@ def _summary(rec):
         n_free=sum(1 for p in rec.params.values() if p.get('vary')),
         n_shared=sum(1 for s in rec.param_state.values() if s.startswith('shared(')),
         chisqr=res.get('chisqr'), redchi=res.get('redchi'), label=res.get('label'),
-        parent=rec.parent, stale=[], portable=bool(rec.portable),
-        reopenable=bool(rec.reopenable[0]))
+        parent=rec.parent, portable=bool(rec.portable),
+        reopenable=bool(rec.reopenable[0]),
+        stale=list(prev.stale) if prev else [],
+        stamps={k: list(v) for k, v in prev.stamps.items()} if prev else {})
 
 
 def _settings_as_run(jf, snap):
@@ -1221,5 +1402,5 @@ def _build_entry(jf, name, notes, kind, parent, sources, base, eid, created):
         var_names=tuple(snap.var_names), covar=snap.covar,
         portable=_all_relative(paths, base), reopenable=reopenable)
     doc = {'format': FORMAT, 'record': rec.to_json(), 'embedded': items,
-           'snapshot': snap_json}
+           'snapshot': snap_json, 'aux': _aux_hashes(jtext, refs, base)}
     return jtext, doc, arrays

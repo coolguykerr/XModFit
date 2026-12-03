@@ -2443,6 +2443,183 @@ def test_st2b_partial_move():                   # Task 7 fix round 1
           np.isnan(r.aic) and np.isnan(r.bic))
 
 
+# -------------------------------------------------------------------- St-a --
+def _bump(path, dt=10.0):
+    """Move a file's mtime on by ``dt`` seconds (a coarse clock must not hide an edit)."""
+    st = os.stat(path)
+    os.utime(path, (st.st_atime + dt, st.st_mtime + dt))
+
+
+def _rewrite_y(path, dy):
+    """Edit a data file's y column in place (the first point shifted by ``dy``)."""
+    curves, _, _ = jdio.read_data_file(path)
+    d = next(iter(curves.values()))
+    y = np.array(d['y'], float)
+    y[0] += dy
+    write_data(path, d['x'], y, d['yerr'])
+    _bump(path)
+
+
+def test_st1_stale():                           # T-St1
+    import json
+    import joint_fit_library as jlib
+    base = _lfolder('St1')
+    data = _lfolder(os.path.join('St1', 'data'))
+    elsewhere = _lfolder(os.path.join('St1', 'elsewhere'))
+    lib = jlib.FitLibrary(os.path.join(base, 's.jfits'))
+    jf, _ = files_jf(2, folder=data, seed=0); fit(jf)
+    i_a = lib.add(jf, 'a')
+    jf, _ = files_jf(2, folder=data, seed=0); fit(jf)         # same bytes, newer mtime
+    i_b = lib.add(jf, 'b')
+    jf, _ = files_jf(2, folder=elsewhere, seed=9); fit(jf)
+    i_c = lib.add(jf, 'c')
+    check('St1 fresh library: nothing stale', lib.check_stale() == {} and
+          all(s.stale == [] for s in lib.list()))
+    snap_a_old = lib.snapshot(i_a)
+    d1 = os.path.join(data, 'D1.txt')
+    t0 = os.stat(d1).st_mtime
+    _rewrite_y(d1, 0.05)
+    st = lib.check_stale()
+    check('St1 flags exactly', set(st) == {i_a, i_b}, repr(st))
+    check('St1 reason text', st.get(i_a) == ['D1.txt changed since this fit'], repr(st))
+    check('St1 summaries carry it', {s.id: s.stale for s in lib.list()} ==
+          {i_a: st[i_a], i_b: st[i_b], i_c: []})
+    # a write (rename, a new entry) keeps the reasons
+    lib.update(i_a, name='a2')
+    jfx, _ = files_jf(2, folder=elsewhere, seed=9); fit(jfx)
+    lib.add(jfx, 'd')
+    check('St1 survive writes', [s.stale for s in lib.list() if s.id in (i_a, i_b)] ==
+          [st[i_a], st[i_b]], repr([s.stale for s in lib.list()]))
+    # list() returns copies
+    lib.list()[0].stale.append('junk')
+    check('St1 list copies', all('junk' not in s.stale for s in lib.list()))
+    # index.json holds them; a reopen keeps them; a rebuilt index too
+    ip = os.path.join(lib.path, 'index.json')
+    with open(ip) as fh:
+        ent = {e['id']: e for e in json.load(fh)['entries']}
+    check('St1 index holds reasons and stamps',
+          ent[i_a]['stale'] == st[i_a] and len(ent[i_a]['stamps']) == 2 and
+          all(len(v) == 3 for v in ent[i_a]['stamps'].values()), repr(ent[i_a]))
+    lib2 = jlib.FitLibrary(lib.path)
+    check('St1 reopen keeps reasons', [s.stale for s in lib2.list() if s.id == i_a] ==
+          [st[i_a]])
+    os.remove(ip)
+    lib3 = jlib.FitLibrary(lib.path)
+    check('St1 rebuilt index keeps reasons',
+          {s.id: s.stale for s in lib3.list()} == {s.id: s.stale for s in lib.list()})
+    # hashing only when (mtime, size) moved
+    real = jlib.dataset_file_hash
+    calls = []
+
+    def spy(path, columns=None):
+        calls.append(os.path.basename(path))
+        return real(path, columns)
+    jlib.dataset_file_hash = spy
+    try:
+        lib.check_stale()
+        check('St1 unchanged stamps: no rehash', calls == [], repr(calls))
+        d0 = os.path.join(elsewhere, 'D0.txt')
+        _bump(d0)                                       # mtime only, same content
+        st2 = lib.check_stale()
+        check('St1 mtime only: rehashed once per entry, not stale',
+              calls == ['D0.txt'] and i_c not in st2, repr((calls, st2)))
+        calls[:] = []
+        lib.check_stale()
+        check('St1 new stamp remembered', calls == [], repr(calls))
+        # a write keeps the reasons and the stamps: visible at once, nothing rehashed
+        lib.update(i_a, name='a3')
+        check('St1 write keeps reasons in the summary', lib._summaries[i_a].stale ==
+              st[i_a] and len(lib._summaries[i_a].stamps) == 2,
+              repr(lib._summaries[i_a]))
+        lib.list()
+        check('St1 write keeps stamps: no rehash', calls == [], repr(calls))
+    finally:
+        jlib.dataset_file_hash = real
+    # live adds the reason to the report before proceeding
+    jf2, rep = lib.live(i_a, classes=CLASSES)
+    check('St1 live notes the reason', any('D1.txt changed since this fit' in n
+                                           for n in rep.notes), repr(rep.notes))
+    check('St1 live of the stale entry has no result', jf2 is not None and jf2.result is None)
+    jf3, rep3 = lib.live(i_c, classes=CLASSES)
+    check('St1 live of a fresh entry: no stale note', not any('changed since' in n
+                                                           for n in rep3.notes))
+    # a fresh fit on the edited data is refused; two entries on the old data compare
+    jfe, _ = files_jf(2, folder=_lfolder(os.path.join('St1', 'edited')), seed=0)
+    jfe.objectives[1]['y'] = np.array(jfe.objectives[1]['y'], float) + 0.05
+    fit(jfe)
+    try:
+        jfst.check_comparable(jfe.last_snapshot, snap_a_old)
+        msg = None
+    except jfst.NotComparable as e:
+        msg = str(e)
+    check('St1 fresh fit on edited data refused, names D1',
+          msg is not None and 'D1' in msg and 'differs' in msg, repr(msg))
+    try:
+        jfst.check_comparable(lib.snapshot(i_a), lib.snapshot(i_b))
+        ok = True
+    except jfst.NotComparable as e:
+        ok = repr(e)
+    check('St1 two stale entries on the same old data compare', ok is True, repr(ok))
+    # a file that is gone
+    os.remove(os.path.join(elsewhere, 'D0.txt'))
+    st3 = lib.check_stale()
+    check('St1 missing file', st3.get(i_c) == ['D0.txt not found'], repr(st3))
+    jf4, rep4 = lib.live(i_c, classes=CLASSES)
+    check('St1 live notes not found', any('D0.txt not found' in n for n in rep4.notes))
+    # it comes back: not stale again
+    write_data(os.path.join(elsewhere, 'D0.txt'), *[
+        np.array(next(iter(jdio.read_data_file(os.path.join(data, 'D0.txt'))[0].values()))[k],
+                 float) for k in ('x', 'y')])
+    st4 = lib.check_stale()
+    check('St1 restored with other content is stale again', i_c in st4, repr(st4))
+
+
+def test_st1b_other_files():
+    """Covariance sidecar and model file: sha1 recorded at add time."""
+    import json
+    import joint_fit_library as jlib
+    lib, jf, paths, tmpl, data, pdb = _fileline_lib('St1b', nds=2)
+    i = lib.add(jf, 'x')
+    mem = jlib.FitLibrary(None)
+    j = mem.add(jf, 'm')
+    check('St1b fresh', lib.check_stale() == {} and mem.check_stale() == {})
+    doc = json.load(open(os.path.join(lib.path, i + '.result.json')))
+    check('St1b hashes recorded', len(doc.get('aux', [])) >= 3 and
+          all(a.get('sha1') for a in doc['aux']), repr(doc.get('aux')))
+    cp = os.path.join(data, 'D1.cov.json')
+    with open(cp) as fh:
+        txt = fh.read()
+    with open(cp, 'w') as fh:
+        fh.write(txt.replace('"terms"', ' "terms"'))        # content differs, size moves
+    _bump(cp)
+    st = lib.check_stale()
+    check('St1b covariance changed', st.get(i) == ['D1.cov.json changed since this fit'],
+          repr(st))
+    with open(tmpl, 'w') as fh:
+        fh.write('3.0\n')
+    _bump(tmpl)
+    st = lib.check_stale()
+    check('St1b model file changed too', st.get(i) == [
+        'D1.cov.json changed since this fit', 'model.pdb changed since this fit'] or
+        sorted(st.get(i, [])) == ['D1.cov.json changed since this fit',
+                                  'model.pdb changed since this fit'], repr(st))
+    # an entry written before the hashes existed: "cannot check", not stale
+    ids = lib.list()[0].id
+    rp = os.path.join(lib.path, ids + '.result.json')
+    doc = json.load(open(rp))
+    doc.pop('aux')
+    with open(rp, 'w') as fh:
+        json.dump(doc, fh)
+    _bump(rp)                                 # newer than index.json
+    lib2 = jlib.FitLibrary(lib.path)
+    st = lib2.check_stale()
+    check('St1b old entry: data checked, others "cannot check"',
+          st == {} and any('cannot check' in p and 'model.pdb' in p for p in lib2.problems),
+          repr((st, lib2.problems)))
+    # in memory: no stamps on disk, still works
+    check('St1b in memory flags changes', set(mem.check_stale()) == {j})
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -2457,7 +2634,7 @@ def main():
               test_l2d_other_drive, test_a1b_cap, test_e1_embedded,
               test_l2e_failures_degrade, test_l1_live_reproduces, test_l1d_model_missing,
               test_l3_mcmc_after_reopen, test_st2_moved_and_zipped,
-              test_st2b_partial_move):
+              test_st2b_partial_move, test_st1_stale, test_st1b_other_files):
         t()
     return finish()
 
