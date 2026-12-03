@@ -45,15 +45,39 @@ def _cat(state):
     return 'shared' if state.startswith('shared(') else state
 
 
+def _shown(rec, mk):
+    """The state of master ``mk`` as shown: ``param_state``, plus ``', fixed'`` for a
+    shared master that does not vary (``param_state`` says only ``shared(n)``)."""
+    s = rec.param_state.get(mk)
+    if s and s.startswith('shared(') and not (rec.params.get(mk) or {}).get('vary', True):
+        return s + ', fixed'
+    return s
+
+
+def _flags(state):
+    """The set of ``_FLAGS`` a shown state carries (``'shared(4), fixed'``: both)."""
+    if state is None:
+        return None
+    out = set()
+    if state.startswith('shared('):
+        out.add('shared')
+    if state == 'fixed' or state.endswith(', fixed'):
+        out.add('fixed')
+    if state == 'expr':
+        out.add('expr')
+    return out
+
+
 def _num(v, fmt='%.4g'):
     return '-' if v is None else fmt % v
 
 
 def _cell(par, state):
-    """``value +- stderr [state]`` (no ``+-`` without a stderr, or when fixed)."""
-    if par is None:
+    """``value +- stderr [state]`` (no ``+-`` without a stderr, or when fixed); ``-``
+    when there is no value."""
+    if par is None or par.get('value') is None:
         return '-'
-    if par.get('stderr') is None or state == 'fixed':
+    if par.get('stderr') is None or 'fixed' in _flags(state or ''):
         return '%.6g [%s]' % (par['value'], state)
     return '%.6g +- %.2g [%s]' % (par['value'], par['stderr'], state)
 
@@ -97,21 +121,28 @@ def _model_order(lib, eid, rec):
 def _pair(lib, ra, rb):
     """``{a position: b position}``: each dataset of A with the same dataset of B
     (identity: path + ``file_hash``, embedded by ``file_hash``), each B dataset used
-    once, the same position preferred."""
+    once. Among the matches, one with the same window and data_hash (``key``) comes
+    first (one file fitted at two windows), then the same position, then order."""
     import joint_fit_library as jlib
     pa = [lib._ref_path(r) for r in ra.datasets]
     pb = [lib._ref_path(r) for r in rb.datasets]
+
+    def kd(rec, i):
+        try:
+            d = rec.key['datasets'][i]
+            return (tuple(d['window']), d['data_hash'])
+        except Exception:                        # noqa: BLE001 -- no key: identity only
+            return None
     used, out = set(), {}
     for i, r in enumerate(ra.datasets):
-        cand = ([i] if i < len(rb.datasets) else []) + list(range(len(rb.datasets)))
-        for j in cand:
-            if j in used:
-                continue
-            if jlib._same_dataset(pa[i], lambda cols, h=r.file_hash: h, pb[j],
-                                  rb.datasets[j]):
-                used.add(j)
-                out[i] = j
-                break
+        ka = kd(ra, i)
+        cand = [j for j in range(len(rb.datasets)) if j not in used
+                and jlib._same_dataset(pa[i], lambda cols, h=r.file_hash: h, pb[j],
+                                       rb.datasets[j])]
+        cand.sort(key=lambda j: (ka is None or kd(rb, j) != ka, j != i, j))
+        if cand:
+            used.add(cand[0])
+            out[i] = cand[0]
     return out
 
 
@@ -128,7 +159,7 @@ def _state(rec, pos, lk):
     if pos is None:
         return None
     mk = rec.local_map[pos].get(lk)
-    return None if mk is None else rec.param_state.get(mk)
+    return None if mk is None else _shown(rec, mk)
 
 
 def _differences(lib, id_ref, id_e):
@@ -157,10 +188,10 @@ def _differences(lib, id_ref, id_e):
             if se is None:
                 items.append('-param: %s' % lk)
                 continue
-            cr, ce = _cat(sr), _cat(se)
-            items += ['-%s: %s' % (f, lk) for f in _FLAGS if cr == f != ce]
-            items += ['+%s: %s' % (f, lk) for f in _FLAGS if ce == f != cr]
-            if cr == ce == 'shared':
+            fr, fe = _flags(sr), _flags(se)
+            items += ['-%s: %s' % (f, lk) for f in _FLAGS if f in fr and f not in fe]
+            items += ['+%s: %s' % (f, lk) for f in _FLAGS if f in fe and f not in fr]
+            if 'shared' in fr and 'shared' in fe:
                 gr = {(pairs.get(a), k) for a, k in ep_r[rr.local_map[i][lk]]}
                 ge = {(b, k) for b, k in ep_e[re_.local_map[j][lk]] if b in inv}
                 if gr != ge:
@@ -203,11 +234,16 @@ def format_library_table(lib, ids=None, reference=None):
         if i not in sums:
             raise KeyError('no entry %r in the library' % (i,))
     ref = sums[reference]
-    ref_snap = lib.snapshot(reference)
+    try:
+        ref_snap = lib.snapshot(reference)
+    except Exception as e:
+        raise ValueError("the reference entry '%s' (%s) cannot be read, so nothing can "
+                         "be ranked against it (%s: %s)"
+                         % (ref.name, reference, type(e).__name__, e)) from e
     ranked, refused, failed = [], [], []
     for i in ids:
         if i == reference:
-            ranked.append((0.0, None, i))
+            ranked.append((0.0, None, i, '(reference)'))
             continue
         try:
             c = jfst.compare_fits(ref_snap, lib.snapshot(i))
@@ -217,14 +253,22 @@ def format_library_table(lib, ids=None, reference=None):
         except Exception as e:                   # noqa: BLE001 -- degrade, report
             failed.append((i, '%s: %s' % (type(e).__name__, e)))
             continue
-        ranked.append((c.sum_d, c.z, i))
+        if not np.isfinite(c.sum_d):             # never ranked arbitrarily
+            failed.append((i, 'Delta is not finite (%r)' % (c.sum_d,)))
+            continue
+        try:
+            diff = _cap(_differences(lib, reference, i))
+        except Exception as e:                   # noqa: BLE001 -- degrade, report
+            failed.append((i, 'differences could not be read (%s: %s)'
+                           % (type(e).__name__, e)))
+            continue
+        ranked.append((c.sum_d, c.z, i, diff))
     order = sorted(range(len(ranked)), key=lambda k: (-ranked[k][0], k))
     rows = [('#', 'kind', 'name', 'date', 'nds', 'free', 'shared', 'chi2_red', 'Delta',
              'z', 'stale', 'objective', 'differences')]
     for n, k in enumerate(order, 1):
-        sd, z, i = ranked[k]
+        sd, z, i, diff = ranked[k]
         s = sums[i]
-        diff = '(reference)' if i == reference else _cap(_differences(lib, reference, i))
         rows.append((str(n), _kind(s.kind), s.name, _date(s.created), str(len(s.displays)),
                      str(s.n_free), str(s.n_shared), _num(s.redchi),
                      '%+.4g' % sd, _num(z, '%.2f'), 'yes' if s.stale else '',
@@ -275,8 +319,8 @@ def format_param_diff(lib, id_a, id_b):
 
     def cells(i, j, lk):
         ma, mb = master(ra, i, lk), master(rb, j, lk)
-        return (_cell(ra.params.get(ma), ra.param_state.get(ma)) if ma else '-',
-                _cell(rb.params.get(mb), rb.param_state.get(mb)) if mb else '-')
+        return (_cell(ra.params.get(ma), _shown(ra, ma)) if ma else '-',
+                _cell(rb.params.get(mb), _shown(rb, mb)) if mb else '-')
 
     shared, per = [], []
     done = set()
@@ -433,7 +477,7 @@ def dataset_history(lib, dataset, ids=None, correlations=False, reference=None):
                 mk = rec.local_map[p][lk]
                 par = rec.params.get(mk) or {}
                 h.cells[(lk, col)] = (par.get('value'), par.get('stderr'),
-                                      rec.param_state.get(mk))
+                                      _shown(rec, mk))
     if not h.ids:
         return h
     if reference is None:

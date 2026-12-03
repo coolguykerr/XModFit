@@ -3151,6 +3151,117 @@ def test_d1b_same_file_twice():                 # two datasets on one file stay 
           ('0.25 [fixed]' in pd) and ('%.6g' % jf.result.params['d1_b'].value) in pd, pd)
 
 
+def _two_window_jf(paths, order):
+    """D0, then D1 twice at the windows ``order`` ('full' / 'low'); fitted."""
+    from Joint_Fit_Routines import JointFit
+    jf = JointFit()
+    for k, p in enumerate((paths[0], paths[1], paths[1])):
+        curves, _, _ = jdio.read_data_file(p)
+        d = next(iter(curves.values()))
+        jf.add_dataset('%d<>%s' % (k, p), funcClass=Line, x=d['x'], y=d['y'], yerr=d['yerr'])
+    jf.build_master_params(groups=[jf.share_all('a')])
+    for k in jf.master_params:
+        jf.master_params[k].vary = True
+    win = {'full': (X[0], X[-1]), 'low': (X[0], X[20])}
+    fit(jf, ranges={1: win[order[0]], 2: win[order[1]]})
+    return jf
+
+
+def test_c3_fix_round1():                        # Task 10 fix round 1
+    import dataclasses as dc
+    import joint_fit_library as jlib
+    import joint_fit_compare as jcmp
+    data = _lfolder(os.path.join('C3', 'data'))
+    lib = jlib.FitLibrary(None)
+    # 1. fixing a shared parameter is a difference, and is shown
+    jr, paths = files_jf(3, folder=data)
+    fit(jr)
+    ir = lib.add(jr, 'a shared free')
+    jx, _p = files_jf(3, folder=data)
+    jx.master_params['a'].vary = False
+    jx.master_params['a'].value = A_TRUE
+    fit(jx)
+    ix = lib.add(jx, 'a shared fixed')
+    check('C3 precondition: param_state unchanged (shared(3))',
+          lib.get(ix).param_state['a'] == 'shared(3)' and not lib.get(ix).params['a']['vary'])
+    check('C3 fixing a shared a: +fixed: a', jcmp._differences(lib, ir, ix) == ['+fixed: a'],
+          repr(jcmp._differences(lib, ir, ix)))
+    check('C3 the reverse: -fixed: a', jcmp._differences(lib, ix, ir) == ['-fixed: a'],
+          repr(jcmp._differences(lib, ix, ir)))
+    t = jlib.format_library_table(lib)
+    check('C3 the table shows it', '+fixed: a' in _row(t, ' a shared fixed '), t)
+    h = jlib.dataset_history(lib, paths[1])
+    check('C3 history cell state', h.cells[('a', ix)][2] == 'shared(3), fixed'
+          and h.cells[('a', ir)][2] == 'shared(3)', repr(h.cells))
+    ht = jlib.format_dataset_history(h)
+    check('C3 history text: fixed marker, no +-', ('%.6g [shared(3), fixed]' % A_TRUE) in ht,
+          ht)
+    pd = jlib.format_param_diff(lib, ir, ix)
+    check('C3 diff text: fixed marker', ('%.6g [shared(3), fixed]' % A_TRUE) in pd, pd)
+    # 2. one file at two windows in both entries, in opposite orders
+    j1 = _two_window_jf(paths, ('full', 'low'))
+    i1 = lib.add(j1, 'full then low')
+    j2 = _two_window_jf(paths, ('low', 'full'))
+    i2 = lib.add(j2, 'low then full')
+    r1, r2 = lib.get(i1), lib.get(i2)
+    check('C3 precondition: the windows differ by position',
+          r1.key['datasets'][1]['window'] == r2.key['datasets'][2]['window']
+          != r2.key['datasets'][1]['window'], repr(r1.key['datasets']))
+    check('C3 pairing by window', jcmp._pair(lib, r1, r2) == {0: 0, 1: 2, 2: 1},
+          repr(jcmp._pair(lib, r1, r2)))
+    p1, p2 = j1.result.params, j2.result.params
+    ca = '%.6g +- %.2g [free]' % (p1['d1_b'].value, p1['d1_b'].stderr)
+    cb = '%.6g +- %.2g [free]' % (p2['d2_b'].value, p2['d2_b'].stderr)
+    pd2 = jlib.format_param_diff(lib, i1, i2)
+    check('C3 the full-window b lines up with the full-window b',
+          any(ca in ln and ln.endswith(cb) for ln in pd2.splitlines()), pd2)
+    # 3. a failing differences read degrades to 'could not be compared'
+    orig = jcmp._differences
+
+    def boom(lib_, a, b):
+        if b == ix:
+            raise RuntimeError('boom')
+        return orig(lib_, a, b)
+    jcmp._differences = boom
+    try:
+        t3 = jlib.format_library_table(lib, ids=[ir, ix])
+    finally:
+        jcmp._differences = orig
+    tail = t3.split('could not be compared:')[-1]
+    check('C3 differences failure: listed, not ranked', 'could not be compared:' in t3
+          and 'a shared fixed (saved): differences could not be read (RuntimeError: boom)'
+          in tail and ' a shared fixed ' not in t3.split('could not be compared:')[0], t3)
+    osnap = lib.snapshot
+    lib.snapshot = lambda eid: (_ for _ in ()).throw(OSError('gone')) if eid == ir \
+        else osnap(eid)
+    try:
+        jlib.format_library_table(lib, ids=[ir, ix])
+        msg = None
+    except ValueError as e:
+        msg = str(e)
+    finally:
+        del lib.snapshot
+    check('C3 reference snapshot failure: a clear error', msg is not None
+          and "reference entry 'a shared free'" in msg and 'OSError: gone' in msg, repr(msg))
+    # 4. a None value; a NaN Delta
+    check('C3 None value renders as -', jcmp._cell({'value': None, 'stderr': None}, 'free')
+          == '-' and jcmp._cell({'value': None}, None) == '-')
+    ocmp = jfst.compare_fits
+
+    def nan_cmp(a, b):
+        c = ocmp(a, b)
+        return dc.replace(c, sum_d=float('nan')) if b is lib.snapshot(ix) or \
+            np.array_equal(b.z, lib.snapshot(ix).z) else c
+    jfst.compare_fits = nan_cmp
+    try:
+        t4 = jlib.format_library_table(lib, ids=[ir, ix, i1])
+    finally:
+        jfst.compare_fits = ocmp
+    head4, _s, tail4 = t4.partition('could not be compared:')
+    check('C3 NaN Delta: not ranked, reported', ' a shared fixed ' not in head4
+          and 'a shared fixed (saved): Delta is not finite (nan)' in tail4, t4)
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -3167,7 +3278,7 @@ def main():
               test_l3_mcmc_after_reopen, test_st2_moved_and_zipped,
               test_st2b_partial_move, test_st1_stale, test_st1b_other_files,
               test_st1c_relocate_and_names, test_c1_compare_from_snapshots, test_c2_table,
-              test_d1_history, test_d1b_same_file_twice):
+              test_d1_history, test_d1b_same_file_twice, test_c3_fix_round1):
         t()
     return finish()
 
