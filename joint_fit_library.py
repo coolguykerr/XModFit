@@ -958,9 +958,10 @@ class FitLibrary:
         return list(self._summaries[eid].stale)
 
     def _expect(self, eid):
-        """``{normcase path: (path, kind, expected hash | None, columns)}`` in a fixed
-        order: the data files of the record, then ``_aux_files`` with their ``aux``
-        hashes (None for an entry stored before they were recorded)."""
+        """``{normcase path: (path, kind, expected hash | None, columns, display)}`` in
+        a fixed order: the data files of the record (display: the dataset's), then
+        ``_aux_files`` with their ``aux`` hashes (None for an entry stored before they
+        were recorded; display: the file name, with its folder when two share one)."""
         import joint_fit_io as jio
         doc = self._doc(eid)
         rec = FitRecord.from_json(doc['record'])
@@ -968,24 +969,24 @@ class FitLibrary:
         for d in rec.datasets:
             if not d.embedded and _pathlike(d.path):
                 q = jio._resolve(d.path, self.path)
-                out.setdefault(os.path.normcase(q), (q, 'data', d.file_hash, d.columns))
+                out.setdefault(os.path.normcase(q), (q, 'data', d.file_hash, d.columns, d.display))
         aux = doc.get('aux') or []
-        for n, (what, q) in enumerate(_aux_files(self._jpar(eid), rec.datasets, self.path)):
+        files = _aux_files(self._jpar(eid), rec.datasets, self.path)
+        names = [os.path.basename(q) for _w, q in files]
+        for n, (what, q) in enumerate(files):
             h = aux[n].get('sha1') if n < len(aux) and aux[n].get('what') == what else None
-            out.setdefault(os.path.normcase(q), (q, what, h, None))
+            shown = os.path.basename(q)
+            if names.count(shown) > 1:
+                shown = os.path.basename(os.path.dirname(q)) + '/' + shown
+            out.setdefault(os.path.normcase(q), (q, what, h, None, shown))
         return out
 
     def _check(self, eid, memo, trust=False):
         """Update one summary's ``stamps`` and ``stale``; True when either changed."""
         s = self._summaries[eid]
-        exp = None
-        if trust or not s.stamps:
-            exp = self._expect(eid)
-            keys = [v[0] for v in exp.values()]
-        else:
-            keys = list(s.stamps)
+        exp = self._expect(eid)         # the record decides what is checked; stamps cache it
         new, reasons = {}, []
-        for q in keys:
+        for q, _k, _w, _c, shown in exp.values():
             try:
                 st = os.stat(q)
                 cur = (float(st.st_mtime), int(st.st_size))
@@ -999,16 +1000,13 @@ class FitLibrary:
             elif prev and (prev[0], prev[1]) == cur and prev[2] in _SETTLED:
                 state = prev[2]
             else:
-                if exp is None:
-                    exp = self._expect(eid)
-                _q, kind, want, cols = exp.get(os.path.normcase(q), (q, None, None, None))
-                state = self._hash_state(q, kind, want, cols, cur, memo)
+                state = self._hash_state(q, _k, _w, _c, cur, memo)
             new[q] = [cur[0], cur[1], state]
             if state in _REASON:
-                reasons.append(_REASON[state] % os.path.basename(q))
+                reasons.append(_REASON[state] % shown)
             elif state == 'unknown':
                 msg = ('cannot check %s: no hash of it was recorded with this entry'
-                       % os.path.basename(q))
+                       % shown)
                 if msg not in self.problems:
                     self.problems.append(msg)
         changed = new != s.stamps or reasons != s.stale
@@ -1192,9 +1190,9 @@ class FitLibrary:
                 self._mem[s.id] = (j2, d, arrays)
             else:
                 _atomic_text(self._file(s.id, _EXT_JPAR), j2)
+            self._summaries[s.id].stamps = {}     # the paths moved: re-stamp them (before
+            self._summaries[s.id].stale = []      # the write, so index.json holds none)
             self._write_doc(s.id, d2)
-            self._summaries[s.id].stamps = {}     # the paths moved: re-stamp them
-            self._summaries[s.id].stale = []
             changed.append(s.id)
         return changed, counts
 

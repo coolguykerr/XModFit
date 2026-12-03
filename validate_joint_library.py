@@ -2481,7 +2481,7 @@ def test_st1_stale():                           # T-St1
     _rewrite_y(d1, 0.05)
     st = lib.check_stale()
     check('St1 flags exactly', set(st) == {i_a, i_b}, repr(st))
-    check('St1 reason text', st.get(i_a) == ['D1.txt changed since this fit'], repr(st))
+    check('St1 reason text', st.get(i_a) == ['1<>D1.txt changed since this fit'], repr(st))
     check('St1 summaries carry it', {s.id: s.stale for s in lib.list()} ==
           {i_a: st[i_a], i_b: st[i_b], i_c: []})
     # a write (rename, a new entry) keeps the reasons
@@ -2537,7 +2537,7 @@ def test_st1_stale():                           # T-St1
         jlib.dataset_file_hash = real
     # live adds the reason to the report before proceeding
     jf2, rep = lib.live(i_a, classes=CLASSES)
-    check('St1 live notes the reason', any('D1.txt changed since this fit' in n
+    check('St1 live notes the reason', any('1<>D1.txt changed since this fit' in n
                                            for n in rep.notes), repr(rep.notes))
     check('St1 live of the stale entry has no result', jf2 is not None and jf2.result is None)
     jf3, rep3 = lib.live(i_c, classes=CLASSES)
@@ -2563,9 +2563,9 @@ def test_st1_stale():                           # T-St1
     # a file that is gone
     os.remove(os.path.join(elsewhere, 'D0.txt'))
     st3 = lib.check_stale()
-    check('St1 missing file', st3.get(i_c) == ['D0.txt not found'], repr(st3))
+    check('St1 missing file', st3.get(i_c) == ['0<>D0.txt not found'], repr(st3))
     jf4, rep4 = lib.live(i_c, classes=CLASSES)
-    check('St1 live notes not found', any('D0.txt not found' in n for n in rep4.notes))
+    check('St1 live notes not found', any('0<>D0.txt not found' in n for n in rep4.notes))
     # it comes back: not stale again
     write_data(os.path.join(elsewhere, 'D0.txt'), *[
         np.array(next(iter(jdio.read_data_file(os.path.join(data, 'D0.txt'))[0].values()))[k],
@@ -2620,6 +2620,72 @@ def test_st1b_other_files():
     check('St1b in memory flags changes', set(mem.check_stale()) == {j})
 
 
+def test_st1c_relocate_and_names():
+    """Fix round 1: stamps follow the record (also from disk after a relocate, and
+    against a corrupted index); a reason names the dataset by its display."""
+    import json
+    import shutil
+    import joint_fit_library as jlib
+    base = _lfolder('St1c')
+    data = _lfolder(os.path.join('St1c', 'data'))
+    lib = jlib.FitLibrary(os.path.join(base, 's.jfits'))
+    jf, _ = files_jf(2, folder=data, seed=0); fit(jf)
+    i = lib.add(jf, 'x')
+    lib.check_stale()
+    moved = os.path.join(base, 'moved')
+    shutil.copytree(data, moved)
+    check('St1c bare relocate changes the entry', lib.relocate(data, moved) == [i])
+    # no list() before the restart: index.json must not hold the old-path stamps
+    with open(os.path.join(lib.path, 'index.json')) as fh:
+        ent = json.load(fh)['entries'][0]
+    check('St1c index has no old-path stamps', not any(
+        os.path.normcase(k).startswith(os.path.normcase(data)) for k in ent['stamps']),
+        repr(ent['stamps']))
+    shutil.rmtree(data)
+    _rewrite_y(os.path.join(moved, 'D1.txt'), 0.05)
+    lib2 = jlib.FitLibrary(lib.path)
+    st = lib2.check_stale()
+    check('St1c after relocate and restart: new paths checked',
+          st == {i: ['1<>D1.txt changed since this fit']}, repr(st))
+    # stamps keyed by paths the record does not hold are dropped, never trusted
+    ip = os.path.join(lib.path, 'index.json')
+    with open(ip) as fh:
+        doc = json.load(fh)
+    doc['entries'][0]['stamps'] = {os.path.join(data, 'D0.txt'): [1.0, 2, 'ok']}
+    doc['entries'][0]['stale'] = ['junk']
+    with open(ip, 'w') as fh:
+        json.dump(doc, fh)
+    _bump(ip, 1000)
+    lib3 = jlib.FitLibrary(lib.path)
+    st = lib3.check_stale()
+    keys = sorted(os.path.normcase(k) for k in lib3._summaries[i].stamps)
+    check('St1c corrupted stamps re-derived from the record',
+          st == {i: ['1<>D1.txt changed since this fit']} and keys == sorted(
+              os.path.normcase(os.path.join(moved, n)) for n in ('D0.txt', 'D1.txt')),
+          repr((st, keys)))
+    # two datasets with one file name in different folders: the reason says which
+    fa = _lfolder(os.path.join('St1c', 'a'))
+    fb = _lfolder(os.path.join('St1c', 'b'))
+    jfa, _ = files_jf(1, folder=fa, seed=1)
+    jfb, _ = files_jf(1, folder=fb, seed=2)
+    from Joint_Fit_Routines import JointFit
+    jj = JointFit()
+    for n, (src, p) in enumerate(((jfa, fa), (jfb, fb))):
+        o = src.objectives[0]
+        jj.add_dataset('%d<>%s' % (n, os.path.join(p, 'D0.txt')), funcClass=Line,
+                       x=o['x'], y=o['y'], yerr=o['yerr'])
+    jj.build_master_params(groups=[jj.share_all('a')])
+    for k in jj.master_params:
+        jj.master_params[k].vary = True
+    fit(jj)
+    j = lib.add(jj, 'same names')
+    check('St1c twin names: fresh', j not in lib.check_stale())
+    _rewrite_y(os.path.join(fb, 'D0.txt'), 0.05)
+    st = lib.check_stale()
+    check('St1c twin names: the reason names the edited one',
+          st.get(j) == ['1<>D0.txt changed since this fit'], repr(st.get(j)))
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -2634,7 +2700,8 @@ def main():
               test_l2d_other_drive, test_a1b_cap, test_e1_embedded,
               test_l2e_failures_degrade, test_l1_live_reproduces, test_l1d_model_missing,
               test_l3_mcmc_after_reopen, test_st2_moved_and_zipped,
-              test_st2b_partial_move, test_st1_stale, test_st1b_other_files):
+              test_st2b_partial_move, test_st1_stale, test_st1b_other_files,
+              test_st1c_relocate_and_names):
         t()
     return finish()
 
