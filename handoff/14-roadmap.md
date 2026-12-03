@@ -233,7 +233,8 @@ must name the differing field.
 
 ## WS3 — Joint-fit library: store, list, reload, compare
 
-> **WS3 DONE 2026-12-03** (commits `720d2b0` to the Task 14 record commit, on `develop`, not pushed;
+> **WS3 DONE 2026-12-03** (commits `720d2b0` to `4b20423`, then the final-review fix wave
+> `139486d` to `9ecafba` and its docs commit, on `develop`, not pushed;
 > spec `24-spec-ws3-library.md`, which wins over this section where they differ; plan
 > `25-plan-ws3-library.md`; implementation record in spec 24 §13). Verified by
 > `validate_joint_library.py`, `validate_jointfit_gui.py` (IO5, G1),

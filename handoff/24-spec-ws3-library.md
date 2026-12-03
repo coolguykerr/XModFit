@@ -144,7 +144,11 @@ spec_from_jointfit(jf, settings=None) -> (spec, settings)       # joint_fit_spec
     the name's path part is tried: strip a GUI `"<n><>"` prefix, and accept the path if the
     file exists and its data read by §3.3 equals the objective's `x`/`y`/`yerr`. Otherwise
     the dataset is **embedded** (§3.2 item 5). A legacy covariance with `replaces_y` is
-    always reopened from its file pair, never from the already-corrected `y`.
+    reopened from its file pair, never from the already-corrected `y`, whenever that pair
+    is reachable. *(Amended in implementation, 2026-12-03.)* When it is not (R7), the
+    entry embeds the corrected `y` together with the covariance, with a note, instead of
+    being stored as not reopenable: the reopened fit reproduces the stored one exactly,
+    but it fits the corrected `y` without its file provenance.
   - **Windows.** `fit_xmin, fit_xmax = x[imin], x[imax]`, at full precision. The requested
     bounds are not kept by `_set_ranges`; for sorted `x` (which `_window_indices` assumes),
     `x[imin]`/`x[imax]` reproduces the same indices. *(Amended in implementation,
@@ -462,6 +466,8 @@ and loaded in as well").
 4. **Reproduction check:** the residual at the stored parameters must equal the stored
    `z_fit` to 1e-10 relative.
 5. **If every dataset (and covariance, and PDB file) was located and the check passes,**
+   *(amended in implementation, 2026-12-03: an embedded dataset, covariance or mask counts
+   as located, since it is stored in the entry and there is nothing to locate; R14)*
    attach a **stand-in result**: an `lmfit.minimizer.MinimizerResult` filled from the record
    (`params` with value, stderr, vary, bounds, expr; `chisqr`, `redchi`, `ndata`, `nvarys`,
    `nfev`, `method`, `success`, `message`, `var_names`, `covar`), with
@@ -594,7 +600,9 @@ meant to handle the organization of the GUI, the presentation, not the functiona
 So WS3 makes every library function reachable from the GUI, using the plainest existing
 widgets. WS4 later decides where these controls live and how the results look.
 
-WS3 GUI changes, all in `xmodfit.py`:
+WS3 GUI changes, all in `xmodfit.py` *(amended in implementation, 2026-12-03: the
+library actions below live in `joint_fit_library_gui.py`, a mixin `XModFit` inherits,
+so `xmodfit.py` carries only the hookup; R24)*:
 
 - **Save / Load Joint Fit** become thin wrappers over `jpar_text` / `spec_from_jpar`, with
   their dialogs and messages unchanged. Behaviour visible to the user: windows saved at full
@@ -662,6 +670,10 @@ functionality.
   `restore_from_record(record, snapshot)` method building the stand-in result).
 - `joint_fit_stats.py`: the content-based dataset match in the key (§4.1) only.
 - `xmodfit.py`: §8 only.
+- `joint_fit_library_gui.py` (new, root, GUI) *(amended in implementation, 2026-12-03,
+  final review M1)*: the File > Fit library slots and helpers of §8 as
+  `FitLibraryGuiMixin`, which `XModFit` inherits; `xmodfit.py` keeps only the hookup
+  (R24).
 - Not touched: `Data_Dialog.py`, `Fit_Routines.py` (upstream-owned), anything in
   `Functions/<category>/` (rule 1), `julia/bakeoff/`.
 
@@ -803,10 +815,12 @@ GUI, minimally; WS4 is presentation only (§8).
 
 ## 13. Implementation record
 
-Implemented 2026-12-03 by `25-plan-ws3-library.md`, commits `720d2b0` to the Task 14 record
-commit on `develop` (nothing pushed). Each task had a review; nine needed one fix round, and
-none needed a second. New modules (repo root, Qt-free): `joint_data_io.py`,
-`joint_fit_library.py`, `joint_fit_compare.py`, `joint_fit_values.py`. Changed:
+Implemented 2026-12-03 by `25-plan-ws3-library.md`, commits `720d2b0` to `4b20423` (the
+Task 14 record), then the final-review fix wave `139486d` to `9ecafba` and its docs commit
+(§13.9), on `develop` (nothing pushed). Each task had a review; nine needed one fix round,
+and none needed a second. New modules (repo root, Qt-free): `joint_data_io.py`,
+`joint_fit_library.py`, `joint_fit_compare.py`, `joint_fit_values.py`; and, since the fix
+wave, `joint_fit_library_gui.py` (the GUI library actions, R24). Changed:
 `joint_fit_io.py`, `joint_fit_spec.py`, `joint_fit_stats.py` (§4.1 only),
 `Joint_Fit_Routines.py`, `xmodfit.py` (§8 only). Harnesses: `validate_joint_library.py`
 (new), `validate_jointfit_gui.py` (sections IO5, G1), `validate_joint_library_real.py`
@@ -840,7 +854,10 @@ none needed a second. New modules (repo root, Qt-free): `joint_data_io.py`,
 - `040156b` T13: **File > Fit library** submenu (incl. Load values from) and autosave of GUI
   joint fits. `9c428e4` fix 1: reopen shares the fit's models; lineage per library; a
   failed reopen tidies up.
-- T14 (this record): `validate_joint_library_real.py`, its registry entry, the docs.
+- `4b20423` T14: `validate_joint_library_real.py`, its registry entry, the docs.
+- Final fix wave (§13.9): `139486d` I1, `1b75357` M1, `b728834` C1/I2/I4/M5, `14adf9a` I3,
+  `9ecafba` the real-file harness on a partial bundle, then the docs commit with this
+  record.
 
 `93223a6` (spec 27, LSS_Reader2 status) is another session's docs commit interleaved on
 `develop`; it is not WS3.
@@ -863,13 +880,19 @@ added):
 | A | T9 | A1 (autosave hook, bit-identity with no library, lineage) |
 | C, D | T10 | C1 (compare from snapshots, zero model evaluations), C2 (table), C3 (fix round 1); D1, D1b (same file twice) |
 | V | T11 | V1 (values only), V2 (with settings), V3 (individual fit, `export_par`), V4 (edge cases), V5 (fix round 1) |
+| F | final fix wave | F1 (moved project: a covariance refit comparable with its entry; I1), F2 (adding an unrefitted reopened fit; M5), F3 (`spec_from_jpar(host_columns=)`; C1) |
 
 `validate_jointfit_gui.py`: IO5 (T12, GUI Save/Load on `jpar_text` / `spec_from_jpar`,
-§10 T-IO5) and G1 (T13, the submenu end to end, §10 T-G1), plus a check that a GUI fit with
-no library open has no library, parent or sources.
+§10 T-IO5; since the fix wave it checks absolute paths and that a relative-path file still
+loads, I3), G1 (T13, the submenu end to end, §10 T-G1) and G2 (the fix wave: a fit on a
+non-default error column reopened in a fresh window, Store of an unrefitted reopen, MCMC
+autosave, lineage, Load Joint Fit with `#Columns=`), plus a check that a GUI fit with no
+library open has no library, parent or sources.
 
 `validate_joint_library_real.py` (T14, registered `external`, `slow`): IO3 on the TIM3
-files in `Data/` (3 files) and on the 17 corrected bilayer files; a 2-dataset XLayersPDB
+files in `Data/` (2 tracked files plus 1 optional, `n1_tim3_1500_raw_test.txt`, which is
+untracked and used only when present) and on the 17 corrected bilayer files (a partial
+bundle skips the bilayer parts with a note, since the final fix wave); a 2-dataset XLayersPDB
 TIM3 fit (shared pose, a 20-evaluation leastsq: the point is store/reopen/reproduce, not
 convergence) stored without and with an embedded covariance, and the 17 bilayer files in
 one XLayers fit, each through L2 (entry files, relative paths, reopen from disk identical,
@@ -930,7 +953,39 @@ Check counts in the full-suite run of §13.7: `validate_joint_library.py` 780,
 - **R20.** (T13) `joint_fit_values._match` uses `ValueSource.columns`, a consequence of
   R13: once `DatasetRef.columns` was filled, a dataset fitted on a non-default error column
   was no longer identity-matched. `fitLibrary` / `_library_parent` are class attributes on
-  `XModFit` (immutable defaults), to avoid touching upstream's `__init__`.
+  `XModFit` (immutable defaults), to avoid touching upstream's `__init__`. (Since the
+  final fix wave they are class attributes of `FitLibraryGuiMixin`, R24.)
+- **R21.** (T7, T9) `compile` does not copy `spec.library_parent` in T7; T9 does it
+  (`spec.library_parent` -> `jf.library_parent`), because lineage is T9's test. `add()`
+  defaulting `parent` to `jf.library_parent` is spec 6.3's "the next add/autosave records
+  it".
+- **R22.** (final review I3) GUI **Save Joint Fit** writes absolute paths again, as
+  before WS3; relative paths are written only inside library entries and by `export`.
+  Load still accepts relative paths. Reason: §3.2 and §8 say relative paths are
+  "accepted", the plan requires backward compatibility both ways, and a pre-WS3 build
+  cannot resolve a relative path; the user's relative-path requirement is for shared
+  libraries. Cost if wrong: a standalone `.jpar` is not portable (`export` is).
+- **R23.** (final review M5) Storing a reopened fit that has not been refitted does not
+  duplicate the entry. The GUI's Store says "already stored as <name> (<id>)"; a script's
+  `FitLibrary.add` returns the existing id and puts the same sentence in `problems`
+  (chosen over raising, so autosave-style callers never fail). Detected by
+  `FitLibrary.stored_as(jf)`: `jf.result._from_library` is an entry of this library and
+  `jf.last_snapshot` equals that entry's snapshot (`snapshots_equal`).
+- **R24.** (final review M1) The GUI library block moves out of `xmodfit.py` into the root
+  module `joint_fit_library_gui.py`, as `FitLibraryGuiMixin`, which `XModFit` inherits
+  (CLAUDE.md: minimal intrusion into an upstream-shared file). The mixin has no
+  `__init__` and no class-level Qt objects; `QMessageBox` / `QFileDialog` are looked up on
+  the `xmodfit` module at call time, so test stand-ins apply as before.
+- **R25.** (final review I4) The lineage parent of a GUI fit is kept only while the Joint
+  Fit panel holds the datasets the entry was reopened with (the same Data-list keys, in
+  order); otherwise it is dropped from the window, the current joint fit and the panel
+  spec (`_current_library_parent`). The smaller of the two changes offered.
+- **R26.** (final review C1) A host dataset read on other columns than a block's
+  `#Columns=` is never bound silently: `spec_from_jpar(host_columns=)` binds another copy
+  of the same file on the stored columns, else skips the block with the reason
+  (`read_unmatched=False`) or reads the file on the stored columns with a note. The GUI
+  reopen loads a second copy on the stored columns when the file is in the Data list on
+  other columns; Load Joint Fit skips such a dataset and says why.
 
 ### 13.4 Amendments to this spec and deviations from the plan
 
@@ -948,6 +1003,10 @@ Written into the sections above, each marked "(amended in implementation, 2026-1
 7. **§3.1, §8:** basename matching only when the named file is missing (R3). **Users will
    notice this:** a `.jpar` that names an existing file now loads that file, even when a
    file of the same name from another folder is already in the Data list.
+8. **§3.1:** a legacy `replaces_y` covariance without a reachable file pair is embedded
+   (R7), not "always reopened from its file pair".
+9. **§6.4 step 5:** embedded data, covariances and masks count as located (R14).
+10. **§8, §9:** the GUI library actions are in `joint_fit_library_gui.py` (R24).
 
 Other deviations:
 
@@ -1029,6 +1088,24 @@ Per-harness logs: `tests/_logs/`.
   swap. Closed by WS3: the GUI `#RescaleErrors` pass-through (spec 20 §13.7, T12).
 - `joint_fit_io.loaded_key_for_path`'s docstring still says `xmodfit._loaded_key_for_path`
   falls back unconditionally; since T12 the GUI method delegates to it (docstring only).
+- **Upstream merge surface.** `CLAUDE.md` cites `handoff/10-merge-and-consolidation.md`,
+  which does not exist in `handoff/` (the merge notes are in the user's memory file
+  `merge-with-upstream-develop.md`). WS3's surface in files upstream also has: in
+  `xmodfit.py`, after M1 (R24), the `FitLibraryGuiMixin` import and base class, the
+  `_create_library_menu()` call in the File menu, `run_joint_fit`'s three attach lines
+  (`library`, `library_parent` via `_current_library_parent()`, `library_sources`), and
+  the T12 Save / Load Joint Fit bodies with their helpers (`_category_of_func`,
+  `_parse_fitrange`, `_build_joint_model`, `_loaded_key_for_path`,
+  `_format_column_limits`, `_parse_column_limits` as wrappers over `joint_fit_io`; `_joint_settings`, `_joint_columns_of`, `_joint_xexpr_of`,
+  `_joint_main_limits`, `_ask_moved_file`, `_apply_joint_settings`,
+  `_install_loaded_joint`, and the column and lineage lines of `loadJointFit`): 226
+  lines added and 215 removed against `720d2b0`, in eight hunks;
+  in `Joint_Fit_Routines.py` (fork-only, but the joint engine): the `library`,
+  `library_parent`, `library_sources`, `library_record`, `library_autosave_id`
+  attributes, `last_diagnostics`, `restore_from_record` / `_refactor_as_fitted`, the
+  constructed stand-in result, the `set_emcee_minimizer` fallback, and
+  `_autosave_to_library` at both `perform_fit` return points (237 lines added, 5
+  removed).
 - Deferred minors that remain, by task:
   - T1: the `loadtxt` fallback has a bare `except`; the missing-column `KeyError` message.
   - T2: malformed `#Priors:` lines are ignored without a note; a column literally named
@@ -1036,7 +1113,8 @@ Per-harness logs: `tests/_logs/`.
   - T3: `compile` hands the spec's own model instances to the new fit, so refitting it
     moves the spec's models (`spec(id)` / `live` build fresh specs, so they are unaffected);
     `remove_dataset` renumbers any `d<n>_` name, including a user group named like
-    `d1_oxide`; a name with no path is probed against the cwd.
+    `d1_oxide`; a name with no path is probed against the cwd; a legacy `shared=` group
+    with one endpoint is dropped with a note.
   - T4: the `comparability_key` docstring still lists `name` as compared; the order check
     uses `data_hash` only.
   - T5: no NaN round-trip case; no negative tests of the `_enc` / `write_npz` error paths;
@@ -1051,7 +1129,8 @@ Per-harness logs: `tests/_logs/`.
   - T8: the `_scan` carry of previous stamps is effectively dead; "cannot check" is not
     repeated on reopen; `os.stat` errors other than "not found" read as missing; new content
     with the same `(mtime, size)` goes undetected (by design); a `live` "not found" stale
-    reason can repeat a `LoadReport` note.
+    reason can repeat a `LoadReport` note; `check_stale` reads each entry's `result.json`
+    once per check (cached within the check, not across checks).
   - T9: RED-first evidence only, no revert check; the promote test sets `library_parent`
     to None without a comment.
   - T10: the reference `.jpar` is re-parsed per row; a `DatasetRef` from another library
@@ -1063,9 +1142,41 @@ Per-harness logs: `tests/_logs/`.
   - T12: the x-expression stand-in is assigned before the `try` in `saveJointFit`; the
     cancelled `Data_Dialog`-after-Yes path and the cancelled missing-file prompt are
     untested; `_install_loaded_joint` leaves the previous joint fit when the new one is
-    None; older GUI-test stubs lack `StandardButton`.
-  - T13: an unrelated fit inherits the parent within one library; Store uses the current
-    panel limits, not the as-run ones; a raising `live()` leaves the added datasets in the
+    None; `_install_loaded_joint` copies the loaded spec into the panel's with
+    `vars(spec)` (every attribute but the two class hooks), so a future `JointFitSpec`
+    attribute is copied too, wanted or not; older GUI-test stubs lack `StandardButton`.
+  - T13: ~~an unrelated fit inherits the parent within one library~~ (fixed in the
+    final fix wave, R25); Store uses the current panel limits, not the as-run ones; a raising `live()` leaves the added datasets in the
     Data list; the "not recompiled" wording assumes a message was shown; reopen adds the data
     files to the Data list before `live` runs; an embedded dataset is not plottable
     (untested).
+
+### 13.9 Final review and fix wave (2026-12-03)
+
+A whole-branch review of `720d2b0..4b20423` (excluding `93223a6`) found one critical and
+four important issues and six minors. One fix agent closed them in one wave; every fix was
+written test first (RED, then GREEN), and every new test was shown to fail with its fix
+disabled (a scripted edit, run, restore, md5 check).
+
+| finding | what was wrong | fix | tests | commit |
+|---|---|---|---|---|
+| **C1** (critical) | A GUI fit reopened in a fresh window ran on the Data dialog's default columns: `addData` loads with the defaults, and `spec_from_jpar` bound the host key without looking at `#Columns=`. The reviewer's probe: a dataset fitted on dR2 reopened on dR, the reproduction check failed (0.219 relative), a refit was not comparable with its parent. `loadJointFit` had the same gap. | `spec_from_jpar(host_columns=)` never binds a host dataset read on other columns (R26); the reopen and Load Joint Fit put each file they load on its stored columns (`_apply_stored_columns`, a re-read with `read_data_file` that also sets `plotColIndex`, `plotColors`, the x range and the plot); a reopen loads a second copy when the file is in the Data list on other columns. `live` passes `host_columns` / `read_unmatched`. | G2 (fresh window: dR2 used, result restored, Data list agrees, refit comparable; Load Joint Fit reads `#Columns=` and refuses a loaded copy on other columns; reopen loads a second copy), F3 | `b728834` |
+| **I1** | The comparability key's covariance is `(cov_source, cov_hash, mode)` and the source is an absolute path, so a moved or shared library refused its own fits. | Covariances are compared on `(hash, mode)` (`joint_fit_stats._cov_difference`, used by `joint_fit_compare` too); the source stays in stored keys and in messages. The stale `comparability_key` docstring is fixed. | F1 (project moved, reopened and refitted: comparable, in `compatible_with` both ways, history column comparable; a changed file and a different mode still refused), K1 updated | `139486d` |
+| **I2** | MCMC on a reopened GUI fit was not autosaved: `live` sets no library and `run_joint_emcee` reuses `self.fit`. | The reopen attaches the library and the sources (`_attach_library`); opening a library attaches it to the current joint fit as well. The other `self.fit`-reusing entry points (Load Joint Fit, Load .par into Joint Fit, Load values) leave a fit without a result, which MCMC refuses, and their next run goes through `run_joint_fit`. | G2 (a short emcee run on the reopened fit is autosaved, parent = the entry) | `b728834` |
+| **I3** | GUI Save Joint Fit wrote relative paths, which a pre-WS3 build cannot resolve; the audit claim "in either direction" overstated IO2b. | Absolute paths again (R22); 01 claim 9 and 11-audit-plan say what IO2b checks (the old parser only). | IO5 (absolute, existing paths; a relative-path file still loads) | `14adf9a` |
+| **I4** | After one reopen, every later GUI fit in that library recorded the reopened entry as parent. | `_current_library_parent()` keeps the parent only while the panel holds the reopened datasets (R25). | G2 (panel rebuilt with other datasets: no parent anywhere) | `b728834` |
+| **M1** | ~600 lines of library GUI code in the upstream-shared `xmodfit.py`. | Moved verbatim to `joint_fit_library_gui.py` as `FitLibraryGuiMixin` (R24). | G1 unchanged, ALL PASS; `test_gui_construct` | `1b75357` |
+| **M5** | Store on a reopened, unrefitted fit duplicated the entry. | `FitLibrary.stored_as`; the GUI says "already stored as <name> (<id>)", `add` returns the existing id with a note in `problems` (R23). | G2, F2 | `b728834` |
+| triage | A partial bilayer bundle failed the real-file harness instead of skipping its part. | Anything but the 17 files skips the bilayer part with a note. | run on a 16-file copy: note, ALL PASS (50) | `9ecafba` |
+
+The other triage items are in this document: §3.1 and §6.4 step 5 amended (R7, R14), the
+missing ledger items added to §13.3 (R21) and §13.8 (T3 legacy `shared=`, T8
+`result.json` reads, T12 `vars(spec)` copy), the TIM3 file count in §13.2, the upstream
+merge surface in §13.8, and the commit range in this section, the roadmap and the README.
+The review's other minors (M2-M4, M6) were outside this wave's brief and stay open
+with the deferred minors of §13.8. After the wave (`9ecafba`): `validate_jointfit_gui.py`
+157 checks, `validate_joint_library.py` 803, `validate_joint_library_real.py` 168 (the
+"17 files" check became the skip), `validate_joint_stats.py` 305, `validate_joint_diag.py`
+283, `validate_covariance_gui.py` 70, `validate_column_limits.py` 36, all passing; the quick
+suite `tests/run_all.py --quick`: 61 PASS, 8 SKIP, 0 FAIL, 0 TIMEOUT. The fix report is
+`.superpowers/sdd/25-plan-ws3-library/final-fix-report.md` (not tracked).
