@@ -806,8 +806,35 @@ def section_g1(xmodfit):
               w.jointFitPanel.spec.dataset_names == names and not FILE_PROMPTS
               and w.dataListWidget.count() == 2, (w.jointFitPanel.spec.dataset_names, FILE_PROMPTS))
         check('G1 reopened: lineage remembered', w._library_parent == kid)
+        _pd = w.jointFitPanel.spec.datasets
+        check('G1 reopened: the panel spec holds the installed fit models',
+              len(_pd) == len(w.jointFit.objectives) and all(
+                  e.model is o['func'] for e, o in zip(_pd, w.jointFit.objectives)))
+        # a table edit on the reopened fit is the next run's starting value
+        w.fit.set_current(0)
+        w.refresh_param_tables()
+        _row = next(r for r in range(w.sfitParamTableWidget.rowCount())
+                    if w.sfitParamTableWidget.item(r, 0).text() == 'bkg')
+        w.sfitParamTableWidget.item(_row, 1).setText('0.0123')
+        check('G1 reopened: the table edit reached the fit model',
+              w.jointFit.objectives[0]['func'].params['bkg'].value == 0.0123)
+        _starts, _real_cjg = [], w._compile_joint_guarded
+
+        def _spy_cjg(sp):
+            r = _real_cjg(sp)
+            if r is not None:
+                _starts.append({k: p.value for k, p in r.master_params.items()})
+                _starts.append({k: v for k, v in r.param_map.items()})
+            return r
+        w._compile_joint_guarded = _spy_cjg
         before = len(lib.list(kind='autosaved'))
-        w.run_joint_fit()
+        try:
+            w.run_joint_fit()
+        finally:
+            del w._compile_joint_guarded
+        _mk = [k for k, eps in (_starts[1] if _starts else {}).items() if (0, 'bkg') in eps]
+        check('G1 reopened: the edited value is the starting value of the next run',
+              _mk and _starts[0][_mk[0]] == 0.0123, (_mk, _starts[:1]))
         newest = lib.list(kind='autosaved')[-1]
         check('G1 lineage', len(lib.list(kind='autosaved')) == before + 1
               and lib.get(newest.id).parent == kid)
@@ -888,6 +915,16 @@ def section_g1(xmodfit):
               abs(sd[0].model.params['qoff'].value - 0.0777) < 1e-12 and 'unmatched' in txt
               and 'values only' in txt, (txt, [e.model.params['qoff'].value for e in sd]))
 
+        # a recompile that is refused: the report says the fit was not recompiled
+        w._compile_joint_guarded = lambda sp: None
+        try:
+            txt = captured(w.loadValuesFromEntry, id_or_name='kept', settings=False,
+                           dataset_map={})
+        finally:
+            del w._compile_joint_guarded
+        check('G1 load values, recompile refused: said so',
+              'not recompiled' in txt and 'copied' in txt, txt)
+
         # onto an individual fit (no joint fit active): values plus settings
         reset()
         w.dataListWidget.clearSelection()
@@ -933,7 +970,7 @@ def section_g1(xmodfit):
             r = types.SimpleNamespace(notes=['the entry cannot be reopened as a live fit '
                                              '(KeyError: NoSuchModel)'],
                                       skipped=[], not_found=[])
-            return None, r
+            return (None, r, None, None) if k.get('with_spec') else (None, r)
         lib.live = _bad_live
         try:
             txt = captured(w.reopenLibraryFit, id_or_name='kept')
@@ -953,6 +990,49 @@ def section_g1(xmodfit):
         check('G1 a fit of a loaded .jpar has no library parent',
               w._library_parent is None and lib.get(last.id).parent is None,
               lib.get(last.id).parent)
+
+        # switching libraries drops the lineage: an id of library A means nothing in B
+        reset()
+        w.reopenLibraryFit('kept')
+        check('G1 switch: reopened from A', w._library_parent == kid
+              and w.jointFit.library_parent == kid
+              and getattr(w.jointFitPanel.spec, 'library_parent', None) == kid)
+        libb = os.path.join(tmp, 'b.jfits')
+        w.openFitLibrary(path=libb)
+        check('G1 switch: lineage cleared on the window, the fit and the panel spec',
+              w._library_parent is None and w.jointFit.library_parent is None
+              and getattr(w.jointFitPanel.spec, 'library_parent', None) is None)
+        w.storeJointFit(name='in B')
+        w.run_joint_fit()
+        lb = w.fitLibrary
+        check('G1 switch: entries in B have no parent from A',
+              len(lb.list()) == 2 and all(lb.get(s.id).parent is None for s in lb.list())
+              and not lb.problems, ([lb.get(s.id).parent for s in lb.list()], lb.problems))
+        w.openFitLibrary(path=libb)       # the same library again: nothing to clear
+        w.openFitLibrary(path=libdir)
+        lib = w.fitLibrary
+
+        # a failed reopen removes the datasets it loaded from the Data list again
+        w3 = xmodfit.XModFit()
+        w3._librarySettings = lambda: _Settings()
+        w3._showLibraryText = w._showLibraryText
+        w3.openFitLibrary(path=libdir)
+        _bl = w3.fitLibrary.live
+
+        def _bad_live3(eid, **k):
+            r = types.SimpleNamespace(notes=['cannot be reopened (test)'], skipped=[],
+                                      not_found=[])
+            return (None, r, None, None) if k.get('with_spec') else (None, r)
+        w3.fitLibrary.live = _bad_live3
+        try:
+            reset()
+            txt = captured(w3.reopenLibraryFit, id_or_name='kept')
+        finally:
+            w3.fitLibrary.live = _bl
+        check('G1 failed reopen: the datasets it loaded are removed again',
+              w3.dataListWidget.count() == 0 and not w3.data
+              and 'Data list are unchanged' in txt and not calls['warning'],
+              (w3.dataListWidget.count(), txt, calls['warning']))
 
         # New/Open library offers the remembered folder
         reset()

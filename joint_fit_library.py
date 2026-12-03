@@ -843,9 +843,15 @@ class FitLibrary:
     def add(self, jf, name, notes='', kind='saved', parent=None, sources=None):
         """Store the fit ``jf`` last ran (``jf.last_snapshot``) as a new entry; returns
         its id. Raises ``ValueError('no snapshot: ...')`` when there is none. ``parent``
-        defaults to the entry ``jf`` was reopened from (``jf.library_parent``)."""
+        defaults to the entry ``jf`` was reopened from (``jf.library_parent``); a parent
+        that is not an entry of this library (e.g. one from another library) is dropped,
+        with a note in ``problems``."""
         if parent is None:
             parent = getattr(jf, 'library_parent', None)
+        if parent is not None and parent not in self._summaries:
+            self.problems.append('parent %s is not an entry of this library; the new entry '
+                                 'is stored without a parent' % (parent,))
+            parent = None
         if kind not in ('saved', 'autosaved'):
             raise ValueError("kind must be 'saved' or 'autosaved', got %r" % (kind,))
         jtext, doc, arrays = _build_entry(jf, name, notes, kind, parent, sources,
@@ -1047,7 +1053,8 @@ class FitLibrary:
         spec.library_parent = eid
         return spec, settings, data_out, report
 
-    def live(self, eid, data=None, resolve=None, classes=None, relocate_all=True):
+    def live(self, eid, data=None, resolve=None, classes=None, relocate_all=True,
+             with_spec=False):
         """Reopen the entry as a live fit (spec 6.4): ``(JointFit | None, LoadReport)``.
 
         Step 1 is ``spec`` -> ``compile`` -> ``_set_ranges`` with the stored windows;
@@ -1060,7 +1067,11 @@ class FitLibrary:
         residual reproduces; else ``result`` is None and the report says why. When the
         entry cannot be compiled at all (a model class gone, fewer than 2 datasets) the
         fit is None, the report names the reason, and the library is untouched (a move
-        found on the way is applied only once the entry compiles)."""
+        found on the way is applied only once the entry compiles).
+
+        ``with_spec`` (WS3 T13, for the GUI): return ``(jf | None, report, spec,
+        settings)`` instead, where ``spec`` is the very spec ``jf`` was compiled from
+        (its entries' models are ``jf``'s models; ``spec.library_parent`` is ``eid``)."""
         import joint_fit_io as jio
         rec = self.get(eid)
         spec, settings, data_out, report, missing = self._load_spec(
@@ -1078,7 +1089,7 @@ class FitLibrary:
                                    ('; ' + '; '.join(why)) if why else ''))
             self._apply_moves(report, False, why='the entry could not be reopened')
             report.notes.extend(self._refresh(eid, write=False))   # nothing on disk
-            return None, report
+            return (None, report, spec, settings) if with_spec else (None, report)
         self._apply_moves(report, relocate_all)
         report.notes.extend(self._refresh(eid))
         lost = [n for n in report.notes if 'fitted without it' in n]
@@ -1088,6 +1099,9 @@ class FitLibrary:
                     and len(jf.objectives) == len(rec.datasets))
         report.notes.extend(jf.restore_from_record(rec, self.snapshot(eid), complete))
         jf.library_parent = eid
+        if with_spec:
+            spec.library_parent = eid
+            return jf, report, spec, settings
         return jf, report
 
     def _load_spec(self, eid, data, resolve, classes, relocate_all):

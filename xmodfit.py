@@ -8114,6 +8114,13 @@ class XModFit(QWidget):
                 if not path:
                     return
             lib = jlib.FitLibrary(path)
+            old = getattr(self.fitLibrary, 'path', None)
+            if old is not None and os.path.normcase(old) != os.path.normcase(lib.path):
+                # lineage is per library: an entry id of the old one means nothing here
+                self._library_parent = None
+                for o in (getattr(self, 'jointFit', None), self.jointFitPanel.spec):
+                    if o is not None and getattr(o, 'library_parent', None) is not None:
+                        o.library_parent = None
             self.fitLibrary = lib
             st.setValue('fitLibrary/last', path)
             entries = lib.list()
@@ -8202,7 +8209,7 @@ class XModFit(QWidget):
                         'All files (*)')[0]
                     asked[k] = f or None
                 return asked[k]
-            to_load = []
+            to_load, before = [], set(self.data.keys())
             for d in rec.datasets:
                 if d.embedded or not d.path:
                     continue
@@ -8215,13 +8222,18 @@ class XModFit(QWidget):
                     to_load.append(q)
             if to_load:
                 self.addData(fnames=to_load)
-            jf, report = lib.live(eid, data=self.data, resolve=_ask)
+            # the spec live compiled: its models are the installed fit's models, so
+            # table edits and the next run_joint_fit act on the same objects
+            jf, report, spec, settings = lib.live(eid, data=self.data, resolve=_ask,
+                                                  with_spec=True)
             if jf is None:
+                added = [k for k in self.data if k not in before]
+                if added:               # this reopen's datasets leave the Data list again
+                    self._remove_library_data(added)
                 self._showLibraryText('Reopen %s' % rec.name, self._library_report_text(
-                    'The entry %r could not be reopened; the current joint fit is '
-                    'unchanged.' % rec.name, report))
+                    'The entry %r could not be reopened; the current joint fit and the '
+                    'Data list are unchanged.' % rec.name, report))
                 return
-            spec, settings, _data, _rep = lib.spec(eid, data=self.data, resolve=_ask)
             self._apply_joint_settings(spec, settings)
             self._install_loaded_joint(spec, jf, report)
             self._library_parent = eid
@@ -8239,6 +8251,31 @@ class XModFit(QWidget):
                                   self._library_report_text(head, report))
         except Exception:
             self._libraryFailed('Reopening the entry')
+
+    def _remove_library_data(self, keys):
+        """Remove Data-list datasets ``keys`` through the Data list's own removal; the
+        current fit and the rest of the selection are kept as they were."""
+        lw = self.dataListWidget
+        fit = getattr(self, 'fit', None)
+        keep = [it.text() for it in lw.selectedItems() if it.text() not in keys]
+        try:
+            lw.blockSignals(True)           # selecting them must not switch the view
+            try:
+                for i in range(lw.count()):
+                    lw.item(i).setSelected(lw.item(i).text() in keys)
+            finally:
+                lw.blockSignals(False)
+            self.removeData()
+        except Exception as e:
+            print('fit library: the datasets this reopen loaded were not removed (%s)' % e)
+        finally:
+            lw.blockSignals(True)
+            try:
+                for i in range(lw.count()):
+                    lw.item(i).setSelected(lw.item(i).text() in keep)
+            finally:
+                lw.blockSignals(False)
+            self.fit = fit
 
     def compareLibraryFits(self, names=None):
         """Compare two or more entries (the first is the reference); for two, also the
@@ -8425,6 +8462,7 @@ class XModFit(QWidget):
                 return
             settings = ans == SB.No
         choices = ['%d: %s (%s)' % (j, d[1], d[2] or '?') for j, d in enumerate(src.datasets)]
+        not_compiled = False
         if joint:
             dmap = dict(dataset_map or {})
             report = jval.apply_values(src, target, settings=settings, dataset_map=dmap)
@@ -8444,6 +8482,8 @@ class XModFit(QWidget):
                 if _jf is not None:
                     self.jointFit = self._apply_joint_ranges(_jf, target)
                     self.fit = self.jointFit
+                else:
+                    not_compiled = True
             try:
                 self.jointFitPanel._resync_all()
                 self.fit.set_current(self.jointFitPanel.datasetSelector.currentData()
@@ -8474,7 +8514,12 @@ class XModFit(QWidget):
                     self.xChanged()
             except Exception as e:
                 print('load values: the plot was not refreshed (%s)' % e)
-        self._showLibraryText('Load values from %s' % what, jval.format_apply_report(report))
+        text = jval.format_apply_report(report)
+        if not_compiled:
+            text += ('\n\nThe values went into the joint-fit definition, but the fit was not '
+                     'recompiled (see the message shown before); the current joint fit still '
+                     'has its old values.')
+        self._showLibraryText('Load values from %s' % what, text)
 
     def exportEntryPar(self, id_or_name=None, dataset=None, fname=None):
         """Write one dataset of an entry as a stock .par (for Load Parameters)."""

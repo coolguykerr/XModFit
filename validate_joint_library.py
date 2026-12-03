@@ -1646,6 +1646,18 @@ def test_l2c_update_remove_promote_export():
     check('L2c autosave kind and name', lib.get(a).kind == 'autosaved'
           and lib.get(a).name.startswith('autosave '), lib.get(a).name)
     lib.promote(a, name='kept')
+    # T13 fix 1: a parent that is not an entry of this library is dropped, with a note
+    o1 = lib.add(jf, 'orphan', parent='nosuchentry')
+    jf.library_parent = 'otherlibraryid'
+    o2 = lib.autosave(jf)
+    jf.library_parent = None
+    check('L2c foreign parent dropped (add and autosave), noted in problems',
+          lib.get(o1).parent is None and lib.get(o2).parent is None
+          and sum('is not an entry of this library' in p for p in lib.problems) == 2
+          and any('nosuchentry' in p for p in lib.problems), lib.problems)
+    k3 = lib.add(jf, 'child', parent=i)
+    check('L2c a parent of this library is kept', lib.get(k3).parent == i)
+    lib.remove(o1); lib.remove(o2); lib.remove(k3)
     re = jlib.FitLibrary(libdir)
     check('L2c promote flips kind and names it',
           (re.get(a).kind, re.get(a).name) == ('saved', 'kept'))
