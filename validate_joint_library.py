@@ -36,6 +36,7 @@ from validate_joint_stats import Line, X, A_TRUE, B_TRUE, E, make_jf, private_co
 import covariance_core as cc
 import joint_data_io as jdio
 import joint_fit_io as jio
+import joint_fit_stats as jfst
 from joint_fit_spec import JointFitSpec
 
 # ----------------------------------------------------------------- fixtures --
@@ -1191,6 +1192,68 @@ def test_io4d_remove_prunes_priors():           # carried ruling (Task 2 concern
           and spec.shared_exprs == {'d0_b': 'a - 2.5'} and spec.notes, repr(spec.priors))
 
 
+# ---------------------------------------------------------------------- K --
+def _key_diff(sa, sb):
+    return jfst._first_difference(jfst.comparability_key(sa), jfst.comparability_key(sb))
+
+
+def test_k1_names_ignored():                    # T-K1 (WS3 spec 4.1)
+    a = make_jf(4)
+    fit(a)
+    sa = a.last_snapshot
+    b = make_jf(4)
+    for i, o in enumerate(b.objectives):
+        o['name'] = '9<>elsewhere/D%d' % i
+    fit(b)
+    sb = b.last_snapshot
+    check('K1 names differ', [d.name for d in sa.datasets] != [d.name for d in sb.datasets])
+    check('K1 comparable across names', _key_diff(sa, sb) is None, repr(_key_diff(sa, sb)))
+    try:
+        jfst.check_comparable(sa, sb)
+        ok = True
+    except jfst.NotComparable:
+        ok = False
+    check('K1 check_comparable accepts', ok)
+
+
+def test_k1b_refusals_kept():
+    import dataclasses as dc
+    a = make_jf(3)
+    fit(a)
+    sa = a.last_snapshot
+    d = list(sa.datasets)
+
+    def rep(**kw):
+        return dc.replace(sa, **kw)
+
+    m = _key_diff(sa, rep(datasets=(d[1], d[0], d[2])))
+    check('K1b reorder -> dataset order, short names',
+          m is not None and m.startswith('dataset order D0,D1,D2 vs D1,D0,D2'), repr(m))
+    y2 = d[1].y.copy()
+    y2[2] += 1e-3
+    m = _key_diff(sa, rep(datasets=(d[0], dc.replace(d[1], y=y2), d[2])))
+    check('K1b changed y -> data differs at position 2',
+          m == 'dataset 2 (D1) data (x, y, yerr) differs', repr(m))
+    m = _key_diff(sa, rep(datasets=(d[0], d[1], dc.replace(d[2], window=(0.2, 1.0)))))
+    check('K1b changed window', m is not None and m.startswith('dataset 3 (D2) window'), repr(m))
+    m = _key_diff(sa, rep(datasets=(d[0], d[1])))
+    check('K1b count first', m == 'dataset count 3 vs 2', repr(m))
+    m = _key_diff(sa, rep(datasets=(d[0], dc.replace(d[1], index_hash='zz'), d[2])))
+    check('K1b mask', m == 'dataset 2 (D1) active index (mask) differs', repr(m))
+    # a path-named dataset is shown by its file name in a refusal
+    b = make_jf(2)
+    b.objectives[0]['name'] = '0<>C:/some/dir/f0.txt'
+    b.objectives[1]['name'] = '1<>C:/some/dir/f1.txt'
+    fit(b)
+    sb = b.last_snapshot
+    y3 = sb.datasets[0].y.copy()
+    y3[0] += 1e-3
+    m = _key_diff(sb, dc.replace(sb, datasets=(dc.replace(sb.datasets[0], y=y3), sb.datasets[1])))
+    check('K1b short name in message', m == 'dataset 1 (0<>f0.txt) data (x, y, yerr) differs',
+          repr(m))
+    check('K1b report text ascii', all(ord(c) < 128 for c in m))
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -1198,7 +1261,8 @@ def main():
               test_io1d_same_basename, test_io1e_build_model, test_io2_old_files_load,
               test_io2d_moved_files, test_io2b_new_file_old_parser, test_io2c_crlf,
               test_io2e_reader_column_errors, test_io4_reconstruct, test_io4b_file_backed,
-              test_io4c_unsorted_x, test_io4d_remove_prunes_priors, test_io4e_same_file_twice):
+              test_io4c_unsorted_x, test_io4d_remove_prunes_priors, test_io4e_same_file_twice,
+              test_k1_names_ignored, test_k1b_refusals_kept):
         t()
     return finish()
 

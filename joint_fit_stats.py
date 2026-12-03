@@ -609,16 +609,20 @@ def _first_difference(ka, kb):
     """A message naming the first differing field of two keys, or None."""
     if ka['fit_scale'] != kb['fit_scale']:
         return 'fit scale %s vs %s' % (ka['fit_scale'], kb['fit_scale'])
-    na, nb = [d['name'] for d in ka['datasets']], [d['name'] for d in kb['datasets']]
-    if len(na) != len(nb):
-        return 'dataset count %d vs %d' % (len(na), len(nb))
-    if na != nb:
-        if sorted(na) == sorted(nb):
-            return 'dataset order %s vs %s' % (','.join(na), ','.join(nb))
-        i = next(j for j in range(len(na)) if na[j] != nb[j])
-        return 'dataset %d name %s vs %s' % (i + 1, na[i], nb[i])
+    if len(ka['datasets']) != len(kb['datasets']):
+        return 'dataset count %d vs %d' % (len(ka['datasets']), len(kb['datasets']))
+    # Datasets are matched by content, never by session name (WS3 spec 4.1): the name
+    # is a label ('<i><>path') that differs between sessions for the same data.
+    ha = [d['data_hash'] for d in ka['datasets']]
+    hb = [d['data_hash'] for d in kb['datasets']]
+    sa = short_names([d['name'] for d in ka['datasets']])
+    sb = short_names([d['name'] for d in kb['datasets']])
+    if ha != hb and sorted(ha) == sorted(hb):
+        return 'dataset order %s vs %s' % (
+            ','.join(sa[d['name']] for d in ka['datasets']),
+            ','.join(sb[d['name']] for d in kb['datasets']))
     for i, (da, db) in enumerate(zip(ka['datasets'], kb['datasets'])):
-        tag = 'dataset %d (%s)' % (i + 1, da['name'])
+        tag = 'dataset %d (%s)' % (i + 1, sa[da['name']])
         if da['window'] != db['window']:
             return '%s window %s vs %s' % (tag, _fmt_window(da['window']),
                                             _fmt_window(db['window']))
