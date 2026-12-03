@@ -237,6 +237,7 @@ class JointFit(QObject):
         self.library = None
         self.library_parent = None
         self.library_record = None
+        self.library_autosave_id = None      # the entry the last fit was autosaved as
 
     # ----------------------------------------------------------------- #
     #  dataset registration
@@ -1601,7 +1602,7 @@ class JointFit(QObject):
             if cov_on:
                 self._finish_cov(mode, fit_scale, 0, True, mcmc_frozen=frozen)
             self._take_snapshot()
-            return self._report(), 'None'
+            return self._autosave_to_library(self._report()), 'None'
 
         # with a covariance the errors are absolute (spec 6.2): no chi2_red rescale
         _sc = {'scale_covar': False} if cov_on else {}
@@ -1667,7 +1668,29 @@ class JointFit(QObject):
         elif cov_on:
             self._finish_cov(mode, fit_scale, 0, True)
         self._take_snapshot()
-        return self._report(), self.result.message
+        return self._autosave_to_library(self._report()), self.result.message
+
+    def _autosave_to_library(self, report):
+        """WS3 (spec 6.1): with a library attached, store this fit as an autosaved
+        entry. Runs after ``_report`` so the record carries ``last_diagnostics``.
+        Never raises: a failure (or a missing snapshot) becomes a run warning, which
+        is also appended to ``report`` because that text was built before the warning
+        existed. With no library attached nothing happens and ``report`` is returned
+        unchanged."""
+        self.library_autosave_id = None
+        if self.library is None:
+            return report
+        try:
+            if self.last_snapshot is None:
+                msg = 'library autosave skipped: no snapshot'
+            else:
+                self.library_autosave_id = self.library.autosave(
+                    self, parent=self.library_parent)
+                return report
+        except Exception as e:                  # noqa: BLE001 -- degrade, report
+            msg = 'library autosave failed: %s' % e
+        self._add_run_warning(msg)
+        return report + '\n\nLibrary:\n  - %s\n' % msg
 
     def _rescale_loop(self, ls_round, cov_on, mode, fit_scale):
         """Spec 6.3: fit -> snapshot -> factors s -> refit warm-started from

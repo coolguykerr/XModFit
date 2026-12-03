@@ -1720,6 +1720,76 @@ def test_l2d_other_drive():                    # Review Focus 2
     check('L2d same fit on the same drive is portable', lib.get(j).portable is True)
 
 
+def test_a1_autosave():                         # T-A1 (Task 9)
+    import joint_fit_library as jlib
+    lib = jlib.FitLibrary(None, autosave_cap=3)
+    jf = make_jf(3); jf.library = lib; txt, _m = fit(jf)
+    auto = lib.list(kind='autosaved')
+    check('A1 stored', len(auto) == 1, repr(auto))
+    check('A1 id recorded', len(auto) == 1 and jf.library_autosave_id == auto[0].id)
+    check('A1 record carries diagnostics', len(auto) == 1
+          and lib.get(auto[0].id).diagnostics is not None
+          and jf.last_diagnostics is not None)
+    # bit-identity: a library changes nothing about the fit (it runs after it)
+    ja = make_jf(3); fit(ja)
+    jb = make_jf(3); fit(jb)
+    jc = make_jf(3); jc.library = jlib.FitLibrary(None); fit(jc)
+
+    def sig(j):
+        return ({k: p.value for k, p in j.result.params.items()}, j.result.chisqr,
+                j.result.nfev)
+    check('A1 no library: reproducible', sig(ja) == sig(jb))
+    check('A1 library attached: identical to none', sig(jc) == sig(ja))
+    check('A1 no library: nothing set', ja.library_autosave_id is None
+          and not any('library autosave' in str(w) for w in ja.warnings))
+
+    class Boom:
+        def autosave(self, *a, **k):
+            raise RuntimeError('x')
+    jf2 = make_jf(3); jf2.library = Boom(); txt2, _m = fit(jf2)
+    check('A1 failure is a warning',
+          any('library autosave failed: x' in str(w) for w in jf2.warnings), repr(jf2.warnings))
+    check('A1 failure is in the returned report', 'library autosave failed: x' in txt2)
+    check('A1 failure leaves the fit alone', sig(jf2) == sig(ja))
+    check('A1 failure: no id', jf2.library_autosave_id is None)
+    # attached, but no snapshot
+    jf4 = make_jf(3); jf4.library = jlib.FitLibrary(None)
+    jf4._take_snapshot = lambda: None
+    txt4, _m = fit(jf4)
+    check('A1 no snapshot: skipped, reported',
+          any('library autosave skipped: no snapshot' in str(w) for w in jf4.warnings)
+          and 'library autosave skipped: no snapshot' in txt4
+          and len(jf4.library.list()) == 0, repr(jf4.warnings))
+    # lineage: live(id) and spec(id)->compile both record the parent
+    base = _lfolder('A1')
+    lib2 = jlib.FitLibrary(os.path.join(base, 'l.jfits'), autosave_cap=2)
+    jfs, paths = files_jf(3, folder=_lfolder(os.path.join('A1', 'data')))
+    fit(jfs)
+    j0 = lib2.add(jfs, 'root')
+    jl, rep = lib2.live(j0, classes=CLASSES)
+    check('A1 live reopened', jl is not None, repr(rep))
+    jl.library = lib2; fit(jl)
+    check('A1 live: autosave parent', lib2.get(jl.library_autosave_id).parent == j0
+          and lib2.get(jl.library_autosave_id).kind == 'autosaved')
+    sp, st, dat, _r = lib2.spec(j0, classes=CLASSES)
+    check('A1 spec carries the parent', sp.library_parent == j0)
+    js = sp.compile(dat)
+    check('A1 compile copies the parent', js.library_parent == j0)
+    js.library = lib2; fit(js)
+    check('A1 spec route: autosave parent', lib2.get(js.library_autosave_id).parent == j0)
+    nid = lib2.add(js, 'child')
+    check('A1 add records the parent', lib2.get(nid).parent == j0)
+    # promote survives further autosaves past the cap
+    pid = js.library_autosave_id
+    lib2.promote(pid, 'keeper')
+    for _ in range(4):
+        jl.library_parent = None; fit(jl)
+    ids = [x.id for x in lib2.list()]
+    check('A1 promoted survives the cap', pid in ids
+          and lib2.get(pid).kind == 'saved'
+          and len(lib2.list(kind='autosaved')) == 2, repr(ids))
+
+
 def test_a1b_cap():
     import joint_fit_library as jlib
     libdir = os.path.join(_lfolder('A1b'), 'cap.jfits')
@@ -2697,7 +2767,7 @@ def main():
               test_k1_names_ignored, test_k1b_refusals_kept, test_s0_cases_meaningful,
               test_s1_roundtrip, test_s2_renderers_identical, test_l2_store_reopen_library,
               test_l2b_half_written, test_l2c_update_remove_promote_export,
-              test_l2d_other_drive, test_a1b_cap, test_e1_embedded,
+              test_l2d_other_drive, test_a1_autosave, test_a1b_cap, test_e1_embedded,
               test_l2e_failures_degrade, test_l1_live_reproduces, test_l1d_model_missing,
               test_l3_mcmc_after_reopen, test_st2_moved_and_zipped,
               test_st2b_partial_move, test_st1_stale, test_st1b_other_files,

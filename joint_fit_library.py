@@ -837,7 +837,10 @@ class FitLibrary:
     # -------------------------------------------------------------- public --
     def add(self, jf, name, notes='', kind='saved', parent=None, sources=None):
         """Store the fit ``jf`` last ran (``jf.last_snapshot``) as a new entry; returns
-        its id. Raises ``ValueError('no snapshot: ...')`` when there is none."""
+        its id. Raises ``ValueError('no snapshot: ...')`` when there is none. ``parent``
+        defaults to the entry ``jf`` was reopened from (``jf.library_parent``)."""
+        if parent is None:
+            parent = getattr(jf, 'library_parent', None)
         if kind not in ('saved', 'autosaved'):
             raise ValueError("kind must be 'saved' or 'autosaved', got %r" % (kind,))
         jtext, doc, arrays = _build_entry(jf, name, notes, kind, parent, sources,

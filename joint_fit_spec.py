@@ -414,6 +414,7 @@ class JointFitSpec:
         jf.covariance_mode = self.covariance_mode
         jf.rescale_errors = self.rescale_errors
         jf.rescale_inflate_only = self.rescale_inflate_only
+        jf.library_parent = getattr(self, 'library_parent', None)   # WS3 lineage
         name_to_idx = {}
         multi_curve = []
         for idx, e in enumerate(self.datasets):
