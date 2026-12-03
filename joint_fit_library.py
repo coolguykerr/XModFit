@@ -1,16 +1,29 @@
 """
 joint_fit_library.py -- WS3 joint-fit library (spec handoff/24-spec-ws3-library.md).
 
-This part (Task 5, spec 5.4 and 2): the exact on-disk form of a ``JointSnapshot``,
-a JSON-able dict plus a dict of numeric/bool arrays for one ``.npz``. Later tasks
-extend the module with the library itself.
+Task 5 (spec 5.4 and 2): the exact on-disk form of a ``JointSnapshot``, a JSON-able
+dict plus a dict of numeric/bool arrays for one ``.npz``.
+
+Task 6 (spec 4, 5.1, 5.3, 6.1): the library itself. ``FitRecord`` / ``DatasetRef`` /
+``FitSummary`` and ``FitLibrary``: a folder (conventionally ``<name>.jfits``) holding,
+per entry, ``<id>.snapshot.npz`` (the snapshot arrays plus embedded data under
+``emb/<k>/``), ``<id>.jpar`` (an ordinary ``.jpar``, paths relative to the folder) and
+``<id>.result.json`` (the record, the embedded-data index and the snapshot's JSON
+part), written in that order, each to ``<file>.tmp`` then ``os.replace``; then
+``index.json`` (one summary per entry, a cache rebuilt from ``*.result.json``). A
+single writer is assumed, not enforced. ``FitLibrary(None)`` keeps the same three
+files in memory until ``save_as``.
 
 Qt-free; no pickling anywhere. Lives at the repo root, never in Functions/<category>/.
 """
 from __future__ import annotations
 
 import dataclasses
+import datetime as _dt
+import glob
+import json
 import os
+import uuid
 
 import numpy as np
 
@@ -222,3 +235,693 @@ def snapshots_equal(a, b):
     dicts, sequences and scalars (the tests compare WS2 outputs with it too)."""
     d = _diff(a, b, 'snapshot' if isinstance(a, jfst.JointSnapshot) else 'value')
     return (d is None), (d or '')
+
+
+# ======================================================================= #
+#  Task 6: records and the library (spec 4, 5.1, 5.3, 6.1)
+# ======================================================================= #
+_ND = '__ndarray__'
+_REC_MARKERS = (_TUPLE, _ARRAY, _DICT, _ND, '__class__')
+_INDEX = 'index.json'
+_EXT_NPZ, _EXT_JPAR, _EXT_RESULT = '.snapshot.npz', '.jpar', '.result.json'
+
+
+@dataclasses.dataclass
+class DatasetRef:
+    """One dataset of a stored fit (spec 4). ``path`` is relative to the library folder
+    when possible ('/' separators), else absolute; None for an embedded dataset.
+    ``file_hash`` is ``joint_data_io.file_hash`` over the file's full x, y, yerr (or
+    over the embedded data); ``model_files`` are the model's file paths, relative like
+    ``path``; ``display`` is the WS2 short name."""
+    path: str | None
+    embedded: bool
+    file_hash: str
+    columns: dict | None
+    model_class: str
+    model_files: dict
+    display: str
+
+
+@dataclasses.dataclass
+class FitRecord:
+    """A stored joint fit (spec 4), plus ``portable`` (False when a stored path had to
+    stay absolute, e.g. another drive) and ``reopenable`` (``(ok, reason)``; the reason
+    lists what ``spec_from_jointfit`` could not keep as it was, ``ok`` is False when
+    some of it is not representable in a ``.jpar`` plus the entry's arrays)."""
+    id: str
+    name: str
+    kind: str                   # 'saved' | 'autosaved'
+    created: str                # ISO 8601 local time with offset
+    notes: str
+    parent: str | None
+    format: int
+    datasets: list              # [DatasetRef], in fit order
+    settings: object            # joint_fit_io.JointSettings as run
+    key: dict                   # joint_fit_stats.comparability_key
+    params: dict                # {master: {value, stderr, vary, min, max, expr}}
+    param_state: dict           # {master: 'free' | 'fixed' | 'shared(n)' | 'expr'}
+    local_map: list             # per dataset {local_key: master_key}
+    result: dict
+    terms: object               # joint_fit_stats.per_dataset_objective(snapshot)
+    ic: dict                    # joint_fit_stats.information_criteria(snapshot)
+    diagnostics: dict | None    # the WS2 diagnostics dict, when the fit computed one
+    var_names: tuple
+    covar: np.ndarray | None
+    portable: bool = True
+    reopenable: tuple = (True, '')
+
+    def to_json(self):
+        """A JSON-able dict (``"format": 1``); exact inverse ``FitRecord.from_json``."""
+        return {f.name: _jenc(getattr(self, f.name)) for f in dataclasses.fields(self)}
+
+    @classmethod
+    def from_json(cls, d):
+        if d.get('format') != FORMAT:
+            raise ValueError('record format %r is not supported (this code reads %d)'
+                             % (d.get('format'), FORMAT))
+        known = {f.name for f in dataclasses.fields(cls)}
+        return cls(**{k: _jdec(v) for k, v in d.items() if k in known})
+
+
+@dataclasses.dataclass
+class FitSummary:
+    """One line of ``index.json`` / ``FitLibrary.list()``. ``refs`` are
+    ``(path, file_hash)`` per dataset; ``stale`` is filled by the staleness check."""
+    id: str
+    name: str
+    kind: str
+    created: str
+    displays: list
+    refs: list
+    n_free: int
+    n_shared: int
+    chisqr: float | None
+    redchi: float | None
+    label: str | None
+    parent: str | None
+    stale: list
+    portable: bool
+    reopenable: bool
+
+    def to_json(self):
+        return {f.name: _jenc(getattr(self, f.name)) for f in dataclasses.fields(self)}
+
+    @classmethod
+    def from_json(cls, d):
+        known = {f.name for f in dataclasses.fields(cls)}
+        return cls(**{k: _jdec(v) for k, v in d.items() if k in known})
+
+
+def _rec_classes():
+    import joint_fit_io as jio
+    return {c.__name__: c for c in (DatasetRef, jfst.DatasetTerm, jio.JointSettings)}
+
+
+# ----------------------------------------------------- record JSON (inline) --
+def _jenc(v):
+    """JSON-able form of a record value, self-contained (arrays inline, so ``get``
+    needs no ``.npz``): ndarray -> ``{"__ndarray__": list, "dtype", "shape"}``,
+    tuple -> ``{"__tuple__": [...]}``, a record dataclass -> ``{"__class__", "fields"}``;
+    every number through ``float``/``int``/``bool``."""
+    if v is None or isinstance(v, str):
+        return v
+    if isinstance(v, (bool, np.bool_)):
+        return bool(v)
+    if isinstance(v, (int, np.integer)):
+        return int(v)
+    if isinstance(v, (float, np.floating)):
+        return float(v)
+    if isinstance(v, np.ndarray):
+        if v.dtype.kind not in _ARRAY_KINDS:
+            raise TypeError('array of dtype %s cannot be stored' % v.dtype)
+        return {_ND: v.tolist(), 'dtype': v.dtype.str, 'shape': [int(n) for n in v.shape]}
+    if dataclasses.is_dataclass(v) and not isinstance(v, type):
+        name = type(v).__name__
+        if name not in _rec_classes():
+            raise TypeError('cannot store a %s in a record' % name)
+        return {'__class__': name,
+                'fields': {f.name: _jenc(getattr(v, f.name)) for f in dataclasses.fields(v)}}
+    if isinstance(v, tuple):
+        return {_TUPLE: [_jenc(it) for it in v]}
+    if isinstance(v, list):
+        return [_jenc(it) for it in v]
+    if isinstance(v, dict):
+        out = {}
+        for k, it in v.items():
+            if not isinstance(k, str):
+                raise TypeError('dict key %r is not a string' % (k,))
+            out[k] = _jenc(it)
+        return {_DICT: out} if any(m in out for m in _REC_MARKERS) else out
+    raise TypeError('cannot store %s in a record' % type(v).__name__)
+
+
+def _jdec(v):
+    if v is None or isinstance(v, (str, bool, int, float)):
+        return v
+    if isinstance(v, list):
+        return [_jdec(it) for it in v]
+    if not isinstance(v, dict):
+        raise TypeError('unexpected JSON value %r' % (v,))
+    keys = set(v)
+    if keys == {_ND, 'dtype', 'shape'}:
+        return np.array(v[_ND], dtype=np.dtype(v['dtype'])).reshape(tuple(v['shape']))
+    if keys == {_TUPLE}:
+        return tuple(_jdec(it) for it in v[_TUPLE])
+    if keys == {_DICT}:
+        return {k: _jdec(it) for k, it in v[_DICT].items()}
+    if keys == {'__class__', 'fields'}:
+        cls = _rec_classes().get(v['__class__'])
+        if cls is None:
+            raise TypeError('unknown record class %r' % (v['__class__'],))
+        known = {f.name for f in dataclasses.fields(cls)}
+        return cls(**{k: _jdec(it) for k, it in v['fields'].items() if k in known})
+    return {k: _jdec(it) for k, it in v.items()}
+
+
+# ------------------------------------------------------------------- paths --
+def _pathlike(p):
+    return isinstance(p, str) and bool(p) and not p.startswith('<')
+
+
+def _mapper(old_base, new_base):
+    """label -> label: a path stored relative to ``old_base`` (or absolute) re-expressed
+    relative to ``new_base`` (absolute when ``new_base`` is None or on another drive)."""
+    import joint_fit_io as jio
+
+    def fn(p):
+        if not _pathlike(p):
+            return p
+        return jio._portable(jio._resolve(p, old_base), new_base)
+    return fn
+
+
+def _rewrite_jpar(text, fn):
+    """``(text', paths)``: ``text`` with every file path mapped through ``fn`` --
+    ``#Dataset:`` of file-backed blocks, ``#Cov:``, ``#Raw:``, the ``#Embedded*``
+    labels and share endpoints that name a file, and a relative ``fname`` fixed
+    parameter (an absolute one is left as ``jpar_text`` wrote it). ``paths`` are the
+    mapped data/cov/raw paths (what decides ``portable``). Embedded datasets' labels
+    are names, not paths, and are left alone."""
+    import joint_fit_io as jio
+    emb = {b['path'] for b in jio.parse_jpar(text)['blocks'] if b['embedded']}
+
+    def lab(p):
+        return p if p in emb else fn(p)
+    out, paths = [], []
+    section, in_shares, in_group = None, False, False
+    for line in text.splitlines():
+        if line.startswith('#Dataset:'):
+            p = line.split(':', 1)[1].strip()
+            line = '#Dataset: ' + lab(p)
+            if p not in emb:
+                paths.append(lab(p))
+            section, in_shares, in_group = None, False, False
+        elif line.startswith(('#Cov:', '#Raw:')):
+            tag, _, p = line.partition(':')
+            p = p.strip()
+            if p:
+                line = '%s: %s' % (tag, fn(p))
+                paths.append(fn(p))
+        elif line.startswith(('#EmbeddedCov:', '#EmbeddedMask:', '#Embedded:')):
+            tag, _, p = line.partition(':')
+            line = '%s: %s' % (tag, lab(p.strip()))
+        elif line.startswith('#Fixed Parameters:'):
+            section = 'fixed'
+        elif line.startswith(('#Single fitting parameters:', '#Multiple fitting parameters:')):
+            section = None
+        elif line.startswith('#Shared:'):
+            in_shares, in_group, section = True, False, None
+        elif in_shares and line.startswith('#group'):
+            in_group = True
+        elif in_shares and line.startswith(('#Priors:', '#SharedExpr:')):
+            in_group = False
+        elif line and not line.startswith('#'):
+            if in_shares:
+                if in_group and '\t' in line:
+                    p, k = line.split('\t', 1)
+                    line = lab(p) + '\t' + k
+            elif section == 'fixed':
+                k, _, v = line.partition('\t')
+                if k == 'fname' and _pathlike(v) and v not in ('None', 'none') \
+                        and not os.path.isabs(v):
+                    line = 'fname\t' + fn(v)
+        out.append(line)
+    return '\n'.join(out) + '\n', paths
+
+
+def _all_relative(paths, base):
+    return base is None or not any(_pathlike(p) and os.path.isabs(p) for p in paths)
+
+
+def _rebase(jtext, doc, old_base, new_base):
+    """The entry's ``.jpar`` text and ``result.json`` doc with every stored path moved
+    from ``old_base`` to ``new_base`` (spec 5.3; ``save_as``, ``export``)."""
+    fn = _mapper(old_base, new_base)
+    jtext2, paths = _rewrite_jpar(jtext, fn)
+    rec = FitRecord.from_json(doc['record'])
+    for d in rec.datasets:
+        if d.path is not None:
+            d.path = fn(d.path)
+            paths.append(d.path)
+        d.model_files = {k: fn(v) if _pathlike(v) else v for k, v in d.model_files.items()}
+        paths.extend(v for v in d.model_files.values() if _pathlike(v))
+    rec.portable = _all_relative(paths, new_base)
+    items = []
+    for it in doc.get('embedded', []):
+        it = dict(it)
+        if not it.get('embedded_dataset'):
+            it['label'] = fn(it['label'])
+        items.append(it)
+    doc2 = dict(doc)
+    doc2['record'] = rec.to_json()
+    doc2['embedded'] = items
+    return jtext2, doc2
+
+
+def dataset_file_hash(path, columns=None):
+    """``joint_data_io.file_hash`` of a data file's first curve, all rows (the
+    ``DatasetRef.file_hash`` of a file-backed dataset)."""
+    import joint_data_io as jdio
+    curves, _, _ = jdio.read_data_file(path, columns=columns)
+    d = next(iter(curves.values()))
+    return jdio.file_hash(d['x'], d['y'], d['yerr'])
+
+
+def embedded_from_files(doc, arrays):
+    """Rebuild the ``embedded`` dict ``joint_fit_io.spec_from_jpar(embedded=...)`` takes
+    from an entry's ``result.json`` doc and ``.npz`` arrays: ``{label: {'x', 'y',
+    'yerr', 'mask', 'cov'}}`` (each key only when stored), labels as in the entry's
+    ``.jpar``."""
+    out = {}
+    for it in doc.get('embedded', []):
+        k, v = int(it['k']), {}
+        for part in ('x', 'y', 'yerr', 'mask'):
+            key = 'emb/%d/%s' % (k, part)
+            if key in arrays:
+                v[part] = np.asarray(arrays[key])
+        if it.get('cov') is not None:
+            v['cov'] = _dec(it['cov'], arrays)
+        out[it['label']] = v
+    return out
+
+
+# kept as it was, only differently (embedded, window by index): still reopenable
+_KEPT = ('embedded', 'kept by index', 'ignored, the fit has no mask')
+
+
+def _num(v):
+    return None if v is None else float(v)
+
+
+def _atomic_text(path, text):
+    tmp = path + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8', newline='') as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _atomic_json(path, doc):
+    _atomic_text(path, json.dumps(doc, indent=1))     # allow_nan: NaN/Infinity kept
+
+
+def _read_json(path):
+    with open(path, encoding='utf-8') as fh:
+        return json.load(fh)
+
+
+def _when(created):
+    try:
+        return _dt.datetime.fromisoformat(created)
+    except (TypeError, ValueError):
+        return None
+
+
+def _order(s):
+    w = _when(s.created)
+    return (w.timestamp() if w is not None else float('-inf'), s.created, s.id)
+
+
+class FitLibrary:
+    """A library of stored joint fits (spec 5.1): a folder, or in memory when ``path``
+    is None (until ``save_as``). ``problems`` lists entries that could not be read
+    (e.g. no ``result.json``: a write that did not finish); they are ignored."""
+
+    def __init__(self, path=None, autosave_cap=50):
+        self.path = None if path is None else os.path.normpath(os.path.abspath(path))
+        self.autosave_cap = int(autosave_cap)
+        self.problems = []
+        self._mem = {}          # in memory: {id: (jpar_text, result_doc, arrays)}
+        self._docs = {}         # cache of result.json docs (on disk)
+        self._summaries = {}    # {id: FitSummary}
+        if self.path is not None:
+            os.makedirs(self.path, exist_ok=True)
+            self._open()
+
+    # ------------------------------------------------------------ storage --
+    def _file(self, eid, ext):
+        return os.path.join(self.path, eid + ext)
+
+    def _result_ids(self):
+        n = len(_EXT_RESULT)
+        return {os.path.basename(p)[:-n] for p in glob.glob(os.path.join(self.path,
+                                                                         '*' + _EXT_RESULT))}
+
+    def _open(self):
+        """Read ``index.json``; rebuild it (``_scan``) when it is missing, unreadable,
+        older than an entry, or does not list exactly the entries on disk."""
+        ids = self._result_ids()
+        orphans = set()
+        for ext in (_EXT_NPZ, _EXT_JPAR):
+            for p in glob.glob(os.path.join(self.path, '*' + ext)):
+                eid = os.path.basename(p)[:-len(ext)]
+                if eid not in ids:
+                    orphans.add(eid)
+        for eid in sorted(orphans):
+            self.problems.append('%s: no result.json (an unfinished write); the entry is '
+                                 'ignored' % eid)
+        ipath = os.path.join(self.path, _INDEX)
+        try:
+            idx = _read_json(ipath)
+            if idx.get('format') != FORMAT:
+                raise ValueError('index format %r' % idx.get('format'))
+            sums = [FitSummary.from_json(e) for e in idx['entries']]
+            newest = max([os.path.getmtime(self._file(i, _EXT_RESULT)) for i in ids],
+                         default=0.0)
+            if os.path.getmtime(ipath) < newest or {s.id for s in sums} != ids:
+                raise ValueError('index out of date')
+        except Exception:                        # noqa: BLE001 -- a cache: rebuild it
+            self._scan()
+            return
+        self._summaries = {s.id: s for s in sums}
+
+    def _scan(self):
+        """Rebuild ``index.json`` from ``*.result.json``. An unreadable entry is listed
+        in ``problems`` and ignored."""
+        self._summaries, self._docs = {}, {}
+        for eid in sorted(self._result_ids()):
+            try:
+                doc = _read_json(self._file(eid, _EXT_RESULT))
+                rec = FitRecord.from_json(doc['record'])
+            except Exception as e:               # noqa: BLE001 -- degrade, report
+                self.problems.append('%s: result.json unreadable (%s: %s); the entry is '
+                                     'ignored' % (eid, type(e).__name__, e))
+                continue
+            self._summaries[eid] = _summary(rec)
+        self._write_index()
+
+    def _write_index(self):
+        if self.path is None:
+            return
+        _atomic_json(os.path.join(self.path, _INDEX),
+                     {'format': FORMAT, 'entries': [s.to_json() for s in self.list()]})
+
+    def _write_entry(self, eid, jtext, doc, arrays):
+        """``.npz``, ``.jpar``, ``.result.json`` (each atomic), then the summary; the
+        caller writes the index."""
+        if self.path is None:
+            self._mem[eid] = (jtext, doc, arrays)
+        else:
+            write_npz(self._file(eid, _EXT_NPZ), arrays)
+            _atomic_text(self._file(eid, _EXT_JPAR), jtext)
+            _atomic_json(self._file(eid, _EXT_RESULT), doc)
+            self._docs[eid] = doc
+        self._summaries[eid] = _summary(FitRecord.from_json(doc['record']))
+
+    def _write_doc(self, eid, doc):
+        """Rewrite only ``result.json`` (a rename, notes, promote) and the index."""
+        if self.path is None:
+            jtext, _, arrays = self._mem[eid]
+            self._mem[eid] = (jtext, doc, arrays)
+        else:
+            _atomic_json(self._file(eid, _EXT_RESULT), doc)
+            self._docs[eid] = doc
+        self._summaries[eid] = _summary(FitRecord.from_json(doc['record']))
+        self._write_index()
+
+    def _need(self, eid):
+        if eid not in self._summaries:
+            raise KeyError('no entry %r in this library' % (eid,))
+
+    def _doc(self, eid):
+        self._need(eid)
+        if self.path is None:
+            return self._mem[eid][1]
+        if eid not in self._docs:
+            self._docs[eid] = _read_json(self._file(eid, _EXT_RESULT))
+        return self._docs[eid]
+
+    def _arrays(self, eid):
+        self._need(eid)
+        if self.path is None:
+            return self._mem[eid][2]
+        return read_npz(self._file(eid, _EXT_NPZ))
+
+    def _jpar(self, eid):
+        self._need(eid)
+        if self.path is None:
+            return self._mem[eid][0]
+        with open(self._file(eid, _EXT_JPAR), encoding='utf-8', newline='') as fh:
+            return fh.read()
+
+    def _load(self, eid):
+        """``(jpar_text, result_doc, arrays)`` of one entry."""
+        return self._jpar(eid), self._doc(eid), self._arrays(eid)
+
+    def _created(self):
+        """Now, ISO 8601 with offset; strictly later than every entry (so the autosave
+        order is the creation order even when the clock is coarse)."""
+        now = _dt.datetime.now().astimezone()
+        last = [w for w in (_when(s.created) for s in self._summaries.values()) if w]
+        if last and now <= max(last):
+            now = max(last) + _dt.timedelta(microseconds=1)
+        return now.isoformat(timespec='microseconds')
+
+    # -------------------------------------------------------------- public --
+    def add(self, jf, name, notes='', kind='saved', parent=None, sources=None):
+        """Store the fit ``jf`` last ran (``jf.last_snapshot``) as a new entry; returns
+        its id. Raises ``ValueError('no snapshot: ...')`` when there is none."""
+        if kind not in ('saved', 'autosaved'):
+            raise ValueError("kind must be 'saved' or 'autosaved', got %r" % (kind,))
+        jtext, doc, arrays = _build_entry(jf, name, notes, kind, parent, sources,
+                                          self.path, uuid.uuid4().hex, self._created())
+        eid = doc['record']['id']
+        self._write_entry(eid, jtext, doc, arrays)
+        self._write_index()
+        return eid
+
+    def autosave(self, jf, parent=None):
+        """``add`` as an autosaved entry named ``'autosave <local time>'``, then drop
+        the oldest autosaved entries beyond ``autosave_cap`` (saved ones never)."""
+        name = 'autosave ' + _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        eid = self.add(jf, name, kind='autosaved', parent=parent)
+        auto = [s for s in self.list() if s.kind == 'autosaved']
+        for s in auto[:max(0, len(auto) - max(0, self.autosave_cap))]:
+            self.remove(s.id)
+        return eid
+
+    def promote(self, eid, name=None):
+        """Turn an autosaved entry into a saved one (optionally renamed)."""
+        doc = dict(self._doc(eid))
+        rec = FitRecord.from_json(doc['record'])
+        rec.kind = 'saved'
+        if name is not None:
+            rec.name = str(name)
+        doc['record'] = rec.to_json()
+        self._write_doc(eid, doc)
+
+    def update(self, eid, name=None, notes=None):
+        doc = dict(self._doc(eid))
+        rec = FitRecord.from_json(doc['record'])
+        if name is not None:
+            rec.name = str(name)
+        if notes is not None:
+            rec.notes = str(notes)
+        doc['record'] = rec.to_json()
+        self._write_doc(eid, doc)
+
+    def get(self, eid):
+        """The entry's ``FitRecord`` (reads only ``result.json``)."""
+        return FitRecord.from_json(self._doc(eid)['record'])
+
+    def snapshot(self, eid):
+        """The entry's ``JointSnapshot`` (reads the ``.npz``)."""
+        return snapshot_from_files(self._doc(eid)['snapshot'], self._arrays(eid))
+
+    def embedded(self, eid):
+        """The ``embedded`` dict for ``spec_from_jpar`` on this entry's ``.jpar``."""
+        return embedded_from_files(self._doc(eid), self._arrays(eid))
+
+    def list(self, kind=None):
+        """Summaries in creation order, optionally only ``kind`` ('saved'/'autosaved')."""
+        out = sorted(self._summaries.values(), key=_order)
+        return [dataclasses.replace(s) for s in out if kind is None or s.kind == kind]
+
+    def remove(self, eid):
+        """Delete the entry's three files (``result.json`` first, so an interrupted
+        removal leaves an entry the scanner ignores and reports)."""
+        self._need(eid)
+        if self.path is None:
+            self._mem.pop(eid, None)
+        else:
+            for ext in (_EXT_RESULT, _EXT_JPAR, _EXT_NPZ):
+                p = self._file(eid, ext)
+                if os.path.exists(p):
+                    os.remove(p)
+            self._docs.pop(eid, None)
+        del self._summaries[eid]
+        self._write_index()
+
+    def export(self, eid, path, with_results=True):
+        """Write the entry as a standalone ``.jpar`` at ``path``, paths relative to its
+        folder (spec 5.3); with ``with_results`` also ``<stem>.snapshot.npz`` and
+        ``<stem>.result.json`` beside it. Embedded data is only in those files, so a
+        standalone ``.jpar`` reports that it cannot reopen an embedded dataset."""
+        jtext, doc, arrays = self._load(eid)
+        path = os.path.abspath(path)
+        dest = os.path.dirname(path)
+        os.makedirs(dest, exist_ok=True)
+        jtext2, doc2 = _rebase(jtext, doc, self.path, dest)
+        stem = path[:-len(_EXT_JPAR)] if path.lower().endswith(_EXT_JPAR) else path
+        if with_results:
+            write_npz(stem + _EXT_NPZ, arrays)
+        _atomic_text(path, jtext2)
+        if with_results:
+            _atomic_json(stem + _EXT_RESULT, doc2)
+        return path
+
+    def save_as(self, path):
+        """Write every entry into the folder ``path`` (paths rebased to it) and use it
+        from now on; an in-memory library becomes a folder library."""
+        new = os.path.normpath(os.path.abspath(path))
+        os.makedirs(new, exist_ok=True)
+        moved = [(s.id,) + _rebase(*self._load(s.id)[:2], self.path, new)
+                 + (self._arrays(s.id),) for s in self.list()]
+        self.path, self._mem, self._docs, self._summaries = new, {}, {}, {}
+        for eid, jtext, doc, arrays in moved:
+            self._write_entry(eid, jtext, doc, arrays)
+        self._write_index()
+
+
+def _summary(rec):
+    res = rec.result or {}
+    return FitSummary(
+        id=rec.id, name=rec.name, kind=rec.kind, created=rec.created,
+        displays=[d.display for d in rec.datasets],
+        refs=[(d.path, d.file_hash) for d in rec.datasets],
+        n_free=sum(1 for p in rec.params.values() if p.get('vary')),
+        n_shared=sum(1 for s in rec.param_state.values() if s.startswith('shared(')),
+        chisqr=res.get('chisqr'), redchi=res.get('redchi'), label=res.get('label'),
+        parent=rec.parent, stale=[], portable=bool(rec.portable),
+        reopenable=bool(rec.reopenable[0]))
+
+
+def _build_entry(jf, name, notes, kind, parent, sources, base, eid, created):
+    """``(jpar_text, result_doc, arrays)`` of a new entry for the fit ``jf`` last ran;
+    paths relative to ``base`` (absolute when None)."""
+    import joint_data_io as jdio
+    import joint_fit_io as jio
+    import joint_fit_spec as jfspec
+    snap = getattr(jf, 'last_snapshot', None)
+    if snap is None:
+        raise ValueError('no snapshot: the fit has not run, or its snapshot failed; '
+                         'nothing to store')
+    try:
+        spec, settings, embedded, sp_notes = jfspec.spec_from_jointfit(jf, sources)
+        jtext = jio.jpar_text(spec, settings, base_dir=base)
+        lossy = [n for n in sp_notes if not any(k in n for k in _KEPT)]
+        reopenable = (not lossy, '; '.join(sp_notes))
+    except Exception as e:                       # noqa: BLE001 -- degrade, report
+        spec, embedded = None, {}
+        settings = jio.JointSettings()
+        jtext = jio._MAGIC + '\n'
+        reopenable = (False, 'the fit could not be written as a .jpar (%s: %s)'
+                      % (type(e).__name__, e))
+    _, paths = _rewrite_jpar(jtext, lambda p: p)
+
+    snap_json, arrays = snapshot_to_files(snap)
+    short = jfst.short_names([o['name'] for o in jf.objectives])
+    refs, items = [], []
+    for idx, o in enumerate(jf.objectives):
+        e = spec.datasets[idx] if spec is not None else None
+        emb = bool(e.embedded) if e is not None else False
+        path = None
+        if e is not None and not emb:
+            absp = jio._path_part(e.name)
+            path = jio._portable(absp, base)
+            paths.append(path)
+            try:
+                fh = dataset_file_hash(absp, e.columns)
+            except Exception:                    # noqa: BLE001 -- the data as fitted
+                fh = jdio.file_hash(o['x'], o['y'], o['yerr'])
+        else:
+            fh = jdio.file_hash(o['x'], o['y'], o['yerr'])
+        sd = snap.datasets[idx]
+        files = {k: jio._portable(v, base) if _pathlike(v) else v
+                 for k, v in (sd.model_files or {}).items()}
+        paths.extend(v for v in files.values() if _pathlike(v))
+        refs.append(DatasetRef(path=path, embedded=emb, file_hash=fh,
+                               columns=(dict(e.columns) if e is not None and e.columns
+                                        else None),
+                               model_class=sd.model_class, model_files=files,
+                               display=short[o['name']]))
+        if e is None:
+            continue
+        old = e.name if emb else jio._path_part(e.name)
+        if old not in embedded:
+            continue
+        v, k = embedded[old], len(items)
+        for part in ('x', 'y', 'yerr', 'mask'):
+            if part in v and v[part] is not None:
+                a = np.asarray(v[part], bool if part == 'mask' else float)
+                arrays['emb/%d/%s' % (k, part)] = a
+        items.append({'k': k, 'dataset': idx, 'embedded_dataset': emb,
+                      'label': e.name if emb else jio._portable(old, base),
+                      'parts': sorted(p for p in v if v[p] is not None),
+                      'cov': (_enc(v['cov'], 'emb/%d/cov' % k, arrays)
+                              if v.get('cov') is not None else None)})
+
+    res = getattr(jf, 'result', None)
+    rp = getattr(res, 'params', None)
+    if rp is None or set(rp.keys()) != set(jf.master_params.keys()):
+        rp = jf.master_params
+    params = {k: {'value': float(p.value), 'stderr': _num(p.stderr), 'vary': bool(p.vary),
+                  'min': _num(p.min), 'max': _num(p.max), 'expr': p.expr or None}
+              for k, p in rp.items()}
+    state = {}
+    for k, p in jf.master_params.items():
+        n = len(jf.param_map.get(k, ()))
+        state[k] = ('expr' if p.expr else 'shared(%d)' % n if n > 1
+                    else 'free' if p.vary else 'fixed')
+    local_map = [{} for _ in jf.objectives]
+    for mk, eps in jf.param_map.items():
+        for (i, lk) in eps:
+            local_map[int(i)][lk] = mk
+    terms = jfst.per_dataset_objective(snap)
+    diag = getattr(jf, 'last_diagnostics', None)
+    try:
+        _jenc(diag)
+    except TypeError:
+        diag = None                              # not storable: the record has none
+    result = {'method': snap.method, 'scale': snap.fit_scale,
+              'success': bool(getattr(res, 'success', False)),
+              'message': str(getattr(res, 'message', '') or ''),
+              'nfev': None if getattr(res, 'nfev', None) is None else int(res.nfev),
+              'chisqr': float(snap.chisqr), 'redchi': _num(getattr(res, 'redchi', None)),
+              'ndata': int(snap.ndata), 'nvarys': int(snap.nvarys),
+              'label': terms[1].get('objective_label'), 'fit_label': snap.label,
+              'warnings': [str(w) for w in snap.warnings]}
+    rec = FitRecord(
+        id=eid, name=str(name), kind=kind, created=created, notes=str(notes or ''),
+        parent=parent, format=FORMAT, datasets=refs, settings=settings,
+        key=jfst.comparability_key(snap), params=params, param_state=state,
+        local_map=local_map, result=result, terms=terms,
+        ic=jfst.information_criteria(snap), diagnostics=diag,
+        var_names=tuple(snap.var_names), covar=snap.covar,
+        portable=_all_relative(paths, base), reopenable=reopenable)
+    doc = {'format': FORMAT, 'record': rec.to_json(), 'embedded': items,
+           'snapshot': snap_json}
+    return jtext, doc, arrays

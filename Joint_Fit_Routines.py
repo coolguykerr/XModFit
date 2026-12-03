@@ -176,6 +176,7 @@ class JointFit(QObject):
         self._fit_scale = None
         self._fit_method = None
         self.last_snapshot = None     # joint_fit_stats.JointSnapshot of the last fit
+        self.last_diagnostics = None  # the diagnostics dict _report rendered (WS3 records)
         # opt-in per-dataset error rescaling by sqrt(chi2_red) (WS2 spec 6.3), off by
         # default: None | 'per_dataset'; rescale_s are the factors in use (one per
         # objective, None when off) and rescale_info {'rounds','converged','nu'}
@@ -1454,6 +1455,7 @@ class JointFit(QObject):
         self.Niter = 0
         self.fit_abort = False
         self.last_snapshot = None           # never describe a previous fit
+        self.last_diagnostics = None
         self._reset_run_warnings()          # build-time warnings stay
         for obj in self.objectives:         # add_dataset downgrades, every fit
             for w in obj.get("cov_notes") or []:
@@ -1665,6 +1667,7 @@ class JointFit(QObject):
         failure never touches the fit: the snapshot stays ``None`` and a run warning
         says why (error policy: degrade and report)."""
         self.last_snapshot = None
+        self.last_diagnostics = None
         try:
             import joint_fit_stats
             self.last_snapshot = joint_fit_stats.snapshot(self)
@@ -1770,7 +1773,9 @@ class JointFit(QObject):
             snap = self.last_snapshot
             if snap is None:
                 raise RuntimeError('no snapshot of this fit (it failed or no fit has run)')
-            txt = jfs.format_diagnostics(jfs.diagnostics(self, snap))
+            diag = jfs.diagnostics(self, snap)
+            self.last_diagnostics = diag
+            txt = jfs.format_diagnostics(diag)
         except Exception as e:                  # noqa: BLE001 -- degrade, report
             txt = 'Joint-fit diagnostics:\n  diagnostics unavailable: %s' % e
         return rep + '\n\n' + txt

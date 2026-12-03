@@ -10,6 +10,9 @@ Section IO-c (Task 3): joint_fit_spec.spec_from_jointfit for script-built fits
 and remove_dataset pruning priors and shared expressions.
 Section K (Task 4): the comparability key matches datasets by content, not name.
 Section S (Task 5): joint_fit_library snapshot serialisation (json + npz), exact.
+Section L-a (Task 6): the FitLibrary storage core (records, entry files, index,
+in-memory libraries, save_as, export, other-drive paths, the autosave cap).
+Section E (Task 6): embedded (no-file) datasets through the library.
 
 Later tasks add test functions and list them in main().
 
@@ -1443,6 +1446,368 @@ def test_s2_renderers_identical():              # T-S2
           t1 == t2 and not t1.startswith('NotComparable'), ascii(t2))
 
 
+# -------------------------------------------------------------------- L-a --
+def _lfolder(name):
+    """A fresh folder under TMP for one test (its data files and its library)."""
+    p = os.path.join(TMP, name)
+    os.makedirs(p, exist_ok=True)
+    return p
+
+
+def _entry_files(libdir, i):
+    return [os.path.join(libdir, i + ext) for ext in ('.snapshot.npz', '.jpar', '.result.json')]
+
+
+def _no_tmp(folder):
+    return not [f for f in os.listdir(folder) if f.endswith('.tmp')]
+
+
+def test_l2_store_reopen_library():            # T-L2
+    import json
+    import datetime as _dt
+    import joint_fit_library as jlib
+    base = _lfolder('L2')
+    data = _lfolder(os.path.join('L2', 'data'))
+    libdir = os.path.join(base, 'a.jfits')
+    lib = jlib.FitLibrary(libdir)
+    check('L2 library folder created', os.path.isdir(libdir))
+    jf, paths = files_jf(4, folder=data)
+    check('L2 no diagnostics before a fit', jf.last_diagnostics is None)
+    try:
+        lib.add(jf, 'unfitted')
+        check('L2 refuses a fit with no snapshot', False)
+    except ValueError as e:
+        check('L2 refuses a fit with no snapshot', str(e).startswith('no snapshot'), str(e))
+    rep, _ = fit(jf)
+    check('L2 _report keeps last_diagnostics', isinstance(jf.last_diagnostics, dict)
+          and jfst.format_diagnostics(jf.last_diagnostics) in rep)
+    snap = jf.last_snapshot
+    i = lib.add(jf, 'first', notes='n')
+    files = _entry_files(libdir, i)
+    check('L2 three entry files + index', all(os.path.isfile(f) for f in files)
+          and os.path.isfile(os.path.join(libdir, 'index.json')))
+    check('L2 no .tmp left', _no_tmp(libdir))
+    with open(files[2]) as fh:
+        rtext = fh.read()
+    doc = json.loads(rtext)
+    check('L2 result.json format 1', doc.get('format') == 1
+          and doc['record'].get('format') == 1, repr(sorted(doc)))
+    check('L2 no numpy reprs in result.json', 'np.' not in rtext)
+    with open(os.path.join(libdir, 'index.json')) as fh:
+        idx = json.load(fh)
+    check('L2 index.json format 1', idx.get('format') == 1)
+    with np.load(files[0], allow_pickle=False) as z:
+        check('L2 npz holds the snapshot arrays', 'z_fit' in z.files and 'ds0/r' in z.files)
+    r = lib.get(i)
+    check('L2 record basics', (r.id, r.name, r.kind, r.notes, r.parent, r.format)
+          == (i, 'first', 'saved', 'n', None, 1), repr((r.id, r.name, r.kind)))
+    check('L2 created is ISO with offset',
+          _dt.datetime.fromisoformat(r.created).utcoffset() is not None, r.created)
+    check('L2 four dataset refs', len(r.datasets) == 4
+          and all(isinstance(d, jlib.DatasetRef) for d in r.datasets))
+    d0 = r.datasets[0]
+    check('L2 path relative to the library', d0.path == '../data/D0.txt', repr(d0.path))
+    check('L2 path resolves to the data file',
+          os.path.normcase(os.path.normpath(os.path.join(libdir, d0.path)))
+          == os.path.normcase(paths[0]))
+    c0, _, _ = jdio.read_data_file(paths[0])
+    cc0 = next(iter(c0.values()))
+    check('L2 file_hash over the file', d0.file_hash == jdio.file_hash(cc0['x'], cc0['y'],
+                                                                       cc0['yerr']))
+    check('L2 ref fields', (d0.embedded, d0.model_class, d0.model_files, d0.columns)
+          == (False, 'Line', {}, None), repr(d0))
+    check('L2 display = short name', d0.display == '0<>D0.txt', repr(d0.display))
+    rp = jf.result.params
+    check('L2 params are the fitted values',
+          all(r.params[k]['value'] == rp[k].value and r.params[k]['stderr'] == rp[k].stderr
+              and r.params[k]['vary'] == rp[k].vary for k in rp), repr(r.params))
+    check('L2 param_state', r.param_state['a'] == 'shared(4)'
+          and r.param_state['d0_b'] == 'free', repr(r.param_state))
+    check('L2 local_map', r.local_map[2] == {'a': 'a', 'b': 'd2_b'}, repr(r.local_map))
+    for nm, want in (('terms', jfst.per_dataset_objective(snap)),
+                     ('ic', jfst.information_criteria(snap)),
+                     ('key', jfst.comparability_key(snap)),
+                     ('diagnostics', jf.last_diagnostics), ('covar', snap.covar)):
+        ok, where = jlib.snapshots_equal(getattr(r, nm), want)
+        check('L2 record.%s' % nm, ok, where)
+    check('L2 var_names', tuple(r.var_names) == snap.var_names)
+    check('L2 result', r.result['chisqr'] == snap.chisqr and r.result['nfev'] == jf.result.nfev
+          and r.result['method'] == 'leastsq' and r.result['scale'] == 'Linear'
+          and r.result['success'] is True and r.result['ndata'] == snap.ndata, repr(r.result))
+    check('L2 settings as run', r.settings.fit_method == 'leastsq'
+          and r.settings.fit_scale == 'Linear', repr(r.settings))
+    check('L2 portable, reopenable', r.portable is True and r.reopenable == (True, ''),
+          repr((r.portable, r.reopenable)))
+    check('L2 to_json/from_json', jlib.FitRecord.from_json(
+        json.loads(json.dumps(r.to_json()))).to_json() == r.to_json())
+    # the entry's .jpar is an ordinary .jpar: it reloads the four files from disk
+    with open(files[1]) as fh:
+        text = fh.read()
+    check('L2 jpar has no absolute path', all(p not in text for p in paths)
+          and '#Dataset: ../data/D0.txt' in text)
+    _, _, _, lrep = jio.spec_from_jpar(text, libdir, classes=CLASSES)
+    check('L2 jpar reloads from disk', len(lrep.loaded_from_disk) == 4
+          and not lrep.skipped and not lrep.not_found, repr(lrep))
+    s = lib.list()
+    check('L2 summary', len(s) == 1 and s[0].id == i and s[0].kind == 'saved'
+          and s[0].n_shared == 1 and s[0].n_free == 5 and s[0].chisqr == snap.chisqr
+          and s[0].displays == ['0<>D0.txt', '1<>D1.txt', '2<>D2.txt', '3<>D3.txt']
+          and s[0].refs[0] == ('../data/D0.txt', d0.file_hash) and s[0].portable
+          and s[0].reopenable and s[0].stale == [], repr(s))
+    # reopen from disk
+    lib2 = jlib.FitLibrary(libdir)
+    check('L2 record identical', lib2.get(i).to_json() == lib.get(i).to_json())
+    ok, where = jlib.snapshots_equal(lib2.snapshot(i), jf.last_snapshot)
+    check('L2 snapshot identical', ok, where)
+    check('L2 summaries identical', lib2.list() == lib.list())
+    os.remove(os.path.join(libdir, 'index.json'))
+    lib3 = jlib.FitLibrary(libdir)
+    check('L2 index rebuilt', lib3.list() == lib.list() and not lib3.problems)
+    check('L2 index.json written again', os.path.isfile(os.path.join(libdir, 'index.json')))
+    # an in-memory library holds the files until save_as
+    mem = jlib.FitLibrary(None)
+    j = mem.add(jf, 'mem')
+    check('L2 in memory: absolute paths until saved',
+          os.path.isabs(mem.get(j).datasets[0].path))
+    dest = os.path.join(base, 'mem.jfits')
+    mem.save_as(dest)
+    check('L2 save_as writes the entry', all(os.path.isfile(f) for f in _entry_files(dest, j)))
+    check('L2 save_as makes paths relative', mem.get(j).datasets[0].path == '../data/D0.txt',
+          repr(mem.get(j).datasets[0].path))
+    back = jlib.FitLibrary(dest)
+    check('L2 saved library reopens identical', back.get(j).to_json() == mem.get(j).to_json()
+          and back.list() == mem.list())
+    ok, where = jlib.snapshots_equal(back.snapshot(j), jf.last_snapshot)
+    check('L2 saved snapshot identical', ok, where)
+    with open(_entry_files(dest, j)[1]) as fh:
+        mtext = fh.read()
+    _, _, _, mrep = jio.spec_from_jpar(mtext, dest, classes=CLASSES)
+    check('L2 saved .jpar rebased', '#Dataset: ../data/D0.txt' in mtext
+          and len(mrep.loaded_from_disk) == 4 and not mrep.skipped, repr(mrep))
+    # a failed snapshot leaves no stale diagnostics behind
+    orig = jfst.snapshot
+
+    def boom(jf_):
+        raise RuntimeError('boom')
+    jfst.snapshot = boom
+    try:
+        fit(jf)
+    finally:
+        jfst.snapshot = orig
+    check('L2 last_diagnostics reset with last_snapshot',
+          jf.last_snapshot is None and jf.last_diagnostics is None)
+
+
+def test_l2b_half_written():
+    import joint_fit_library as jlib
+    libdir = os.path.join(_lfolder('L2b'), 'b.jfits')
+    lib = jlib.FitLibrary(libdir)
+    jf = make_jf(2); fit(jf)
+    i1 = lib.add(jf, 'one'); i2 = lib.add(jf, 'two')
+    os.remove(os.path.join(libdir, i1 + '.result.json'))
+    lib2 = jlib.FitLibrary(libdir)
+    check('L2b half-written entry not listed', [s.id for s in lib2.list()] == [i2],
+          repr([s.id for s in lib2.list()]))
+    check('L2b problems name it', any(i1 in p for p in lib2.problems), repr(lib2.problems))
+    check('L2b the other entry still reads', lib2.get(i2).name == 'two')
+    try:
+        lib2.get(i1)
+        check('L2b get of the broken entry raises KeyError', False)
+    except KeyError:
+        check('L2b get of the broken entry raises KeyError', True)
+
+
+def test_l2c_update_remove_promote_export():
+    import json
+    import joint_fit_library as jlib
+    base = _lfolder('L2c')
+    data = _lfolder(os.path.join('L2c', 'data'))
+    libdir = os.path.join(base, 'c.jfits')
+    lib = jlib.FitLibrary(libdir)
+    jf, paths = files_jf(4, folder=data); fit(jf)
+    i = lib.add(jf, 'first')
+    lib.update(i, name='renamed', notes='nn')
+    re = jlib.FitLibrary(libdir)
+    check('L2c rename/notes persist', (re.get(i).name, re.get(i).notes) == ('renamed', 'nn')
+          and re.list()[0].name == 'renamed')
+    a = lib.autosave(jf)
+    check('L2c autosave kind and name', lib.get(a).kind == 'autosaved'
+          and lib.get(a).name.startswith('autosave '), lib.get(a).name)
+    lib.promote(a, name='kept')
+    re = jlib.FitLibrary(libdir)
+    check('L2c promote flips kind and names it',
+          (re.get(a).kind, re.get(a).name) == ('saved', 'kept'))
+    # export: a standalone .jpar loadable from another folder
+    other = _lfolder(os.path.join('L2c', 'elsewhere', 'deep'))
+    p = os.path.join(other, 'x.jpar')
+    lib.export(i, p)
+    check('L2c export writes .jpar (+ results)', os.path.isfile(p)
+          and os.path.isfile(os.path.join(other, 'x.result.json'))
+          and os.path.isfile(os.path.join(other, 'x.snapshot.npz')))
+    with open(p) as fh:
+        text = fh.read()
+    check('L2c export paths relative to the export folder',
+          '#Dataset: ../../data/D0.txt' in text and all(q not in text for q in paths))
+    spec, st, dout, rep = jio.spec_from_jpar(text, other, classes=CLASSES)
+    check('L2c export reloads from disk', len(rep.loaded_from_disk) == 4
+          and not rep.skipped and not rep.not_found, repr(rep))
+    jf2 = spec.compile(dout)
+    jf2.perform_fit(X[0], X[-1], fit_scale='Linear', fit_method='leastsq')
+    check('L2c exported fit refits to the same chisqr',
+          abs(jf2.result.chisqr - jf.result.chisqr) <= 1e-9 * jf.result.chisqr)
+    with open(os.path.join(other, 'x.result.json')) as fh:
+        erec = jlib.FitRecord.from_json(json.load(fh)['record'])
+    check('L2c exported record paths rebased', erec.datasets[0].path == '../../data/D0.txt',
+          repr(erec.datasets[0].path))
+    p2 = os.path.join(other, 'y.jpar')
+    lib.export(i, p2, with_results=False)
+    check('L2c export without results', os.path.isfile(p2)
+          and not os.path.exists(os.path.join(other, 'y.result.json'))
+          and not os.path.exists(os.path.join(other, 'y.snapshot.npz')))
+    check('L2c export leaves the entry as it was', lib.get(i).datasets[0].path
+          == '../data/D0.txt')
+    # remove deletes the three files
+    lib.remove(i)
+    check('L2c remove deletes the three files',
+          not any(os.path.exists(f) for f in _entry_files(libdir, i)))
+    check('L2c remove unlists it', [s.id for s in lib.list()] == [a]
+          and [s.id for s in jlib.FitLibrary(libdir).list()] == [a])
+    check('L2c no .tmp left', _no_tmp(libdir))
+
+
+def test_l2d_other_drive():                    # Review Focus 2
+    import joint_fit_library as jlib
+    base = _lfolder('L2d')
+    data = _lfolder(os.path.join('L2d', 'data'))
+    libdir = os.path.join(base, 'd.jfits')
+    lib = jlib.FitLibrary(libdir)
+    jf, paths = files_jf(2, folder=data); fit(jf)
+    real = os.path.relpath
+
+    def other_drive(*a, **k):
+        raise ValueError('path is on mount C:, start on mount D:')
+    os.path.relpath = other_drive
+    try:
+        i = lib.add(jf, 'far')
+        err = ''
+    except Exception as e:                      # noqa: BLE001
+        i, err = None, '%s: %s' % (type(e).__name__, e)
+    finally:
+        os.path.relpath = real
+    check('L2d no exception', i is not None, err)
+    if i is None:
+        return
+    r = lib.get(i)
+    check('L2d paths stored absolute', all(os.path.isabs(d.path) for d in r.datasets)
+          and os.path.normcase(r.datasets[0].path) == os.path.normcase(paths[0]),
+          repr([d.path for d in r.datasets]))
+    check('L2d record not portable', r.portable is False)
+    check('L2d summary not portable', lib.list()[0].portable is False
+          and jlib.FitLibrary(libdir).list()[0].portable is False)
+    with open(os.path.join(libdir, i + '.jpar')) as fh:
+        text = fh.read()
+    _, _, _, rep = jio.spec_from_jpar(text, libdir, classes=CLASSES)
+    check('L2d jpar still reloads (absolute paths)', len(rep.loaded_from_disk) == 2
+          and not rep.skipped, repr(rep))
+    j = lib.add(jf, 'near')
+    check('L2d same fit on the same drive is portable', lib.get(j).portable is True)
+
+
+def test_a1b_cap():
+    import joint_fit_library as jlib
+    libdir = os.path.join(_lfolder('A1b'), 'cap.jfits')
+    lib = jlib.FitLibrary(libdir, autosave_cap=3)
+    jf = make_jf(2); fit(jf)
+    auto = [lib.autosave(jf) for _ in range(5)]
+    kept = lib.add(jf, 'kept')
+    s = lib.list()
+    check('A1b 3 newest autosaved remain', [x.id for x in s if x.kind == 'autosaved']
+          == auto[2:], repr([(x.id, x.kind) for x in s]))
+    check('A1b the saved entry remains', [x.id for x in s if x.kind == 'saved'] == [kept])
+    check('A1b list(kind=) filters', [x.id for x in lib.list(kind='autosaved')] == auto[2:]
+          and [x.id for x in lib.list(kind='saved')] == [kept])
+    check('A1b dropped entries deleted from disk',
+          not any(os.path.exists(f) for a in auto[:2] for f in _entry_files(libdir, a)))
+    lib.autosave(jf)
+    check('A1b a saved entry is never dropped', kept in [x.id for x in lib.list()]
+          and len(lib.list(kind='autosaved')) == 3)
+    check('A1b reopened library agrees', jlib.FitLibrary(libdir).list() == lib.list())
+    mem = jlib.FitLibrary(None, autosave_cap=2)
+    ids = [mem.autosave(jf) for _ in range(4)]
+    check('A1b in memory too', [x.id for x in mem.list()] == ids[2:])
+    check('A1b default cap is 50', jlib.FitLibrary(None).autosave_cap == 50)
+
+
+# ---------------------------------------------------------------------- E --
+def test_e1_embedded():                        # T-E1
+    import joint_fit_library as jlib
+    from joint_fit_spec import spec_from_jointfit
+    base = _lfolder('E1')
+    libdir = os.path.join(base, 'e.jfits')
+    lib = jlib.FitLibrary(libdir)
+    jf = make_jf(3, cov=private_cov)
+    jf.objectives[1]['mask'] = np.arange(len(X)) % 7 != 3
+    fit(jf)
+    i = lib.add(jf, 'emb')
+    r = lib.get(i)
+    check('E1 datasets embedded', all(d.embedded and d.path is None for d in r.datasets),
+          repr(r.datasets))
+    check('E1 file_hash over the embedded data', all(
+        d.file_hash == jdio.file_hash(o['x'], o['y'], o['yerr'])
+        for d, o in zip(r.datasets, jf.objectives)))
+    with np.load(os.path.join(libdir, i + '.snapshot.npz'), allow_pickle=False) as z:
+        names = set(z.files)
+    check('E1 embedded arrays under emb/<k>/',
+          {'emb/0/x', 'emb/0/y', 'emb/0/yerr', 'emb/1/mask', 'emb/1/cov/x'} <= names
+          and 'z_fit' in names, repr(sorted(names)))
+    _, _, want, _ = spec_from_jointfit(jf)
+    lib2 = jlib.FitLibrary(libdir)
+    got = lib2.embedded(i)
+    ok, where = jlib.snapshots_equal(got, want)
+    check('E1 embedded dict rebuilt exactly', ok, where)
+    with open(os.path.join(libdir, i + '.jpar')) as fh:
+        text = fh.read()
+    spec, _, dout, rep = jio.spec_from_jpar(text, libdir, classes=CLASSES, embedded=got)
+    check('E1 reopens with the stored arrays', len(spec.datasets) == 3 and not rep.skipped
+          and not rep.notes, repr(rep))
+    jf2 = spec.compile(dout)
+    check('E1 mask and cov back', np.array_equal(jf2.objectives[1]['mask'],
+                                                 jf.objectives[1]['mask'])
+          and all(cov_same(o2['cov'], o['cov']) for o2, o in zip(jf2.objectives,
+                                                                 jf.objectives)))
+    ok, where = jlib.snapshots_equal(lib2.snapshot(i), jf.last_snapshot)
+    check('E1 snapshot identical', ok, where)
+    p = os.path.join(_lfolder(os.path.join('E1', 'out')), 'e.jpar')
+    lib.export(i, p)
+    with open(p) as fh:
+        etext = fh.read()
+    _, _, _, rep = jio.spec_from_jpar(etext, os.path.dirname(p), classes=CLASSES)
+    check('E1 standalone export says it cannot reopen the embedded datasets',
+          len(rep.skipped) == 3 and all('embedded' in why for _, why in rep.skipped),
+          repr(rep.skipped))
+    # in memory, the same arrays come back
+    mem = jlib.FitLibrary(None)
+    m = mem.add(jf, 'emb')
+    ok, where = jlib.snapshots_equal(mem.embedded(m), want)
+    check('E1 in memory embedded dict', ok, where)
+    # a file-backed dataset with an embedded (in-memory) covariance: its label is the
+    # .jpar's relative #Dataset: label
+    data = _lfolder(os.path.join('E1', 'data'))
+    jf3, paths = files_jf(2, cov=private_cov, folder=data)
+    jf3.objectives[0]['cov'].source = '<in memory>'     # no sidecar to point at: embedded
+    fit(jf3)
+    k = lib.add(jf3, 'filecov')
+    emb3 = lib.embedded(k)
+    check('E1 file-backed embedded cov keyed by the relative label',
+          list(emb3) == ['../data/D0.txt'] and 'cov' in emb3['../data/D0.txt'],
+          repr(list(emb3)))
+    with open(os.path.join(libdir, k + '.jpar')) as fh:
+        text = fh.read()
+    spec3, _, _, rep3 = jio.spec_from_jpar(text, libdir, classes=CLASSES, embedded=emb3)
+    check('E1 file-backed embedded cov reattached', not rep3.notes and
+          cov_same(spec3.datasets[0].cov, jf3.objectives[0]['cov']), repr(rep3))
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -1452,7 +1817,9 @@ def main():
               test_io2e_reader_column_errors, test_io4_reconstruct, test_io4b_file_backed,
               test_io4c_unsorted_x, test_io4d_remove_prunes_priors, test_io4e_same_file_twice,
               test_k1_names_ignored, test_k1b_refusals_kept, test_s0_cases_meaningful,
-              test_s1_roundtrip, test_s2_renderers_identical):
+              test_s1_roundtrip, test_s2_renderers_identical, test_l2_store_reopen_library,
+              test_l2b_half_written, test_l2c_update_remove_promote_export,
+              test_l2d_other_drive, test_a1b_cap, test_e1_embedded):
         t()
     return finish()
 
