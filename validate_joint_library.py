@@ -8,6 +8,8 @@ old-parser compatibility, CRLF).
 Section IO-c (Task 3): joint_fit_spec.spec_from_jointfit for script-built fits
 (embedded / file-backed / sources / legacy covariance, index windows for unsorted x),
 and remove_dataset pruning priors and shared expressions.
+Section K (Task 4): the comparability key matches datasets by content, not name.
+Section S (Task 5): joint_fit_library snapshot serialisation (json + npz), exact.
 
 Later tasks add test functions and list them in main().
 
@@ -1254,6 +1256,193 @@ def test_k1b_refusals_kept():
     check('K1b report text ascii', all(ord(c) < 128 for c in m))
 
 
+# ---------------------------------------------------------------------- S --
+def _s_linear_nocov():
+    jf = make_jf(3)
+    fit(jf)
+    return jf
+
+
+def _s_linear_cov_data():
+    jf = make_jf(3, cov=private_cov)
+    jf.covariance_mode = 'data'
+    fit(jf)
+    return jf
+
+
+def _s_log_cov_model_dense():
+    def cov(y, k):
+        c = private_cov(y, k)
+        if k == 1:
+            c.terms.append(cc.CovTerm('d', 'dense', 1e-4 * np.eye(40)))
+        return c
+    jf = make_jf(3, cov=cov)
+    jf.covariance_mode = 'model'
+    fit(jf, scale='Log')
+    return jf
+
+
+def _s_rescaled():
+    jf = make_jf(3, cov=shared_cov, scale_err=[1.0, 2.0, 3.0])
+    jf.covariance_mode = 'model'
+    jf.rescale_errors = 'per_dataset'
+    fit(jf)
+    return jf
+
+
+def _s_emcee_label():
+    """Serial emcee (emcee_cores=1): no Pool is reached."""
+    jf = make_jf(2, cov=shared_cov)
+    jf.covariance_mode = 'model'
+    fit(jf)
+    jf.perform_fit(X[0], X[-1], fit_scale='Linear', fit_method='emcee', emcee_walkers=8,
+                   emcee_steps=20)
+    return jf
+
+
+def _s_aborted_label():
+    """Stopped by the user after 3 iterations, as validate_joint_diag W2/W4 do."""
+    jf = make_jf(2, cov=shared_cov)
+    jf.covariance_mode = 'model'
+    orig = jf.callback
+
+    def cb(params, it, resid, fs):
+        if it >= 3:
+            jf.fit_abort = True
+        return orig(params, it, resid, fs)
+    jf.callback = cb
+    fit(jf)
+    return jf
+
+
+S_CASES = {'linear_nocov': _s_linear_nocov, 'linear_cov_data': _s_linear_cov_data,
+           'log_cov_model_dense': _s_log_cov_model_dense, 'rescaled': _s_rescaled,
+           'emcee_label': _s_emcee_label, 'aborted_label': _s_aborted_label}
+_S_SNAPS = {}
+
+
+def _s_snaps():
+    """Each case built and fitted once: name -> (original, reloaded, json, arrays,
+    json text, npz path)."""
+    import json
+    import joint_fit_library as jlib
+    if not _S_SNAPS:
+        for nm, build in S_CASES.items():
+            snap = build().last_snapshot
+            j, arr = jlib.snapshot_to_files(snap)
+            p = os.path.join(TMP, 'S_' + nm + '.npz')
+            jlib.write_npz(p, arr)
+            text = json.dumps(j)
+            back = jlib.snapshot_from_files(json.loads(text), jlib.read_npz(p))
+            _S_SNAPS[nm] = (snap, back, j, arr, text, p)
+    return _S_SNAPS
+
+
+def test_s0_cases_meaningful():
+    snaps = _s_snaps()
+    s = {nm: v[0] for nm, v in snaps.items()}
+    check('S0 every case has a snapshot', all(v is not None for v in s.values()))
+    check('S0 linear_nocov: no cov', not s['linear_nocov'].cov_in_use
+          and all(d.cov is None and d.intensity is None for d in s['linear_nocov'].datasets))
+    check('S0 linear_cov_data: data-mode cov', s['linear_cov_data'].cov_in_use
+          and s['linear_cov_data'].cov_mode == 'data')
+    d = s['log_cov_model_dense']
+    kinds = [t.kind for t in d.datasets[1].cov.terms]
+    check('S0 log_cov_model_dense: Log, model mode, dense term on D1',
+          d.fit_scale == 'Log' and d.cov_mode == 'model' and 'dense' in kinds, repr(kinds))
+    check('S0 rescaled: rescale dict with tuples', isinstance(s['rescaled'].rescale, dict)
+          and isinstance(s['rescaled'].rescale['s'], tuple))
+    check('S0 emcee_label: MCMC label', s['emcee_label'].label is not None
+          and s['emcee_label'].label.startswith(jfst.LABEL_MCMC), repr(s['emcee_label'].label))
+    check('S0 aborted_label: aborted label', s['aborted_label'].label == jfst.LABEL_ABORTED,
+          repr(s['aborted_label'].label))
+
+
+def test_s1_roundtrip():                        # T-S1
+    import dataclasses as dc
+    import joint_fit_library as jlib
+    for nm, (snap, back, j, arr, text, p) in _s_snaps().items():
+        ok, where = jlib.snapshots_equal(snap, back)
+        check('S1 ' + nm, ok, where)
+        check('S1 no numpy reprs ' + nm, 'np.' not in text)
+        check('S1 format 1 ' + nm, j.get('format') == 1, repr(j.get('format')))
+        check('S1 arrays are numeric/bool ' + nm,
+              all(isinstance(a, np.ndarray) and a.dtype.kind in 'biuf' for a in arr.values()))
+        with np.load(p, allow_pickle=False) as z:
+            names = sorted(z.files)
+        check('S1 npz loads without pickle ' + nm, names == sorted(arr))
+        check('S1 no .tmp left ' + nm, not os.path.exists(p + '.tmp'))
+        # None stays in JSON, never as an empty array
+        nones = [f.name for f in dc.fields(snap) if getattr(snap, f.name) is None]
+        check('S1 None fields not in arrays ' + nm, not any(k in arr for k in nones),
+              repr(nones))
+        for f in dc.fields(snap):
+            v, w = getattr(snap, f.name), getattr(back, f.name)
+            if isinstance(v, tuple):
+                check('S1 tuple kept %s.%s' % (nm, f.name), isinstance(w, tuple))
+    # the array naming later tasks rely on
+    _, _, j, arr, _, _ = _s_snaps()['log_cov_model_dense']
+    want = {'z', 'z_fit', 'logdiag', 'prior', 'covar', 'ds0/x', 'ds0/active_index', 'ds0/used',
+            'ds1/cov/x', 'ds1/cov/sigma_meas', 'ds1/cov/y', 'ds1/cov/t0/cov',
+            'ds1/cov/t0/weights', 'ds1/cov/t1/cov', 'ds0/fit_intensity', 'ds0/intensity'}
+    check('S1 array names', want <= set(arr), repr(sorted(want - set(arr))))
+    check('S1 dense term has no weights array', 'ds1/cov/t1/weights' not in arr)
+    check('S1 dtypes kept: used bool, active_index int',
+          arr['ds0/used'].dtype == bool and arr['ds0/active_index'].dtype.kind in 'iu')
+    # snapshots_equal names the first differing field
+    snap = _s_snaps()['linear_cov_data'][0]
+    d1 = snap.datasets[1]
+    r2 = d1.r.copy()
+    r2[0] = np.nextafter(r2[0], np.inf)
+    alt = dc.replace(snap, datasets=(snap.datasets[0], dc.replace(d1, r=r2), snap.datasets[2]))
+    ok, where = jlib.snapshots_equal(snap, alt)
+    check('S1 one-ulp change found', not ok and 'datasets' in where and '.r' in where, where)
+    ok, where = jlib.snapshots_equal(snap, dc.replace(snap, warnings=list(snap.warnings)))
+    check('S1 tuple vs list differs', not ok and 'warnings' in where, where)
+    ok, where = jlib.snapshots_equal(snap, dc.replace(snap, label='x'))
+    check('S1 label differs', not ok and 'label' in where, where)
+    ok, where = jlib.snapshots_equal(snap, snap)
+    check('S1 equal to itself', ok, where)
+    # 0-length array fields survive with their shape
+    nocov = _s_snaps()['linear_nocov']
+    check('S1 empty prior kept as 0-length', nocov[1].prior.shape == (0,)
+          and nocov[1].prior.shape == nocov[0].prior.shape)
+
+
+def test_s2_renderers_identical():              # T-S2
+    import joint_fit_library as jlib
+    snaps = _s_snaps()
+
+    def diag(sn):
+        # the snapshot-only sections: no live jf, no model evaluation
+        return jfst.format_diagnostics(jfst.diagnostics(None, sn, fisher=False,
+                                                        optimum=False, mode='cheap'))
+    for nm, (s, s2, _, _, _, _) in snaps.items():
+        t1 = jfst.format_comparison(jfst.compare_fits(s, s))
+        t2 = jfst.format_comparison(jfst.compare_fits(s2, s2))
+        t3 = jfst.format_comparison(jfst.compare_fits(s, s2))
+        check('S2 format_comparison ' + nm, t1 == t2 == t3, ascii(t2))
+        ok, where = jlib.snapshots_equal(jfst.per_dataset_objective(s),
+                                         jfst.per_dataset_objective(s2))
+        check('S2 per_dataset_objective ' + nm, ok, where)
+        ok, where = jlib.snapshots_equal(jfst.information_criteria(s),
+                                         jfst.information_criteria(s2))
+        check('S2 information_criteria ' + nm, ok, where)
+        d1, d2 = diag(s), diag(s2)
+        check('S2 format_diagnostics ' + nm, d1 == d2 and 'unavailable' not in d1, ascii(d1))
+    # a cross-case comparison: the same text (or the same refusal) on reloaded snapshots
+    a, b = snaps['emcee_label'], snaps['aborted_label']     # same data: comparable
+
+    def cmp(x, y):
+        try:
+            return jfst.format_comparison(jfst.compare_fits(x, y))
+        except jfst.NotComparable as e:
+            return 'NotComparable: %s' % e
+    t1, t2 = cmp(a[0], b[0]), cmp(a[1], b[1])
+    check('S2 cross-case comparison identical (not a refusal)',
+          t1 == t2 and not t1.startswith('NotComparable'), ascii(t2))
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -1262,7 +1451,8 @@ def main():
               test_io2d_moved_files, test_io2b_new_file_old_parser, test_io2c_crlf,
               test_io2e_reader_column_errors, test_io4_reconstruct, test_io4b_file_backed,
               test_io4c_unsorted_x, test_io4d_remove_prunes_priors, test_io4e_same_file_twice,
-              test_k1_names_ignored, test_k1b_refusals_kept):
+              test_k1_names_ignored, test_k1b_refusals_kept, test_s0_cases_meaningful,
+              test_s1_roundtrip, test_s2_renderers_identical):
         t()
     return finish()
 
