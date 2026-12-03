@@ -1518,7 +1518,8 @@ class JointFit(QObject):
                 self.warnings.append(_Downgrade(w))
             # an applied optional term the user left out: a warning, not a downgrade
             # (spec 27 3.2), and not a cov_note, which would mark a library entry lost
-            for w in cc.optional_excluded_warnings(obj.get("cov"), obj["name"]):
+            for w in cc.optional_excluded_warnings(obj.get("cov"),
+                                                   cc.dataset_label(obj["name"])):
                 self.warnings.append(_RunWarning(w))
         for w in getattr(self, 'pending_warnings', None) or []:   # e.g. a host's MCMC note
             self.warnings.append(w if isinstance(w, _RunWarning) else _RunWarning(w))
@@ -1789,14 +1790,36 @@ class JointFit(QObject):
                 reasons.append('the stand-in result could not be built (%s: %s)'
                                % (type(e).__name__, e))
         if reasons:
-            out.append('restored without a fit result (%s); refit before MCMC'
-                       % '; '.join(reasons))
+            msg = 'restored without a fit result (%s); refit before MCMC' % '; '.join(reasons)
+            if any(r.startswith('reproduction check failed') for r in reasons):
+                msg += self._optional_reload_hint()
+            out.append(msg)
         self.last_snapshot = snapshot
         self.last_diagnostics = None
         self.library_record = record
         for w in out:
             self._add_run_warning(w)
         return out
+
+    def _optional_reload_hint(self):
+        """For a reproduction failure (spec 27 3.4, final review): when the entry was
+        stored without a policy line and a producer-applied optional term is now included
+        (its 3.4 note is on ``warnings``), a sentence saying so; else ''."""
+        have = {str(w) for w in self.warnings}
+        names = []
+        for o in self.objectives:
+            cov = o.get("cov")
+            ents = [e for e in getattr(cov, 'optional_offered', None) or []
+                    if e.get('applied_by_producer') and e.get('included')]
+            notes = cc.optional_reload_notes(cov, cc.dataset_label(o["name"]))
+            for e, note in zip(ents, notes):           # same filter, same order
+                if note in have and e['name'] not in names:
+                    names.append(e['name'])
+        if not names:
+            return ''
+        return ('. The entry was saved before XModFit read optional covariance terms, and '
+                '%s %s now included (applied by the producer), which explains the mismatch'
+                % (', '.join(names), 'is' if len(names) == 1 else 'are'))
 
     def _restore_state(self, record, snapshot):
         """Steps 2-3 of ``restore_from_record``. Returns False when the stored values

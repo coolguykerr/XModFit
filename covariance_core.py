@@ -161,7 +161,9 @@ def format_optional(policy):
 
 def parse_optional(text):
     """Inverse of ``format_optional``: a policy word, else a tuple of the comma-separated
-    names (blank -> ``()``). An unknown name is left for ``load_covariance`` to refuse."""
+    names (blank -> ``()``). An unknown name is left for ``load_covariance`` to refuse;
+    a policy word in another case (``Applied``) parses as one name, which
+    ``load_covariance`` refuses as an unknown policy value."""
     text = (text or '').strip()
     if text in OPTIONAL_POLICIES:
         return text
@@ -178,6 +180,12 @@ def optional_producer(cov):
         if isinstance(p, str) and p:
             return p
     return 'LSS_Reader2'
+
+
+def dataset_label(key):
+    """The data file's basename for a dataset key ``<n><>path`` (or a bare path), as the
+    single-fit GUI names datasets in its warnings."""
+    return os.path.basename(str(key).split('<>', 1)[-1])
 
 
 def optional_excluded_warnings(cov, name):
@@ -431,6 +439,11 @@ def _v1_load(path, raw_path=None, optional='applied'):
     if isinstance(policy, tuple):
         have = [t.name for t, _ in entries]
         missing = [nm for nm in policy if nm not in have]
+        if missing and len(policy) == 1 and policy[0].lower() in OPTIONAL_POLICIES:
+            # a saved policy word in the wrong case parses as one name (parse_optional)
+            raise CovarianceError("unknown optional-terms policy %r for %s: the policy values "
+                                  "are 'applied', 'all', 'none' (lower case); its optional "
+                                  "terms are: %s" % (policy[0], path, ', '.join(have) or 'none'))
         if missing:
             raise CovarianceError('optional term %r is not in %s; its optional terms are: %s'
                                   % (missing[0], path, ', '.join(have) or 'none'))

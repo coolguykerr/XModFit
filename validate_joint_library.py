@@ -3936,6 +3936,34 @@ def test_o1_optional_terms():                   # spec 27 3.3, Review Focus 3 (d
         check('O1 %s: the reopen gives no 3.4 note' % label,
               not any(C10_NOTE in str(w) for w in jf2.warnings)
               and not any(C10_NOTE in str(n) for n in rep.notes), str(jf2.warnings))
+        if label == 'file-backed none':
+            # a real pre-change entry (final review, finding 2): fitted without the term
+            # (XModFit ignored it), stored with no #CovOptional line, reopened under the
+            # new default, which includes it -- the residual no longer reproduces
+            jpath = os.path.join(lib.path, i + '.jpar')
+            with open(jpath, encoding='utf-8', newline='') as fh:
+                jt0 = fh.read()
+            jt1 = ''.join(l for l in jt0.splitlines(True) if not l.startswith('#CovOptional'))
+            with open(jpath, 'w', encoding='utf-8', newline='') as fh:
+                fh.write(jt1)
+            try:
+                jf3, rep3 = lib.live(i, classes=CLASSES)
+            finally:
+                with open(jpath, 'w', encoding='utf-8', newline='') as fh:
+                    fh.write(jt0)
+            ws = [str(w) for w in (jf3.warnings if jf3 is not None else [])]
+            n3 = [w for w in ws if C10_NOTE in w]
+            rw = [w for w in ws if 'reproduction check failed' in w]
+            check('O1 real pre-change entry: reopens without a result, one 3.4 note per '
+                  'dataset, both terms now in',
+                  jt1 != jt0 and jf3 is not None and not _restored(jf3, i) and len(n3) == 2
+                  and all(names(o['cov']) == ['stitch', 'between_scan']
+                          for o in jf3.objectives), str(ws) + repr(getattr(rep3, 'notes', None)))
+            check('O1 real pre-change entry: the reproduction warning says the term is now '
+                  'included, once',
+                  len(rw) == 1 and rw[0].count('which explains the mismatch') == 1
+                  and 'between_scan' in rw[0].split('refit before MCMC', 1)[-1]
+                  and rw[0] in [str(n) for n in rep3.notes], str(rw))
         if label == 'file-backed':
             # a pre-change entry: its .jpar without the #CovOptional lines
             jpath = os.path.join(lib.path, i + '.jpar')

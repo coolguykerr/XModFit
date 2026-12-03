@@ -5374,8 +5374,10 @@ class XModFit(QWidget, FitLibraryGuiMixin):
                      else 'unknown covariance mode %r in the parameter file; reloaded in data mode' % mode]
         if opt is None:                        # spec 27 3.4: an applied term now included
             notes += cc.optional_reload_notes(self.covariances[key])
-        if notes:
+        if notes:      # this load supersedes an earlier load's reload notes
             self._cov_pending_notes[key] = notes
+        else:
+            self._cov_pending_notes.pop(key, None)
         self._cov_sync_mode_combo()
 
     def loadParameters(self,fname=None):

@@ -1688,6 +1688,17 @@ def section_c9(cc):
             if hasattr(cc, 'normalize_optional') else (False, 'no normalize_optional')
         check('C9.8 optional=%r raises %s (load_covariance and normalize_optional)'
               % (bad, exc.__name__), ok and ok2, msg + ' | ' + msg2)
+    # a saved policy word in the wrong case (or a word this version does not know) parses
+    # as a one-name tuple: the refusal says it is a policy value (final review, finding 4)
+    for word in ('Applied', 'ALL', 'None'):
+        ok, msg = _c9_raises(lambda: cc.load_covariance(ON_REF, optional=cc.parse_optional(word)),
+                             cc.CovarianceError, ('unknown optional-terms policy', repr(word),
+                                                  "'applied', 'all', 'none'"))
+        check('C9.8 a saved policy %r is refused as an unknown policy value' % word,
+              ok and 'is not in' not in msg, msg)
+    ok, msg = _c9_raises(lambda: cc.load_covariance(ON_REF, optional=('nonesuch',)),
+                         cc.CovarianceError, ("optional term 'nonesuch' is not in",))
+    check('C9.8 ... an unknown name still gets the entries message', ok, msg)
     good = [('applied', 'applied'), ('all', 'all'), ('none', 'none'),
             (['a', 'b'], ('a', 'b')), (('a',), ('a',))]
     check('C9.8 normalize_optional canonicalises',
@@ -1841,13 +1852,16 @@ def section_c10(cc):
                   == [['stitch'], ['stitch', 'between_scan']],
                   str([names(o['cov']) for o in jf.objectives]))
             rep, _ = jf.perform_fit(x[0], x[-1], fit_scale='Linear', fit_method='leastsq')
-            w0 = C10_WARN % jf.objectives[0]['name']
+            bn = lambda k: os.path.basename(k.split('<>', 1)[-1])
+            w0 = C10_WARN % bn(jf.objectives[0]['name'])     # the basename (final review)
+            check('C10.2 the joint 3.2 warning names the data file, not the <n><>path key',
+                  w0 == C10_WARN % os.path.basename(paths[0]) and '<>' not in w0, w0)
             check('C10.2 joint fit: the 3.2 warning is on jf.warnings and in the report, '
                   'once, not a downgrade',
                   [str(w) for w in jf.warnings].count(w0) == 1 and rep.count(w0) == 1
                   and not rep.startswith('DEGRADED'), ascii(rep[-700:]))
             check('C10.2 ... only for the excluding dataset', not any(
-                jf.objectives[1]['name'] in str(w) and 'left out' in str(w)
+                bn(jf.objectives[1]['name']) in str(w) and 'left out' in str(w)
                 for w in jf.warnings), str(jf.warnings))
             rep2, _ = jf.perform_fit(x[0], x[-1], fit_scale='Linear', fit_method='leastsq')
             check('C10.2 the 3.2 warning is repeated on every fit (not a one-time note)',
@@ -1868,7 +1882,8 @@ def section_c10(cc):
             notes = [n for n in sp5.covariance_notes if C10_NOTE in n]
             check('C10.2 old .jpar: both entries applied, one 3.4 note per dataset',
                   [e.cov_optional for e in sp5.datasets] == ['applied', 'applied']
-                  and len(notes) == 2 and all(p in ' '.join(notes) for p in paths),
+                  and notes == ['dataset %s: %s' % (os.path.basename(p), C10_NOTE)
+                                for p in paths],
                   str(sp5.covariance_notes))
             jf5 = sp5.compile(d5)
             rep5, _ = jf5.perform_fit(x[0], x[-1], fit_scale='Linear', fit_method='leastsq')
@@ -1882,7 +1897,8 @@ def section_c10(cc):
             sp6, _st, _d, _r = jio.spec_from_jpar(half, tmp, data=data, classes={'Line': Line})
             check('C10.2 a .jpar with the line removed for one dataset: the note only for it',
                   len([n for n in sp6.covariance_notes if C10_NOTE in n]) == 1
-                  and paths[1] in ' '.join(sp6.covariance_notes), str(sp6.covariance_notes))
+                  and ('dataset %s: %s' % (os.path.basename(paths[1]), C10_NOTE)
+                       in sp6.covariance_notes), str(sp6.covariance_notes))
         except Exception as e:
             import traceback
             check('C10.2 .jpar persistence runs', False, traceback.format_exc()[-800:])

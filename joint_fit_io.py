@@ -1047,7 +1047,7 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
             got = _probe_cov(cov_path, raw_path)
             e.cov_offers_optional = bool(got is not None and got.optional_offered)
             if got is not None:
-                opt_notes.extend(cc.optional_reload_notes(got, name))
+                opt_notes.extend(cc.optional_reload_notes(got, cc.dataset_label(name)))
         e.columns = b.get('columns')
         if b.get('window_index') is not None:
             spec.window_override[name] = tuple(b['window_index'])

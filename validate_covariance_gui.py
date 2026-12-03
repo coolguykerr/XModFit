@@ -893,6 +893,37 @@ def section_g7(w, kA, tmp):
           '#Covariance Optional=all\n' in open(xpa).read()
           and w.covariance_optional.get(kO) == 'all' and C10_NOTE not in w.fit_report)
     w.remove_covariance_from(kO)
+    # a later parameter-file load supersedes a pending reload note (final review I1);
+    # no remove_covariance_from between the loads
+    _select(w, kO)
+    w.loadParameters(fname=xpo)
+    _select(w, kO)
+    w.loadParameters(fname=xp0)
+    _fit(w, kO)
+    check('G7 old .xpar then a new one, no fit between: the 3.4 note is not reported',
+          C10_NOTE not in w.fit_report and kO not in w._cov_pending_notes,
+          ascii(w.fit_report[-500:]))
+    _select(w, kO)
+    w.loadParameters(fname=xpo)
+    xpb = os.path.join(tmp, 'opt_resaved.xpar')
+    w.saveParameters(fname=xpb)
+    _select(w, kO)
+    w.loadParameters(fname=xpb)
+    _fit(w, kO)
+    check('G7 old .xpar resaved (the line written) and reloaded: no 3.4 note',
+          '#Covariance Optional=applied\n' in open(xpb).read()
+          and w.fit_report.count(C10_NOTE) == 0, ascii(w.fit_report[-500:]))
+    PRE = 'saved before covariance modes existed'
+    xpm = _strip(xp0, os.path.join(tmp, 'opt_nomode.xpar'), '#Covariance Mode=')
+    _select(w, kO)
+    w.loadParameters(fname=xpm)
+    _select(w, kO)
+    w.loadParameters(fname=xp0)
+    _fit(w, kO)
+    check('G7 pre-mode .xpar then a new one: the mode note is not reported',
+          PRE not in w.fit_report and w.covariance_modes.get(kO) == 'model',
+          ascii(w.fit_report[-500:]))
+    w.remove_covariance_from(kO)
     # the GOOD fixture (no optional_terms): no line on a default save
     _select(w, kA)
     if kA not in w.covariances:
