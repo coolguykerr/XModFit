@@ -15,6 +15,9 @@ in-memory libraries, save_as, export, other-drive paths, the autosave cap).
 Section E (Task 6): embedded (no-file) datasets through the library.
 Section L-b (Task 7): reopening a stored fit live (the stand-in result, MCMC
 readiness), moved and copied files, relocate, a PDB-like template file.
+Section C (Task 10): comparisons from stored snapshots (no model evaluation), the
+library table, the parameter diff, compatible_with / containing.
+Section D (Task 10): one dataset across many joint fits (dataset_history).
 
 Later tasks add test functions and list them in main().
 
@@ -31,7 +34,7 @@ import warnings
 for _cat in (DeprecationWarning, FutureWarning, PendingDeprecationWarning):
     warnings.filterwarnings(
         'error', category=_cat,
-        module=r'(joint_data_io|joint_fit_io|joint_fit_spec|joint_fit_library|joint_fit_values)$')
+        module=r'(joint_data_io|joint_fit_io|joint_fit_spec|joint_fit_library|joint_fit_values|joint_fit_compare)$')
 
 import tempfile
 import numpy as np
@@ -2756,6 +2759,398 @@ def test_st1c_relocate_and_names():
           st.get(j) == ['1<>D0.txt changed since this fit'], repr(st.get(j)))
 
 
+# ------------------------------------------------- C, D (Task 10): comparisons --
+def _counting_y():
+    """Patch ``Line.y`` to count model evaluations; returns ``(calls, restore)``."""
+    calls = [0]
+    orig = Line.y
+
+    def y(self):
+        calls[0] += 1
+        return orig(self)
+    Line.y = y
+
+    def restore():
+        Line.y = orig
+    return calls, restore
+
+
+def _ascii(text):
+    try:
+        text.encode('ascii')
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _row(text, name):
+    """The first table line of ``text`` that names ``name``."""
+    return next((ln for ln in text.splitlines() if name in ln), '')
+
+
+def test_c1_compare_from_snapshots():           # T-C1
+    import validate_joint_stats as vjs
+    import joint_fit_library as jlib
+    import joint_fit_compare as jcmp
+    A, B, (za, zb, la, lb) = vjs._m1_pair()
+    jf = make_jf(5)
+    jf.perform_fit(X[0], X[-1])
+    libdir = os.path.join(_lfolder('C1'), 'c.jfits')
+    lib = jlib.FitLibrary(libdir)
+    jf.last_snapshot = A
+    ia = lib.add(jf, 'M1 A')
+    jf.last_snapshot = B
+    ib = lib.add(jf, 'M1 B')
+    lib2 = jlib.FitLibrary(libdir)              # reopened from disk
+    calls, restore = _counting_y()
+    try:
+        sa, sb = lib2.snapshot(ia), lib2.snapshot(ib)
+        c = jfst.compare_fits(sa, sb)
+        txt = jlib.format_library_table(lib2)
+        txt2 = jcmp.format_param_diff(lib2, ia, ib)
+        h = jlib.dataset_history(lib2, lib2.get(ia).datasets[2], correlations=True)
+        ht = jlib.format_dataset_history(h)
+    finally:
+        restore()
+    d = np.array([0.5 * ((np.sum(za[i] ** 2) + 2 * np.sum(la[i])) -
+                         (np.sum(zb[i] ** 2) + 2 * np.sum(lb[i]))) for i in range(5)])
+    vjs._close('C1 sum_d from reloaded snapshots', c.sum_d, d.sum())
+    vjs._close('C1 sd_d from reloaded snapshots', c.sd_d, np.std(d, ddof=1))
+    vjs._close('C1 z from reloaded snapshots',
+               c.z, abs(d.sum()) / (np.std(d, ddof=1) * np.sqrt(5)))
+    c0 = jfst.compare_fits(A, B)
+    check('C1 identical to the in-memory comparison',
+          (c.sum_d, c.sd_d, c.z, c.d) == (c0.sum_d, c0.sd_d, c0.z, c0.d))
+    check('C1 no model evaluation (compare, table, diff, history)', calls[0] == 0,
+          str(calls[0]))
+    calls2, restore2 = _counting_y()
+    try:
+        jf.evaluate()
+    finally:
+        restore2()
+    check('C1 the counter sees an evaluation', calls2[0] > 0, str(calls2[0]))
+    first, second = ('M1 B', 'M1 A') if c.sum_d > 0 else ('M1 A', 'M1 B')
+    body = ' '.join(txt.splitlines()[2:])      # the table rows, below the header
+    check('C1 table ranks the preferred fit first', body.index(first) < body.index(second),
+          txt)
+    check('C1 table shows the reloaded sum_d', ('%+.4g' % c.sum_d) in _row(txt, 'M1 B'), txt)
+    check('C1 texts are ASCII', all(_ascii(t) for t in (txt, txt2, ht)))
+    check('C1 history: both entries, quality from the terms',
+          h.ids == [ia, ib] and h.quality[ia] == lib2.get(ia).terms[0][2].chi2_per_point
+          and h.quality[ib] == lib2.get(ib).terms[0][2].chi2_per_point, repr(h.quality))
+    check('C1 re-exported names', jlib.format_param_diff is jcmp.format_param_diff
+          and jlib.DatasetHistory is jcmp.DatasetHistory
+          and jlib.format_library_table is jcmp.format_library_table)
+
+
+def _c2_lib():
+    """ref (a shared), b fixed on D1 (autosaved), a unshared, ref on other windows."""
+    import joint_fit_library as jlib
+    base = _lfolder('C2')
+    data = _lfolder(os.path.join('C2', 'data'))
+    lib = jlib.FitLibrary(os.path.join(base, 'c2.jfits'))
+    jr, paths = files_jf(4, folder=data)
+    fit(jr)
+    ir = lib.add(jr, 'reference')
+    jfx, _p = files_jf(4, folder=data)
+    jfx.master_params['d1_b'].vary = False
+    fit(jfx)
+    ix = lib.autosave(jfx)
+    ju, _p = files_jf(4, share=None, folder=data)
+    fit(ju)
+    iu = lib.add(ju, 'a unshared')
+    jw, _p = files_jf(4, folder=data)
+    jw.perform_fit(X[3], X[-1], fit_scale='Linear', fit_method='leastsq')
+    iw = lib.add(jw, 'other window')
+    return lib, paths, (ir, ix, iu, iw), (jr, jfx, ju, jw)
+
+
+class Cubic(Line):
+    """y = a x + b + c x^2 + d x^3 (four parameters, for the differences cap)."""
+    def init_params(self):
+        self.c = getattr(self, 'c', 0.0)
+        self.d = getattr(self, 'd', 0.0)
+        Line.init_params(self)
+        self.params.add('c', value=self.c, vary=0, min=-np.inf, max=np.inf)
+        self.params.add('d', value=self.d, vary=0, min=-np.inf, max=np.inf)
+
+    def y(self):
+        x = np.asarray(self.x, float)
+        return self.a * x + self.b + self.c * x ** 2 + self.d * x ** 3
+
+
+def test_c2_table():                            # T-C2
+    import joint_fit_library as jlib
+    import joint_fit_compare as jcmp
+    lib, paths, (ir, ix, iu, iw), (jr, jfx, ju, jw) = _c2_lib()
+    txt = jlib.format_library_table(lib)
+    lines = txt.splitlines()
+    nc = [k for k, ln in enumerate(lines) if ln.startswith('not comparable with reference:')]
+    check('C2 a trailing not-comparable list', len(nc) == 1, txt)
+    head = '\n'.join(lines[:nc[0]] if nc else lines)
+    tail = '\n'.join(lines[nc[0]:] if nc else [])
+    name_x = lib.get(ix).name
+    check('C2 three ranked rows, the windows one only under not comparable',
+          all(n in head for n in ('reference', name_x, 'a unshared'))
+          and 'other window' not in head and 'other window' in tail, txt)
+    pos = {n: next((k for k, ln in enumerate(lines[:nc[0] if nc else None])
+                    if (' %s ' % n) in ln), None) for n in ('a unshared', 'reference', name_x)}
+    check('C2 rows ranked by Delta (unshared, reference, b fixed)',
+          None not in pos.values()
+          and pos['a unshared'] < pos['reference'] < pos[name_x], repr(pos) + '\n' + txt)
+    s_u = jfst.compare_fits(lib.snapshot(ir), lib.snapshot(iu)).sum_d
+    s_x = jfst.compare_fits(lib.snapshot(ir), lib.snapshot(ix)).sum_d
+    check('C2 the ranking agrees with compare_fits', s_u > 0 > s_x, '%g %g' % (s_u, s_x))
+    ru, rx = _row(head, ' a unshared '), _row(head, ' %s ' % name_x)
+    check('C2 differences: +fixed: b', '+fixed: b' in rx, rx)
+    check('C2 differences: -shared: a', '-shared: a' in ru, ru)
+    check('C2 differences: not repeated per dataset', ru.count('-shared: a') == 1, ru)
+    check('C2 kind column: saved / auto', rx.lstrip().split()[1] == 'auto'
+          and ru.lstrip().split()[1] == 'saved', txt)
+    check('C2 sum_d shown', ('%+.4g' % s_u) in ru, ru)
+    check('C2 counts: n datasets, n free, n shared', ' 4 ' in ru and ' 8 ' in ru, ru)
+    try:
+        jfst.check_comparable(lib.snapshot(ir), lib.snapshot(iw))
+        msg = None
+    except jfst.NotComparable as e:
+        msg = str(e)
+    check('C2 the NotComparable message is shown', msg is not None and msg in tail, tail)
+    check('C2 ASCII', _ascii(txt))
+    # reference given, ids restricted
+    t2 = jlib.format_library_table(lib, ids=[iu, ir], reference=iu)
+    check('C2 reference= and ids=', 'other window' not in t2 and name_x not in t2
+          and 'not comparable' not in t2 and '+shared: a' in _row(t2, ' reference '), t2)
+    # more than 4 differences are capped (a 4-parameter model: 5 distinct changes)
+    data = os.path.dirname(paths[0])
+    jc, _p = files_jf(4, folder=data, make_model=lambda i: Cubic())
+    fit(jc)
+    ic = lib.add(jc, 'cubic ref')
+    jm, _p = files_jf(4, share='d', folder=data, make_model=lambda i: Cubic())
+    for i in range(4):
+        jm.master_params['d%d_a' % i].vary = False
+        jm.master_params['d%d_a' % i].value = A_TRUE
+        jm.master_params['d%d_b' % i].vary = False
+        jm.master_params['d%d_b' % i].value = B_TRUE
+    for i in range(1, 4):
+        jm.master_params['d%d_c' % i].expr = 'd0_c'
+    fit(jm)
+    im = lib.add(jm, 'many')
+    t3 = jlib.format_library_table(lib, ids=[ic, im])
+    rm = _row(t3, ' many ')
+    check('C2 at most 4 items plus (+N more)', '(+1 more)' in rm and rm.count(': ') == 4
+          and '-shared: a' in rm and '+fixed: a' in rm and '+fixed: b' in rm, rm)
+    full = jcmp._differences(lib, ic, im)
+    check('C2 the full list of differences', full == [
+        '-shared: a', '+fixed: a', '+fixed: b', '+expr: c', '+shared: d'], repr(full))
+    # compatible_with / containing
+    check('C2 compatible_with(id): the others, never itself',
+          lib.compatible_with(ir) == [ix, iu, ic, im] and lib.compatible_with(iw) == [],
+          repr(lib.compatible_with(ir)))
+    check('C2 compatible_with(key)', lib.compatible_with(lib.get(ir).key)
+          == [ir, ix, iu, ic, im])
+    check('C2 containing(path)', lib.containing(paths[1]) == [ir, ix, iu, iw, ic, im])
+    check('C2 containing(DatasetRef)', lib.containing(lib.get(ir).datasets[3])
+          == [ir, ix, iu, iw, ic, im])
+    # a param diff lines up by (dataset, local key); shared listed once
+    pd = jlib.format_param_diff(lib, ir, iu)
+    pl = pd.splitlines()
+    rA, rU = jr.result.params, ju.result.params
+    want = '%.6g +- %.2g [free]' % (rU['d1_a'].value, rU['d1_a'].stderr)
+    check('C2 diff: per-dataset a of D1 lines up with the shared a',
+          any('1<>D1.txt' in ln and want in ln and '[shared(4)]' in ln for ln in pl), pd)
+    want_b = '%.6g +- %.2g [free]' % (rA['d2_b'].value, rA['d2_b'].stderr)
+    check('C2 diff: b per dataset', any('2<>D2.txt' in ln and want_b in ln for ln in pl), pd)
+    check('C2 diff ASCII', _ascii(pd))
+    pd2 = jlib.format_param_diff(lib, ir, ix)
+    sa = '%.6g +- %.2g [shared(4)]' % (rA['a'].value, rA['a'].stderr)
+    shared_lines = [ln for ln in pd2.splitlines() if sa in ln]
+    pl2 = pd2.splitlines()
+    check('C2 diff: a shared in both is listed once, under shared',
+          len(shared_lines) == 1 and 'shared' in pl2
+          and pl2.index('shared') < pl2.index(shared_lines[0]), pd2)
+    check('C2 diff: the b fixed on D1', any('1<>D1.txt' in ln and '[fixed]' in ln
+                                            for ln in pd2.splitlines()), pd2)
+
+
+def _d1_lib():
+    """D1.txt in fits A (4 datasets, a shared), B (3, a per dataset), C (2, a fixed on
+    D1, autosaved), W (4, another window)."""
+    import joint_fit_library as jlib
+    base = _lfolder('D1')
+    data = _lfolder(os.path.join('D1', 'data'))
+    lib = jlib.FitLibrary(os.path.join(base, 'd1.jfits'))
+    jA, paths = files_jf(4, folder=data)
+    fit(jA)
+    iA = lib.add(jA, 'fit A')
+    jB, _p = files_jf(3, share=None, folder=data)
+    fit(jB)
+    iB = lib.add(jB, 'fit B')
+    jC, _p = files_jf(2, share=None, folder=data)
+    jC.master_params['d1_a'].vary = False
+    fit(jC)
+    iC = lib.autosave(jC)
+    jW, _p = files_jf(4, folder=data)
+    jW.perform_fit(X[5], X[-1], fit_scale='Linear', fit_method='leastsq')
+    iW = lib.add(jW, 'fit W')
+    return lib, paths, (iA, iB, iC, iW), (jA, jB, jC, jW)
+
+
+def test_d1_history():                          # T-D1
+    import joint_fit_library as jlib
+    lib, paths, (iA, iB, iC, iW), (jA, jB, jC, jW) = _d1_lib()
+    h = jlib.dataset_history(lib, paths[1])
+    check('D1 columns: every entry with D1, in order', h.ids == [iA, iB, iC, iW], repr(h.ids))
+    check('D1 rows by local key', h.rows == ['a', 'b'], repr(h.rows))
+    check('D1 states', [h.cells[('a', i)][2] for i in (iA, iB, iC)]
+          == ['shared(4)', 'free', 'fixed'],
+          repr([h.cells.get(('a', i)) for i in (iA, iB, iC)]))
+    pa, pb, pc = jA.result.params, jB.result.params, jC.result.params
+    check('D1 values: shared a in A, d1_a in B, fixed d1_a in C',
+          h.cells[('a', iA)][:2] == (pa['a'].value, pa['a'].stderr)
+          and h.cells[('a', iB)][:2] == (pb['d1_a'].value, pb['d1_a'].stderr)
+          and h.cells[('a', iC)][0] == pc['d1_a'].value
+          and h.cells[('b', iB)][0] == pb['d1_b'].value, repr(h.cells))
+    check('D1 quality blank when window differs', h.quality[iW] is None
+          and bool(h.comparable[iW]) and 'window' in h.comparable[iW], repr(h.comparable))
+    check('D1 values kept where not comparable', h.cells[('b', iW)][0]
+          == jW.result.params['d1_b'].value)
+    tA = lib.get(iA).terms[0][1]
+    check('D1 quality = the marginal chi2/n of D1 in each fit',
+          h.quality[iA] == tA.chi2_per_point and tA.name.endswith('D1.txt')
+          and h.quality[iB] == lib.get(iB).terms[0][1].chi2_per_point
+          and h.quality[iC] == lib.get(iC).terms[0][1].chi2_per_point
+          and h.quality[iA] != h.quality[iB], repr(h.quality))
+    check('D1 comparable columns', [h.comparable[i] for i in (iA, iB, iC)] == [None] * 3,
+          repr(h.comparable))
+    check('D1 no correlations by default', h.correlations is None)
+    txt = jlib.format_dataset_history(h)
+    tl = txt.splitlines()
+    check('D1 text: a chi2/n row after the parameter rows',
+          any(ln.startswith('chi2/n') for ln in tl)
+          and [k for k, ln in enumerate(tl) if ln.startswith('chi2/n')][0]
+          > max(k for k, ln in enumerate(tl) if ln.startswith(('a ', 'b ')))
+          and 'correlation' not in txt.lower(), txt)
+    chi_line = _row(txt, 'chi2/n')
+    check('D1 text: quality values, blank for W', chi_line.split()[1:]
+          == ['%.4g' % h.quality[c] for c in (iA, iB, iC)], chi_line)
+    check('D1 text: one not-comparable line, naming the column',
+          sum(1 for ln in tl if 'not comparable here: ' in ln) == 1
+          and any('fit W' in ln and 'not comparable here: ' in ln and 'window' in ln
+                  for ln in tl), txt)
+    check('D1 text: header names and kinds', all(s in txt for s in (
+        'fit A', 'fit B', 'fit W', 'saved', 'auto', 'shared(4)', 'fixed', 'free')), txt)
+    check('D1 ASCII', _ascii(txt))
+    hc = jlib.dataset_history(lib, paths[1], correlations=True)
+    r = jA.result
+    vn = list(r.var_names)
+    i, j = vn.index('d1_b'), vn.index('a')
+    want = r.covar[i, j] / np.sqrt(r.covar[i, i] * r.covar[j, j])
+    got = (hc.correlations or {}).get(('b', 'a', iA))
+    check('D1 correlation b~a in A from covar', got is not None
+          and abs(got - want) <= 1e-12 * abs(want), '%r %r' % (got, want))
+    check('D1 correlations only of free rows with shared rows',
+          set(k[2] for k in hc.correlations) == {iA, iW}
+          and all(k[:2] == ('b', 'a') for k in hc.correlations), repr(hc.correlations))
+    tc = jlib.format_dataset_history(hc)
+    check('D1 correlations printed when asked', 'correlation' in tc.lower()
+          and ('%+.3f' % want) in tc, tc)
+    check('D1 correlations ASCII', _ascii(tc))
+    hc.correlations[('b', 'a', iA)] = -0.95
+    check('D1 |r| > 0.9 flagged', '-0.950*' in jlib.format_dataset_history(hc))
+    # reference and ids
+    h2 = jlib.dataset_history(lib, paths[1], ids=[iW, iA, iB], reference=iW)
+    check('D1 reference=: the full-window fits are now the odd ones',
+          h2.ids == [iW, iA, iB] and h2.comparable[iW] is None
+          and bool(h2.comparable[iA]) and h2.quality[iA] is None, repr(h2.comparable))
+    # a DatasetRef finds the same entries; a dataset absent from a fit
+    h3 = jlib.dataset_history(lib, lib.get(iA).datasets[3])
+    check('D1 D3 by DatasetRef: only A and W', h3.ids == [iA, iW], repr(h3.ids))
+    check('D1 containing', lib.containing(paths[3]) == [iA, iW]
+          and lib.containing(paths[1]) == [iA, iB, iC, iW])
+    # rows follow the model's order, not the master order (shared masters come first)
+    import joint_fit_compare as jcmp
+    from Joint_Fit_Routines import JointFit
+    lib_b = jlib.FitLibrary(None)
+    jb2, _p = files_jf(2, share='b', folder=os.path.dirname(paths[0]))
+    fit(jb2)
+    ib2 = lib_b.add(jb2, 'b shared')
+    check('D1 precondition: local_map lists b first', list(lib_b.get(ib2).local_map[1])
+          == ['b', 'a'], repr(lib_b.get(ib2).local_map))
+    check('D1 rows in model order', jlib.dataset_history(lib_b, paths[1]).rows == ['a', 'b'])
+    # a diff lines datasets up by identity, not position: D1 then D0
+    jr = JointFit()
+    for k, p in enumerate((paths[1], paths[0])):
+        curves, _, _ = jdio.read_data_file(p)
+        d = next(iter(curves.values()))
+        jr.add_dataset('%d<>%s' % (k, p), funcClass=Line, x=d['x'], y=d['y'], yerr=d['yerr'])
+    jr.build_master_params()
+    for k in jr.master_params:
+        jr.master_params[k].vary = True
+    fit(jr)
+    iR = lib.add(jr, 'reversed')
+    pd = jlib.format_param_diff(lib, iA, iR)
+    rr = jr.result.params
+    ca = '%.6g +- %.2g [free]' % (pa['d0_b'].value, pa['d0_b'].stderr)
+    cr = '%.6g +- %.2g [free]' % (rr['d1_b'].value, rr['d1_b'].stderr)
+    check('D1 diff pairs D0 of A with D0 of the reversed fit (its position 1)',
+          any(ln.lstrip().startswith('0<>D0.txt') and ca in ln and ln.endswith(cr)
+              for ln in pd.splitlines()), pd)
+    check('D1 diff lists the datasets only A has', 'only in A: 2<>D2.txt, 3<>D3.txt' in pd,
+          pd)
+    # a share group over other datasets: ~shared
+    jg, _p = files_jf(4, share=None, folder=os.path.dirname(paths[0]))
+    jg.build_master_params(groups=[jg.share_within('a', [0, 1])])
+    for k in jg.master_params:
+        jg.master_params[k].vary = True
+    fit(jg)
+    iG = lib.add(jg, 'a on D0, D1')
+    check('D1 differences: a shared over a subgroup', jcmp._differences(lib, iA, iG)
+          == ['~shared: a', '-shared: a'], repr(jcmp._differences(lib, iA, iG)))
+    # an edited file is another dataset (identity = path + file_hash)
+    write_data(paths[3], X, A_TRUE * X, E * np.ones_like(X))
+    check('D1 containing: an edited file matches nothing', lib.containing(paths[3]) == [])
+    he = jlib.dataset_history(lib, paths[3])
+    check('D1 history of an unknown dataset is empty and says so',
+          he.ids == [] and 'no entry' in jlib.format_dataset_history(he))
+
+
+def test_d1b_same_file_twice():                 # two datasets on one file stay apart
+    import joint_fit_library as jlib
+    from Joint_Fit_Routines import JointFit
+    data = _lfolder(os.path.join('D1b', 'data'))
+    _jf, paths = files_jf(2, folder=data)
+    jf = JointFit()
+    for i, p in enumerate((paths[0], paths[1], paths[1])):
+        curves, _, _ = jdio.read_data_file(p)
+        d = next(iter(curves.values()))
+        jf.add_dataset('%d<>%s' % (i, p), funcClass=Line, x=d['x'], y=d['y'], yerr=d['yerr'])
+    jf.build_master_params(groups=[jf.share_all('a')])
+    for k in jf.master_params:
+        jf.master_params[k].vary = True
+    jf.master_params['d2_b'].value = 0.25
+    jf.master_params['d2_b'].vary = False
+    fit(jf)
+    lib = jlib.FitLibrary(os.path.join(_lfolder('D1b'), 'd.jfits'))
+    i = lib.add(jf, 'twice')
+    refs = lib.get(i).datasets
+    check('D1b setup: second D1 embedded with the same file_hash',
+          refs[2].embedded and refs[2].file_hash == refs[1].file_hash, repr(refs))
+    check('D1b containing lists the entry once', lib.containing(paths[1]) == [i])
+    h = jlib.dataset_history(lib, paths[1])
+    check('D1b two columns, one per dataset', len(h.ids) == 2 and len(set(h.ids)) == 2,
+          repr(h.ids))
+    check('D1b each column keeps its own b', len(h.ids) == 2
+          and sorted(h.cells[('b', c)][2] for c in h.ids) == ['fixed', 'free']
+          and {h.cells[('b', c)][0] for c in h.ids}
+          == {jf.result.params['d1_b'].value, 0.25}, repr(h.cells))
+    txt = jlib.format_dataset_history(h)
+    check('D1b both shown', '0.25 ' in txt and ('%.6g' % jf.result.params['d1_b'].value) in txt
+          and _ascii(txt), txt)
+    pd = jlib.format_param_diff(lib, i, i)
+    check('D1b diff keeps both b rows',
+          ('0.25 [fixed]' in pd) and ('%.6g' % jf.result.params['d1_b'].value) in pd, pd)
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -2771,7 +3166,8 @@ def main():
               test_l2e_failures_degrade, test_l1_live_reproduces, test_l1d_model_missing,
               test_l3_mcmc_after_reopen, test_st2_moved_and_zipped,
               test_st2b_partial_move, test_st1_stale, test_st1b_other_files,
-              test_st1c_relocate_and_names):
+              test_st1c_relocate_and_names, test_c1_compare_from_snapshots, test_c2_table,
+              test_d1_history, test_d1b_same_file_twice):
         t()
     return finish()
 

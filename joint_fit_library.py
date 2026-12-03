@@ -14,6 +14,11 @@ part), written in that order, each to ``<file>.tmp`` then ``os.replace``; then
 single writer is assumed, not enforced. ``FitLibrary(None)`` keeps the same three
 files in memory until ``save_as``.
 
+Task 10 (spec 7.1, 7.2): ``FitLibrary.compatible_with`` / ``containing`` here; the
+comparison renderers (``format_library_table``, ``format_param_diff``,
+``dataset_history``, ``format_dataset_history``) are in ``joint_fit_compare`` and
+re-exported at the end of this module.
+
 Qt-free; no pickling anywhere. Lives at the repo root, never in Functions/<category>/.
 """
 from __future__ import annotations
@@ -1235,6 +1240,95 @@ class FitLibrary:
             raise
         self._write_index()
 
+    # ------------------------------------------ comparisons (Task 10) --
+    def compatible_with(self, id_or_key):
+        """Spec 7.1: the ids (creation order) whose whole fit is comparable (WS2 4) with
+        the entry ``id_or_key`` (never the entry itself) or with a ``comparability_key``
+        dict. Reads only ``result.json``; an entry that cannot be read is skipped and
+        reported in ``problems``."""
+        own = None
+        if isinstance(id_or_key, dict):
+            key = id_or_key
+        else:
+            own = id_or_key
+            key = self.get(own).key
+        out = []
+        for s in self._listed():
+            if s.id == own:
+                continue
+            try:
+                k = self.get(s.id).key
+            except Exception as e:                   # noqa: BLE001 -- degrade, report
+                self._problem('%s: cannot read its comparability key (%s: %s)'
+                              % (s.id, type(e).__name__, e))
+                continue
+            if jfst._first_difference(key, k) is None:
+                out.append(s.id)
+        return out
+
+    def containing(self, dataset):
+        """Spec 7.2: the ids (creation order) of the entries that include ``dataset``, a
+        data-file path or a ``DatasetRef``. Identity is the normalised resolved path
+        plus ``file_hash``; an embedded dataset (either side) matches by ``file_hash``
+        only. A path whose file cannot be read matches by path alone."""
+        return list(self._positions(dataset))
+
+    def _problem(self, msg):
+        if msg not in self.problems:
+            self.problems.append(msg)
+
+    def _ref_path(self, ref):
+        """The normcased absolute path of a stored ``DatasetRef``, None when embedded."""
+        import joint_fit_io as jio
+        if ref.embedded or not _pathlike(ref.path):
+            return None
+        return os.path.normcase(jio._resolve(ref.path, self.path))
+
+    def _query(self, dataset):
+        """``(normcased path | None, hash_of(columns) -> str | None)`` of a query."""
+        import joint_fit_io as jio
+        if isinstance(dataset, DatasetRef):
+            p = self._ref_path(dataset)
+            return p, (lambda cols, h=dataset.file_hash: h)
+        p = jio._norm(str(dataset))
+        memo = {}
+
+        def hash_of(cols):
+            k = repr(cols)
+            if k not in memo:
+                try:
+                    memo[k] = dataset_file_hash(p, cols)
+                except Exception:                    # noqa: BLE001 -- match by path
+                    memo[k] = None
+            return memo[k]
+        return os.path.normcase(p), hash_of
+
+    def _positions(self, dataset):
+        """``{id: [dataset positions]}`` of the entries that include ``dataset`` (every
+        position, so two datasets on one file stay apart), in creation order."""
+        qpath, qhash = self._query(dataset)
+        out = {}
+        for s in self._listed():
+            try:
+                refs = self.get(s.id).datasets
+            except Exception as e:                   # noqa: BLE001 -- degrade, report
+                self._problem('%s: cannot read its datasets (%s: %s)'
+                              % (s.id, type(e).__name__, e))
+                continue
+            pos = [i for i, r in enumerate(refs) if _same_dataset(
+                qpath, qhash, self._ref_path(r), r)]
+            if pos:
+                out[s.id] = pos
+        return out
+
+
+def _same_dataset(qpath, qhash, rpath, ref):
+    """True when the stored ``ref`` (at ``rpath``, None when embedded) is the queried
+    dataset: path and ``file_hash`` agree; with an embedded side, ``file_hash`` alone."""
+    h = qhash(ref.columns)
+    if qpath is None or rpath is None:
+        return h is not None and h == ref.file_hash
+    return rpath == qpath and (h is None or h == ref.file_hash)
 
 def _summary(rec, prev=None):
     """The index line of ``rec``; the staleness state of ``prev`` (the entry's earlier
@@ -1405,3 +1499,10 @@ def _build_entry(jf, name, notes, kind, parent, sources, base, eid, created):
     doc = {'format': FORMAT, 'record': rec.to_json(), 'embedded': items,
            'snapshot': snap_json, 'aux': _aux_hashes(jtext, refs, base)}
     return jtext, doc, arrays
+
+
+# Task 10: the comparison renderers live in joint_fit_compare (it imports this module,
+# so the names are re-exported here at the end, once FitLibrary exists).
+from joint_fit_compare import (DatasetHistory, dataset_history,  # noqa: E402,F401
+                               format_dataset_history, format_library_table,
+                               format_param_diff)
