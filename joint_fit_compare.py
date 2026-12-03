@@ -382,17 +382,6 @@ class DatasetHistory:
     notes: list = dataclasses.field(default_factory=list)
 
 
-def _cov_difference(ca, cb):
-    if ca is None or cb is None:
-        return 'covariance %s vs %s' % ('none' if ca is None else 'attached',
-                                        'none' if cb is None else 'attached')
-    if ca[0] != cb[0]:
-        return 'covariance source %s vs %s' % (ca[0], cb[0])
-    if ca[1] != cb[1]:
-        return 'covariance content differs (terms, weights or sigma_meas)'
-    return 'covariance mode %s vs %s' % (ca[2], cb[2])
-
-
 def _dataset_difference(ke, qe, kr, qr):
     """Why dataset ``qe`` of key ``ke`` is not comparable with dataset ``qr`` of the
     reference key ``kr`` (this vs the reference), or None: fit scale, window, active
@@ -407,8 +396,9 @@ def _dataset_difference(ke, qe, kr, qr):
         return 'active index (mask) differs'
     if a['data_hash'] != b['data_hash']:
         return 'data (x, y, yerr) differs'
-    if a['cov'] != b['cov']:
-        return _cov_difference(a['cov'], b['cov'])
+    why = jfst._cov_difference(a['cov'], b['cov'])   # (hash, mode), not the path
+    if why is not None:
+        return why
     if ke['rescale'] != kr['rescale']:
         return 'error rescale %s vs %s' % (ke['rescale'], kr['rescale'])
     return None

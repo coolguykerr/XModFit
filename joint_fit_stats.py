@@ -581,12 +581,14 @@ class NotComparable(ValueError):
 
 def comparability_key(snap):
     """The plain-dict key two fits must agree on before they are compared (spec §4):
-    fit scale; per dataset, in order, name, hash of (x, y, yerr) over the active points,
+    fit scale; per dataset, in order, hash of (x, y, yerr) over the active points,
     window, active-index hash and the covariance as used (None, or ``(cov_source,
     cov_hash, cov_mode)``; ``cov_hash`` never covers the intensities, so model-mode fits
     from different starting points share a key); the error-rescaling option (None, or
     ``(mode, inflate_only)``). Model class, priors, method and parameter state are
-    deliberately absent."""
+    deliberately absent. ``name`` and ``cov_source`` are carried for messages only and
+    never compared (WS3 spec 4.1): a session key or a file path differs when the same
+    fit is reopened elsewhere (``_first_difference``, ``_cov_difference``)."""
     ds = []
     for d in snap.datasets:
         ds.append({
@@ -603,6 +605,24 @@ def comparability_key(snap):
 
 def _fmt_window(w):
     return '%.3f:%.3f' % (w[0], w[1])
+
+
+def _cov_difference(ca, cb):
+    """Why two key covariances (None or ``(source, hash, mode)``) differ, or None.
+    Compared on ``(hash, mode)`` only: the source is a file path, which differs when a
+    project folder is moved or shared (WS3 final review I1), so it is named in the
+    message and never compared."""
+    if ca is None and cb is None:
+        return None
+    if ca is None or cb is None:
+        return 'covariance %s vs %s' % ('none' if ca is None else 'attached',
+                                        'none' if cb is None else 'attached')
+    if ca[1] != cb[1]:
+        src = '' if ca[0] == cb[0] else ' (%s vs %s)' % (ca[0], cb[0])
+        return 'covariance content differs (terms, weights or sigma_meas)%s' % src
+    if ca[2] != cb[2]:
+        return 'covariance mode %s vs %s' % (ca[2], cb[2])
+    return None
 
 
 def _first_difference(ka, kb):
@@ -630,16 +650,9 @@ def _first_difference(ka, kb):
             return '%s active index (mask) differs' % tag
         if da['data_hash'] != db['data_hash']:
             return '%s data (x, y, yerr) differs' % tag
-        ca, cb = da['cov'], db['cov']
-        if ca != cb:
-            if ca is None or cb is None:
-                return '%s covariance %s vs %s' % (
-                    tag, 'none' if ca is None else 'attached', 'none' if cb is None else 'attached')
-            if ca[0] != cb[0]:
-                return '%s covariance source %s vs %s' % (tag, ca[0], cb[0])
-            if ca[1] != cb[1]:
-                return '%s covariance content differs (terms, weights or sigma_meas)' % tag
-            return '%s covariance mode %s vs %s' % (tag, ca[2], cb[2])
+        why = _cov_difference(da['cov'], db['cov'])
+        if why is not None:
+            return '%s %s' % (tag, why)
     if ka['rescale'] != kb['rescale']:
         return 'error rescale %s vs %s' % (ka['rescale'], kb['rescale'])
     return None

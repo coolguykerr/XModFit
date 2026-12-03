@@ -3710,6 +3710,79 @@ def test_v5_fix_round1():                       # Task 11 fix round 1
           and local_values(t, 0)['b'] == b0, repr(r.notes))
 
 
+# ---------------------------------------------------------------------- F --
+# The final-review fix wave (spec 24 13.9): I1 (the covariance file's path is not part
+# of the comparability key), M5 (adding an unrefitted reopened fit), C1 (spec_from_jpar
+# does not bind a host dataset read on other columns).
+def test_f1_cov_moved_comparable():             # final review I1
+    import json
+    import shutil
+    import joint_fit_library as jlib
+    import joint_fit_compare as jfc
+    proj = _lfolder('F1')
+    data = os.path.join(proj, 'data')
+    os.makedirs(data)
+    lib = jlib.FitLibrary(os.path.join(proj, 'p.jfits'))
+    jf, paths = files_jf(2, cov=private_cov, folder=data)
+    fit(jf)
+    eid = lib.add(jf, 'orig')
+    stored = lib.get(eid).key['datasets'][0]['cov']
+    check('F1 the stored key still carries the covariance path (messages only)',
+          stored is not None and os.path.isabs(str(stored[0])), repr(stored))
+    proj2 = proj + '_moved'
+    shutil.move(proj, proj2)                     # a collaborator unzips it elsewhere
+    lib2 = jlib.FitLibrary(os.path.join(proj2, 'p.jfits'))
+    jf2, rep = lib2.live(eid, classes=CLASSES)
+    check('F1 moved: reopened with the result restored',
+          jf2 is not None and jf2.result is not None, repr(getattr(rep, 'notes', rep)))
+    if jf2 is None:
+        return
+    check('F1 moved: the covariance is read from the new place',
+          all(os.path.normcase(o['cov'].source).startswith(os.path.normcase(proj2))
+              for o in jf2.objectives))
+    fit(jf2)
+    msg = jfst._first_difference(lib2.get(eid).key, jfst.comparability_key(jf2.last_snapshot))
+    check('F1 moved: the refit is comparable with the stored entry', msg is None, repr(msg))
+    k = lib2.add(jf2, 'refit after move')
+    check('F1 moved: compatible_with(entry) includes the refit',
+          k in lib2.compatible_with(eid) and eid in lib2.compatible_with(k),
+          (lib2.compatible_with(eid), lib2.compatible_with(k)))
+    h = jfc.dataset_history(lib2, os.path.join(proj2, 'data', 'D0.txt'))
+    check('F1 moved: the dataset history calls both columns comparable',
+          len(h.comparable) == 2 and all(v is None for v in h.comparable.values()),
+          h.comparable)
+    # a changed covariance file is still refused, naming the content
+    cp = os.path.join(proj2, 'data', 'D0.cov.json')
+    doc = json.load(open(cp))
+    doc['terms'][0]['cov'] = (2.0 * np.asarray(doc['terms'][0]['cov'])).tolist()
+    json.dump(doc, open(cp, 'w'))
+    jf3, _ = lib2.live(eid, classes=CLASSES)
+    fit(jf3)
+    msg = jfst._first_difference(lib2.get(eid).key, jfst.comparability_key(jf3.last_snapshot))
+    check('F1 a changed covariance file is still refused (content)',
+          msg is not None and 'covariance content differs' in msg, repr(msg))
+    k3 = lib2.add(jf3, 'changed cov')
+    check('F1 the changed-covariance refit is not compatible with the entry',
+          k3 not in lib2.compatible_with(eid))
+    # the mode is still compared
+    import copy
+
+    def with_cov(key, i, v):
+        k2 = copy.deepcopy(key)
+        c = list(k2['datasets'][0]['cov'])
+        c[i] = v
+        k2['datasets'][0]['cov'] = tuple(c)
+        return k2
+    ka = lib2.get(eid).key
+    other = 'data' if ka['datasets'][0]['cov'][2] != 'data' else 'model'
+    msg = jfst._first_difference(ka, with_cov(ka, 2, other))
+    check('F1 a different covariance mode is still refused',
+          msg is not None and 'covariance mode' in msg, repr(msg))
+    kc = with_cov(ka, 0, 'somewhere/else.cov.json')
+    check('F1 the covariance source alone is not compared',
+          jfst._first_difference(ka, kc) is None)
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -3728,7 +3801,7 @@ def main():
               test_st1c_relocate_and_names, test_c1_compare_from_snapshots, test_c2_table,
               test_d1_history, test_d1b_same_file_twice, test_c3_fix_round1,
               test_v1_values_only, test_v2_with_settings, test_v3_individual,
-              test_v4_edge_cases, test_v5_fix_round1):
+              test_v4_edge_cases, test_v5_fix_round1, test_f1_cov_moved_comparable):
         t()
     return finish()
 

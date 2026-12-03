@@ -677,8 +677,14 @@ def test_k1_fields():
     check('K1 inflate_only differs -> refused', _raises(r1, r2) is not None)
     check('K1 fitted s / rounds do not matter', _raises(r1, r3) is None)
     c2 = dc.replace(d0.cov, source='other.cov')
-    check('K1 covariance source differs -> refused',
-          'covariance' in (_raises(a, rep(0, cov=c2, cov_source='other.cov')) or ''))
+    # WS3 final review I1: the source is a file path (it moves with the project); the
+    # covariance is compared on (hash, mode), and a changed content is still refused
+    check('K1 covariance source alone differs -> comparable (WS3 I1)',
+          _raises(a, rep(0, cov=c2, cov_source='other.cov')) is None,
+          repr(_raises(a, rep(0, cov=c2, cov_source='other.cov'))))
+    m = _raises(a, rep(0, cov=c2, cov_source='other.cov', cov_hash='0' * 40))
+    check('K1 covariance content differs -> refused, naming both sources',
+          m is not None and 'covariance content differs' in m and 'other.cov' in m, repr(m))
 
 
 def test_k2_allowed():
