@@ -54,10 +54,13 @@ Grammar
 WS3 additions (spec 24 3.2), all backward compatible in both directions:
     * ``#FitRange=`` is written with ``repr(float)`` (full precision); '%g' still reads.
     * per dataset, after ``#Raw:``: ``#Columns=x:<c>;y:<c>;yerr:<c|None>`` (the data
-      columns used; absent -> the reader's default), ``#Embedded: <name>``,
-      ``#EmbeddedCov: <name>``, ``#EmbeddedMask: <name>`` (the dataset's data /
-      full covariance / full-length mask live in a library entry's .npz, keyed by
-      ``<name>``, the entry name at save time).
+      columns used; absent -> the reader's default), ``#Embedded: <label>``,
+      ``#EmbeddedCov: <label>``, ``#EmbeddedMask: <label>`` (the dataset's data /
+      full covariance / full-length mask live in a library entry's .npz). ``<label>``
+      is the block's own ``#Dataset:`` string: the path as written (relative to the
+      .jpar folder when possible) or, for a dataset with no file, its name. The .npz
+      and ``spec_from_jpar(embedded=...)`` are keyed by that label, never by the
+      volatile ``'<n><>path'`` key.
     * ``#Dataset:``, ``#Cov:``, ``#Raw:`` and a ``fname`` fixed parameter may be
       relative: a relative path resolves against the folder containing the .jpar.
     * ``#Priors:`` and ``#SharedExpr:`` come right after ``#Shared:`` and BEFORE the
@@ -300,7 +303,8 @@ def parse_jpar(text):
     Each share: {'bare':bool,'name':str|None,'endpoints':[(path,local_key),...]}.
 
     WS3: each block also has 'columns' (dict or None), 'embedded', 'embedded_cov',
-    'embedded_mask' (bool) and 'embedded_name' (the name on those lines, or None);
+    'embedded_mask' (bool) and 'embedded_name' (the label on those lines, or None;
+    written equal to the block's 'path', which is the .npz key);
     the result also has 'priors' {master: (mu, sigma)} and 'shared_exprs'
     {master: expr}. ``splitlines`` makes CRLF and LF files parse identically."""
     lines = text.splitlines()
@@ -609,24 +613,32 @@ def _portable(path, base_dir):
 
 
 def _resolve(path, base_dir):
-    """A ``.jpar`` path as a file path: absolute paths as written, relative ones
+    """A ``.jpar`` path as a normalised absolute file path: relative paths resolve
     against ``base_dir`` (the folder containing the .jpar)."""
     if not path:
         return path
-    if os.path.isabs(path):
-        return path
-    return os.path.abspath(os.path.join(base_dir or os.curdir, path))
+    if not os.path.isabs(path):
+        path = os.path.join(base_dir or os.curdir, path)
+    return _norm(path)
+
+
+def _norm(path):
+    return os.path.normpath(os.path.abspath(path))
 
 
 def loaded_key_for_path(data, path):
     """Map a file PATH to a key of a host ``data`` dict ("<num><>path"), matching on
-    the path portion (the <num> prefix is volatile). Full resolved path first, then a
-    unique-basename fallback; None if not loaded (as ``xmodfit._loaded_key_for_path``)."""
+    the path portion (the <num> prefix is volatile). Full resolved path first; then,
+    only when ``path`` does not exist on disk, a unique-basename fallback (so an
+    existing file is never bound to a loaded namesake in another folder); None if
+    not loaded. (``xmodfit._loaded_key_for_path`` falls back unconditionally.)"""
     target = os.path.normcase(os.path.abspath(path))
     keys = list((data or {}).keys())
     for k in keys:
         if os.path.normcase(os.path.abspath(_path_part(k))) == target:
             return k
+    if os.path.exists(path):
+        return None
     base = os.path.basename(path)
     cand = [k for k in keys if os.path.basename(_path_part(k)) == base]
     return cand[0] if len(cand) == 1 else None
@@ -676,7 +688,8 @@ def jpar_text(spec, settings, base_dir=None, embedded_names=()):
     Dataset, covariance and raw paths are written relative to ``base_dir`` when it is
     given and possible (else as stored). Windows are written at full precision.
     ``embedded_names`` (or ``entry.embedded``) marks datasets whose data is not in a
-    file: their block is ``#Dataset: <name>`` plus ``#Embedded: <name>``. When
+    file: their block is ``#Dataset: <name>`` plus ``#Embedded: <name>``. Every
+    ``#Embedded*`` line carries the block's ``#Dataset:`` label (the .npz key). When
     ``settings.cov_mode`` / ``settings.rescale_errors`` are None the spec's own
     ``covariance_mode`` / ``rescale_errors`` are written. An entry without a model
     instance is not written (as the GUI)."""
@@ -708,9 +721,9 @@ def jpar_text(spec, settings, base_dir=None, embedded_names=()):
             'cov': _portable(e.cov_path, base_dir) if e.cov_path else None,
             'raw': _portable(e.raw_path, base_dir) if e.raw_path else None,
             'columns': getattr(e, 'columns', None),
-            'embedded': e.name if emb else None,
-            'embedded_cov': e.name if getattr(e, 'embedded_cov', False) else None,
-            'embedded_mask': e.name if getattr(e, 'embedded_mask', False) else None,
+            'embedded': label[e.name] if emb else None,
+            'embedded_cov': label[e.name] if getattr(e, 'embedded_cov', False) else None,
+            'embedded_mask': label[e.name] if getattr(e, 'embedded_mask', False) else None,
             'fixed': fixed, 'sfit': sfit, 'mfit': mfit})
     shares = []
     for g in spec.groups:
@@ -721,15 +734,17 @@ def jpar_text(spec, settings, base_dir=None, embedded_names=()):
                        shared_exprs=getattr(spec, 'shared_exprs', None))
 
 
-def build_model(block, classes=None, base_dir=None):
+def build_model(block, classes=None, base_dir=None, notes=None):
     """A fresh model INSTANCE from a parsed ``.jpar`` block, with its saved parameter
     values applied (the body of ``xmodfit._build_joint_model``).
 
     The class is ``classes[func]`` when given, else ``Functions.<category>.<func>``
     (category from the block, or ``category_of_func`` when blank). A relative
     ``fname`` fixed parameter resolves against ``base_dir``. Raises
-    ``ModelBuildError(func, reason)`` when the class cannot be found or built, or the
-    saved values cannot be applied."""
+    ``ModelBuildError(func, reason)`` when the class cannot be found, imported or
+    constructed (the cases ``_build_joint_model`` returned None for). When the saved
+    values cannot be applied the model is kept, as ``_build_joint_model`` kept it,
+    and a message naming the failure is appended to ``notes`` (a list) if given."""
     func = block.get('func') or ''
     if not func:
         raise ModelBuildError('<none>', 'the block names no #Function:')
@@ -774,8 +789,11 @@ def build_model(block, classes=None, base_dir=None):
     try:
         apply_block(m, fixed, block.get('sfit', []), block.get('mfit', []))
     except Exception as ex:
-        raise ModelBuildError(func, 'the saved parameters could not be applied (%s: %s)'
-                              % (type(ex).__name__, ex))
+        if notes is not None:
+            what = ('parameter %s' % ex.args[0]) if isinstance(ex, KeyError) and ex.args \
+                else '%s: %s' % (type(ex).__name__, ex)
+            notes.append('%s (%s): saved values not fully applied (%s); the model keeps '
+                         'its defaults from there on' % (block.get('path') or func, func, what))
     return m
 
 
@@ -806,7 +824,9 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
     then a unique basename). Other files are read with ``joint_data_io.read_data_file``
     using the block's ``#Columns=``. A missing file calls ``resolve(path) -> str |
     None``. ``classes`` is passed to ``build_model``. ``embedded`` is
-    ``{name: {'x','y','yerr','cov','mask'}}`` for ``#Embedded*`` blocks."""
+    ``{label: {'x','y','yerr','cov','mask'}}`` for ``#Embedded*`` blocks, keyed by
+    the block's ``#Dataset:`` label (``block['path']``). Notes from ``build_model``
+    (saved values that could not be applied) go to ``report.notes``."""
     import joint_data_io as jdio
     from joint_fit_spec import JointFitSpec
 
@@ -832,6 +852,7 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
                                     % (path, type(ex).__name__, ex))
                 q = None
             if q and os.path.exists(q):
+                q = _norm(q)
                 report.notes.append('%s %s not found at %s; using %s'
                                     % (what, os.path.basename(path), path, q))
                 return q
@@ -839,8 +860,9 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
 
     for b in parsed['blocks']:
         label = b['path']
-        emb_name = b.get('embedded_name') or label
-        emb = embedded.get(emb_name)
+        emb = embedded.get(label)
+        if emb is None and b.get('embedded_name'):
+            emb = embedded.get(b['embedded_name'])
         frame = None
         if b.get('embedded'):
             if emb is None:
@@ -858,7 +880,8 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
                     continue
                 path = found
         try:
-            model = build_model(b, classes=classes, base_dir=base_dir)
+            model = build_model(b, classes=classes, base_dir=base_dir,
+                                notes=report.notes)
         except ModelBuildError as ex:
             report.skipped.append((path or label, str(ex)))
             continue

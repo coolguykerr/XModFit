@@ -380,9 +380,12 @@ class JointFitSpec:
                                       "bare": g.bare, "name": g.name})
 
         jf.build_master_params(groups=engine_groups or None, on_mismatch=on_mismatch)
+        expr_notes = []
         for k, ex in (self.shared_exprs or {}).items():
             if k in jf.master_params:
-                jf.set_shared_expr(k, ex)
+                bad = _apply_shared_expr(jf, k, ex)
+                if bad:
+                    expr_notes.append("expression on %r dropped (%s): %s" % (k, ex, bad))
         priors = {k: v for k, v in (self.priors or {}).items() if k in jf.master_params}
         if priors:
             jf.set_priors(priors)
@@ -392,6 +395,9 @@ class JointFitSpec:
             jf.warnings.append("dataset %s has %d curves; only the first (%s) "
                                "enters the joint fit" % (nm, n, ck))
         jf.warnings.extend(self.covariance_notes)
+        # build-time entries (plain str, like the notes above): a _RunWarning would
+        # be dropped by the next perform_fit, and these hold for every fit
+        jf.warnings.extend(expr_notes)
         for what, d in (('expression', self.shared_exprs), ('prior', self.priors)):
             for k in (d or {}):
                 if k not in jf.master_params:
@@ -404,6 +410,47 @@ class JointFitSpec:
                     "uses one mode for all datasets, %r"
                     % (e.name, e.cov_mode, self.covariance_mode))
         return jf
+
+
+_EXPR_NAMES = None
+
+
+def _expr_names_ok():
+    """Names an lmfit expression may use besides parameter names: asteval exposes
+    numpy's functions and constants and the Python builtins."""
+    global _EXPR_NAMES
+    if _EXPR_NAMES is None:
+        import builtins
+        _EXPR_NAMES = set(dir(np)) | set(dir(builtins))
+    return _EXPR_NAMES
+
+
+def _apply_shared_expr(jf, key, expr):
+    """Tie master ``key`` to ``expr``; ``None`` on success, else the reason, with the
+    parameter left free (``expr=None``). The expression is checked first (syntax,
+    and every name a master parameter or an asteval builtin) so that lmfit is never
+    handed a bad one: lmfit raises on some and prints asteval errors straight to the
+    console on others, from a writer captured at import time."""
+    import ast
+    try:
+        tree = ast.parse(str(expr), mode='eval')
+    except SyntaxError as ex:
+        return 'syntax error: %s' % (ex.msg,)
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    unknown = sorted(n for n in names
+                     if n not in jf.master_params and n not in _expr_names_ok())
+    if unknown:
+        return 'unknown name%s %s' % ('s' if len(unknown) > 1 else '', ', '.join(unknown))
+    try:
+        jf.set_shared_expr(key, expr)
+        float(jf.master_params[key].value)          # evaluate it once, now
+    except Exception as ex:
+        try:
+            jf.master_params[key].set(expr=None)
+        except Exception:
+            pass
+        return '%s: %s' % (type(ex).__name__, ex)
+    return None
 
 
 def load_or_note(name, path, raw_path=None):

@@ -157,6 +157,26 @@ def quiet_rows(jf):
     return np.asarray(r[:jf.row_ranges()[-1][1]])
 
 
+def fd_output(fn):
+    """``(fn(), text)``: everything written to the process's stdout/stderr file
+    descriptors while ``fn`` runs (catches writers that hold their own reference to
+    the original sys.stdout, as lmfit's asteval does)."""
+    import tempfile as _tf
+    sys.stdout.flush(); sys.stderr.flush()
+    saved = os.dup(1), os.dup(2)
+    with _tf.TemporaryFile(mode='w+b') as tmp:
+        os.dup2(tmp.fileno(), 1); os.dup2(tmp.fileno(), 2)
+        try:
+            out = fn()
+        finally:
+            sys.stdout.flush(); sys.stderr.flush()
+            os.dup2(saved[0], 1); os.dup2(saved[1], 2)
+            os.close(saved[0]); os.close(saved[1])
+        tmp.seek(0)
+        text = tmp.read().decode('utf-8', 'replace')
+    return out, text
+
+
 def rel_err(a, b):
     a, b = np.asarray(a, float), np.asarray(b, float)
     return float(np.max(np.abs(a - b)) / np.max(np.abs(b)))
@@ -380,6 +400,7 @@ def test_io1_roundtrip():                       # T-IO1
     spec.priors = {'D1_b': (0.5, 0.1)}
     spec.shared_exprs = {}
     spec.rescale_errors = 'per_dataset'
+    spec.datasets[1].embedded_mask = True
     st = jio.JointSettings(fit_range='0.1:2.0', fit_scale='Linear', fit_method='leastsq',
                            cov_mode='data', rescale_errors='per_dataset')
     txt = jio.jpar_text(spec, st, base_dir=TMP)
@@ -401,7 +422,11 @@ def test_io1_roundtrip():                       # T-IO1
           and spec2.rescale_inflate_only is False)
     check('IO1 cov mode', spec2.covariance_mode == 'data' and spec2.covariance_notes == [])
     check('IO1 relative paths', '#Dataset: D0.txt' in txt and '#Cov: D0.cov.json' in txt)
-    check('IO1 no absolute path written', TMP not in txt)
+    check('IO1 no absolute path written (embedded lines too)', TMP not in txt
+          and '<>' not in txt and '#EmbeddedMask: D1.txt' in txt)
+    check('IO1 embedded mask absent standalone -> note, flag kept',
+          spec2.datasets[1].embedded_mask and spec2.datasets[1].mask is None
+          and any('mask' in n and 'D1.txt' in n for n in rep.notes))
     check('IO1 cov paths resolved', [e.cov_path for e in spec2.datasets]
           == [e.cov_path for e in spec.datasets])
     check('IO1 limits', spec2.datasets[-1].limits == {'Col_2': (0.01, None)}
@@ -444,6 +469,19 @@ def test_io1b_compile():
           and jf2.objectives[0]['mask'] is None)
     jf3 = spec2.compile(data2, masks={})
     check('IO1b passed masks win over entry masks', jf3.objectives[-1]['mask'] is None)
+    spec2.shared_exprs = {'d2_b': 'zz + 1', 'd1_b': 'd0_b +'}
+    jf5, out = fd_output(lambda: spec2.compile(data2))
+    check('IO1b bad expressions: compile succeeds, both dropped',
+          jf5.master_params['d2_b'].expr is None and jf5.master_params['d1_b'].expr is None)
+    check('IO1b bad expressions: warnings name key and error',
+          any("'d2_b'" in w and 'zz' in w for w in jf5.warnings)
+          and any("'d1_b'" in w and 'syntax' in w for w in jf5.warnings))
+    check('IO1b bad expressions: no console noise', out == '', repr(out[:200]))
+    spec2.shared_exprs = {'d2_b': 'sqrt(d1_b**2) + pi'}
+    jf6, out = fd_output(lambda: spec2.compile(data2))
+    check('IO1b asteval builtins allowed', jf6.master_params['d2_b'].expr
+          == 'sqrt(d1_b**2) + pi' and out == '')
+    spec2.shared_exprs = {}
     spec2.priors = {'nope': (0.0, 1.0)}
     jf4 = spec2.compile(data2)
     check('IO1b unknown prior key -> warning, not a crash',
@@ -462,28 +500,33 @@ def test_io1c_columns_embedded():
     spec = JointFitSpec(default_model_class=Line)
     e0 = spec.add_dataset('0<>' + p, model=Line(x=X, a=2.0))
     e0.columns = {'x': 'q', 'y': 'other', 'yerr': None}
+    e0.embedded_mask = True
     e1 = spec.add_dataset('S1', model=Line(x=X, a=3.0))
     e1.embedded = True; e1.embedded_cov = True; e1.embedded_mask = True
     spec.set_shared('a')
     txt = jio.jpar_text(spec, jio.JointSettings(), base_dir=TMP)
     check('IO1c #Columns= line', '#Columns=x:q;y:other;yerr:None' in txt)
     check('IO1c #Embedded lines', '#Embedded: S1' in txt and '#EmbeddedCov: S1' in txt
-          and '#EmbeddedMask: S1' in txt)
+          and '#EmbeddedMask: S1' in txt and '#EmbeddedMask: cols4.txt' in txt)
     parsed = jio.parse_jpar(txt)
     b0, b1 = parsed['blocks']
     check('IO1c parsed columns', b0['columns'] == {'x': 'q', 'y': 'other', 'yerr': None}
           and b1['columns'] is None)
     check('IO1c parsed flags', (b0['embedded'], b0['embedded_cov'], b0['embedded_mask'])
-          == (False, False, False) and (b1['embedded'], b1['embedded_cov'],
+          == (False, False, True) and b0['embedded_name'] == b0['path'] == 'cols4.txt'
+          and b1['embedded_name'] == b1['path'] == 'S1' and (b1['embedded'], b1['embedded_cov'],
                                         b1['embedded_mask']) == (True, True, True))
     mask = X < 1.5
     ecov = private_cov(y, 1)
-    emb = {'S1': {'x': X, 'y': y, 'yerr': E * np.ones_like(X), 'cov': ecov, 'mask': mask}}
+    emb = {'S1': {'x': X, 'y': y, 'yerr': E * np.ones_like(X), 'cov': ecov, 'mask': mask},
+           'cols4.txt': {'mask': ~mask}}
     spec2, _, data2, rep = jio.spec_from_jpar(txt, TMP, classes=CLASSES, embedded=emb)
     f0, f1 = spec2.datasets
     d0 = data2[f0.name]
     check('IO1c columns used', list(d0) == ['other'] and np.array_equal(d0['other']['y'], y)
           and np.array_equal(d0['other']['yerr'], np.ones_like(X)) and f0.columns == e0.columns)
+    check('IO1c file-backed embedded mask found by its label',
+          f0.embedded_mask and np.array_equal(f0.mask, ~mask))
     check('IO1c embedded entry', f1.name == 'S1' and f1.embedded and f1.embedded_cov
           and f1.embedded_mask and f1.cov is ecov and np.array_equal(f1.mask, mask)
           and np.array_equal(next(iter(data2['S1'].values()))['y'], y))
@@ -494,6 +537,7 @@ def test_io1c_columns_embedded():
           [e.name for e in spec3.datasets] == [f0.name] and len(rep3.skipped) == 1
           and rep3.skipped[0][0] == 'S1' and 'embedded' in rep3.skipped[0][1])
     bad = txt.replace('yerr:None', 'yerr:nosuchcol')
+    assert bad != txt
     spec4, _, _, rep4 = jio.spec_from_jpar(bad, TMP, classes=CLASSES, embedded=emb)
     check('IO1c a bad #Columns= skips that dataset, naming the column',
           [e.name for e in spec4.datasets] == ['S1'] and len(rep4.skipped) == 1
@@ -523,6 +567,19 @@ def test_io1d_same_basename():                  # Review Focus 3
           spec2.datasets[1].name == '6<>' + os.path.abspath(p3)
           and rep.loaded_from_disk == [os.path.abspath(p3)]
           and np.array_equal(next(iter(data2[spec2.datasets[1].name].values()))['y'], 3 * X))
+    host1 = {'0<>' + p1: host['0<>' + p1]}             # only sub1/D.txt loaded
+    spec3, _, data3, rep3 = jio.spec_from_jpar(txt, TMP, data=host1, classes=CLASSES)
+    check('IO1d existing sub3/D.txt is read from disk, not bound to loaded sub1/D.txt',
+          [e.name for e in spec3.datasets] == ['1<>' + p2, '2<>' + p3]
+          and rep3.loaded_from_disk == [p2, p3]
+          and np.array_equal(next(iter(data3['2<>' + p3].values()))['y'], 3 * X))
+    gone = os.path.join(TMP, 'sub4', 'D.txt')                # missing: basename fallback
+    spec4 = JointFitSpec(default_model_class=Line)
+    spec4.add_dataset('0<>' + gone, model=Line(x=X))
+    spec5, _, _, rep5 = jio.spec_from_jpar(jio.jpar_text(spec4, jio.JointSettings()), TMP,
+                                           data=host1, classes=CLASSES)
+    check('IO1d a missing file still binds a unique loaded basename',
+          [e.name for e in spec5.datasets] == ['0<>' + p1] and rep5.not_found == [])
     check('IO1d groups bound to the right keys', groups_of(spec2) == groups_of(spec)
           and sorted(n for (n, _) in spec2.groups[0].endpoints)
           == sorted(['5<>' + p2, '6<>' + os.path.abspath(p3)]))
@@ -566,6 +623,14 @@ def test_io1e_build_model():
         check('IO1e failing constructor raises ModelBuildError', False)
     except jio.ModelBuildError as ex:
         check('IO1e failing constructor raises ModelBuildError', 'Broken' in str(ex))
+    blk3 = dict(blk, sfit=['pos\t0.3\t1\t0.0\t1.0\tNone\tNone',
+                           'oldpar\t1.5\t1\t0.0\t2.0\tNone\tNone'])
+    notes = []
+    m3 = jio.build_model(blk3, notes=notes)
+    check('IO1e unknown parameter: model kept, note names it',
+          type(m3).__name__ == 'Gaussian' and m3.params['pos'].value == 0.3
+          and len(notes) == 1 and 'oldpar' in notes[0])
+    check('IO1e notes=None: still no raise', jio.build_model(blk3) is not None)
     # spec_from_jpar: a block whose class is gone is skipped, the rest still load
     jf, paths, spec = _io1_spec(cov=None)
     txt = jio.jpar_text(spec, jio.JointSettings(), base_dir=TMP)
@@ -574,6 +639,14 @@ def test_io1e_build_model():
     check('IO1e missing class: skipped with its name, others load',
           [abspath_of(e.name) for e in spec2.datasets] == paths[1:]
           and len(rep.skipped) == 1 and 'Gone' in rep.skipped[0][1])
+    txt2 = jio.jpar_text(spec, jio.JointSettings(), base_dir=TMP)
+    txt2 = txt2.replace('#Single fitting parameters:\n#param\tvalue\tfit\tmin\tmax\texpr'
+                        '\tbrute_step\n', '#Single fitting parameters:\n#param\tvalue\tfit'
+                        '\tmin\tmax\texpr\tbrute_step\nzz\t1.0\t0\t-inf\tinf\tNone\tNone\n', 1)
+    spec3, _, _, rep3 = jio.spec_from_jpar(txt2, TMP, classes=CLASSES)
+    check('IO1e spec_from_jpar: unknown parameter loads, note in the report',
+          [abspath_of(e.name) for e in spec3.datasets] == paths and rep3.skipped == []
+          and len(rep3.notes) == 1 and 'zz' in rep3.notes[0] and 'D0.txt' in rep3.notes[0])
 
 
 def _old_gui_text(paths, covs):
@@ -596,7 +669,9 @@ def test_io2_old_files_load():                  # T-IO2
     folder = tempfile.mkdtemp(prefix='ws3_old_')
     jf, paths = files_jf(2, cov=private_cov, folder=folder)
     covs = [o['cov'].source for o in jf.objectives]
-    txt = _old_gui_text(paths, covs)
+    txt = _old_gui_text([os.path.dirname(p).replace(os.sep, '/') + '/./' + os.path.basename(p)
+                         for p in paths], covs)
+    check('IO2 fixture paths are not normalised', paths[0] not in txt)
     check('IO2 fixture is pre-mode', '#CovMode' not in txt and '#Cov: ' in txt)
     elsewhere = tempfile.mkdtemp(prefix='ws3_elsewhere_')   # base_dir must not matter
     spec, st, data, rep = jio.spec_from_jpar(txt, elsewhere, classes=CLASSES)
@@ -613,6 +688,7 @@ def test_io2_old_files_load():                  # T-IO2
                                         for e in spec.datasets))
     check('IO2 values', [e.model.params['b'].value for e in spec.datasets] == [0.4, 0.45])
     check('IO2 groups', groups_of(spec) == ((True, '', tuple((p, 'a') for p in paths)),))
+    check('IO2 loaded_from_disk normalised', rep.loaded_from_disk == paths)
     check('IO2 priors/exprs empty', spec.priors == {} and spec.shared_exprs == {})
     check('IO2 cov paths', [e.cov_path for e in spec.datasets] == covs)
     jf2 = spec.compile(data)
@@ -634,13 +710,16 @@ def test_io2d_moved_files():
     def resolve(p):
         asked.append(p)
         q = os.path.join(moved, os.path.basename(p))
-        return q if os.path.exists(q) else None
+        return (moved.replace(os.sep, '/') + '/./' + os.path.basename(p)) \
+            if os.path.exists(q) else None
     spec2, _, data2, rep = jio.spec_from_jpar(txt, folder, resolve=resolve, classes=CLASSES)
     check('IO2d resolve asked for both missing files', asked == paths[1:])
     check('IO2d the moved file loads from its new place',
           [abspath_of(e.name) for e in spec2.datasets]
           == [paths[0], os.path.abspath(os.path.join(moved, 'D1.txt'))])
     check('IO2d not found listed', rep.not_found == [paths[2]])
+    check('IO2d resolve() result normalised in loaded_from_disk',
+          rep.loaded_from_disk == [paths[0], os.path.join(moved, 'D1.txt')])
     check('IO2d a note names the move', any('D1.txt' in n for n in rep.notes))
     check('IO2d share group keeps the two left', len(spec2.groups) == 1
           and len(spec2.groups[0].endpoints) == 2)
