@@ -83,6 +83,9 @@ class DatasetEntry:
                  'all' | 'none' | tuple of names; spec 27 3.3), the '#CovOptional:' line
                  (written only when not 'applied'). An inherited covariance carries its
                  own (``inherit_covariances`` copies it here).
+    cov_offers_optional : whether ``cov_path`` offers optional terms (so ``jpar_text``
+                 writes '#CovOptional: applied' too); None = not known yet (set by
+                 ``compile`` and ``spec_from_jpar``, else probed once by ``jpar_text``).
     fit_xmin   : optional per-dataset lower fit bound (q). ``None`` -> fall back
                  to the joint fit's scalar Xrange. Independent of ``model.x``
                  (the model's evaluation grid); this is the [imin,imax] window.
@@ -117,6 +120,7 @@ class DatasetEntry:
     cov_inherited: bool = False
     cov_mode: Optional[str] = None
     cov_optional: object = 'applied'
+    cov_offers_optional: Optional[bool] = None
     columns: Optional[Dict[str, Optional[str]]] = None
     embedded: bool = False
     embedded_cov: bool = False
@@ -208,7 +212,7 @@ class JointFitSpec:
                     if e.cov_inherited and raw_path is None:
                         e.raw_path = None
                     if cov_path != e.cov_path:
-                        e.cov_optional = 'applied'
+                        e.cov_optional, e.cov_offers_optional = 'applied', None
                     e.cov_path, e.cov, e.cov_inherited, e.cov_mode = cov_path, None, False, None
                 if raw_path is not None:
                     e.raw_path = raw_path
@@ -440,6 +444,8 @@ class JointFitSpec:
             if cov is None and e.cov_path:
                 cov, note = load_or_note(e.name, e.cov_path, e.raw_path,
                                          optional=e.cov_optional)
+                if cov is not None:         # cached for jpar_text (spec 27 3.3)
+                    e.cov_offers_optional = bool(cov.optional_offered)
             if e.model is not None:
                 obj = jf.add_dataset(e.name, func=e.model, x=x, y=y, yerr=yerr, cov=cov,
                                      mask=(masks or {}).get(e.name))
@@ -849,6 +855,8 @@ def spec_from_jointfit(jf, sources=None, settings=None):
         e = spec.add_dataset(ename, model=model, cov_path=cov_path, raw_path=raw_path,
                              cov_optional=(getattr(cov, 'optional_policy', 'applied')
                                            if cov_path is not None else None))
+        if cov_path is not None:
+            e.cov_offers_optional = bool(getattr(cov, 'optional_offered', None))
         e.model_class = type(model)
         if path is not None and columns:
             e.columns = columns

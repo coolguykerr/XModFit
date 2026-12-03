@@ -799,7 +799,7 @@ def section_j3_legacy(tmp):
           and (m2, n2) == ('model', None), '%r %r' % (m2, n2))
 
 
-def section_g7(w, tmp):
+def section_g7(w, kA, tmp):
     """Optional covariance terms in the single-fit GUI (spec 27 3.2-3.4, 5.7): the
     status line, the .xpar 'Covariance Optional=' line, the 3.2 warning on every fit,
     and the one-time 3.4 note for an .xpar saved before the line existed."""
@@ -825,8 +825,17 @@ def section_g7(w, tmp):
           'between_scan' in lab and 'Optional term' in lab, lab)
     xp0 = os.path.join(tmp, 'opt_default.xpar')
     w.saveParameters(fname=xp0)
-    check('G7 default policy: no Covariance Optional line',
-          'Covariance Optional' not in open(xp0).read() and '#Covariance=' in open(xp0).read())
+    check('G7 default policy on a sidecar with optional terms: Covariance Optional=applied',
+          open(xp0).read().count('#Covariance Optional=applied\n') == 1
+          and '#Covariance=' in open(xp0).read())
+    w.remove_covariance_from(kO)
+    _select(w, kO)
+    w.loadParameters(fname=xp0)
+    _fit(w, kO)
+    check('G7 reload of that default save: both terms, no 3.4 note',
+          names(w.covariances[kO]) == ['stitch', 'between_scan']
+          and w.covariance_optional.get(kO) == 'applied' and C10_NOTE not in w.fit_report,
+          ascii(w.fit_report[-400:]))
     ok = w.attach_covariance_to(kO, ON_REF, optional='none')
     lab = w.covStatusLabel.text()
     check('G7 attach with none: [stitch], policy none, status names no promoted term',
@@ -880,6 +889,25 @@ def section_g7(w, tmp):
           '#Covariance Optional=all\n' in open(xpa).read()
           and w.covariance_optional.get(kO) == 'all' and C10_NOTE not in w.fit_report)
     w.remove_covariance_from(kO)
+    # the GOOD fixture (no optional_terms): no line on a default save
+    _select(w, kA)
+    if kA not in w.covariances:
+        w.attach_covariance_to(kA, GOOD)
+    xpg = os.path.join(tmp, 'opt_good.xpar')
+    w.saveParameters(fname=xpg)
+    check('G7 GOOD (no optional_terms): no Covariance Optional line',
+          'Covariance Optional' not in open(xpg).read() and '#Covariance=' in open(xpg).read())
+    # the joint panel's mode combo drops only the mode notes, not the 3.4 note
+    import joint_fit_io as jio
+    panel = w.jointFitPanel
+    keep = list(panel.spec.covariance_notes)
+    unk = "unknown covariance mode 'x' in the joint-fit file; reloaded in data mode"
+    panel.spec.covariance_notes = [jio.PRE_MODE_NOTE, unk, 'dataset D: ' + C10_NOTE]
+    panel._on_cov_mode_changed('model')
+    check('G7 joint panel mode change keeps the 3.4 note, drops the mode notes',
+          panel.spec.covariance_notes == ['dataset D: ' + C10_NOTE],
+          str(panel.spec.covariance_notes))
+    panel.spec.covariance_notes = keep
 
 
 def main():
@@ -894,7 +922,7 @@ def main():
                           (section_j1, (tmp,)),
                           (section_j2, (w, kA, kB, tmp)), (section_j4, (w, kA, kB)),
                           (section_j3, (w, kA, kB, tmp)),
-                          (section_j3_legacy, (tmp,)), (section_g7, (w, tmp))):
+                          (section_j3_legacy, (tmp,)), (section_g7, (w, kA, tmp))):
             try:
                 sec(*args)
             except Exception as e:

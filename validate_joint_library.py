@@ -3884,7 +3884,7 @@ def test_o1_optional_terms():                   # spec 27 3.3, Review Focus 3 (d
     import dataclasses
     import joint_fit_library as jlib
     from Joint_Fit_Routines import JointFit
-    from validate_covariance import ON_REF, _c10_data, _c10_line
+    from validate_covariance import ON_REF, C10_NOTE, _c10_data, _c10_line
     names = lambda d: [t.name for t in d.terms]
     for label, pol, embed in (('file-backed', 'applied', False), ('embedded', 'applied', True),
                               ('file-backed none', 'none', False)):
@@ -3906,7 +3906,7 @@ def test_o1_optional_terms():                   # spec 27 3.3, Review Focus 3 (d
         check('O1 %s: .jpar #Cov / #EmbeddedCov / #CovOptional lines' % label,
               (jt.count('#EmbeddedCov:') == 2 and '#Cov: ' not in jt) if embed
               else (jt.count('#Cov: ') == 2 and '#EmbeddedCov' not in jt
-                    and jt.count('#CovOptional') == (2 if pol != 'applied' else 0)),
+                    and jt.count('#CovOptional: %s\n' % pol) == 2),
               [l for l in jt.splitlines() if 'Cov' in l])
         if embed:
             emb = lib.embedded(i)
@@ -3933,6 +3933,26 @@ def test_o1_optional_terms():                   # spec 27 3.3, Review Focus 3 (d
               '%.3g' % rel_err(quiet_rows(jf2), jf.last_snapshot.z_fit))
         ok, where = jlib.snapshots_equal(jf2.last_snapshot, lib.snapshot(i))
         check('O1 %s: snapshots_equal' % label, ok, where)
+        check('O1 %s: the reopen gives no 3.4 note' % label,
+              not any(C10_NOTE in str(w) for w in jf2.warnings)
+              and not any(C10_NOTE in str(n) for n in rep.notes), str(jf2.warnings))
+        if label == 'file-backed':
+            # a pre-change entry: its .jpar without the #CovOptional lines
+            jpath = os.path.join(lib.path, i + '.jpar')
+            with open(jpath, encoding='utf-8', newline='') as fh:
+                jt0 = fh.read()
+            jt1 = ''.join(l for l in jt0.splitlines(True) if not l.startswith('#CovOptional'))
+            with open(jpath, 'w', encoding='utf-8', newline='') as fh:
+                fh.write(jt1)
+            try:
+                jf3, rep3 = lib.live(i, classes=CLASSES)
+            finally:
+                with open(jpath, 'w', encoding='utf-8', newline='') as fh:
+                    fh.write(jt0)
+            n3 = [str(w) for w in (jf3.warnings if jf3 is not None else []) if C10_NOTE in str(w)]
+            check('O1 pre-change entry (lines removed): reopens, one 3.4 note per dataset',
+                  jt1 != jt0 and jf3 is not None and _restored(jf3, i) and len(n3) == 2,
+                  str(n3) + repr(getattr(rep3, 'notes', None)))
 
 
 def main():

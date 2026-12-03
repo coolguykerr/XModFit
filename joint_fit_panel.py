@@ -441,7 +441,12 @@ class JointFitPanel(QWidget):
         if mode not in ('model', 'data'):
             return
         self.spec.covariance_mode = mode
-        self.spec.covariance_notes = []     # an explicit choice replaces a reload note
+        # an explicit choice replaces a reload note about the mode; other notes (the
+        # optional-term note of spec 27 3.4) stay for the next fit
+        import joint_fit_io as jio
+        self.spec.covariance_notes = [
+            n for n in self.spec.covariance_notes
+            if n != jio.PRE_MODE_NOTE and not str(n).startswith('unknown covariance mode ')]
 
     def _attached_covariances(self):
         """{dataset name: (DatasetCovariance, path, raw_path)} attached in the host's

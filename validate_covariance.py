@@ -1781,6 +1781,7 @@ def section_c10(cc):
     import joint_fit_spec as jfs
     from Fit_Routines import Fit
     from Joint_Fit_Routines import JointFit
+    from joint_fit_spec import JointFitSpec
     from validate_joint_gls import Line, rel
     names = lambda d: [t.name for t in d.terms]
     tmp = tempfile.mkdtemp(prefix='c10_')
@@ -1798,25 +1799,42 @@ def section_c10(cc):
                 ok, msg = False, repr(e)
             check('C10.1 policy %r <-> %r' % (pol, txt), ok, msg)
 
-        # C10.2 (P2) .jpar: default writes no line; 'none' and a tuple write it and reload
+        # C10.2 (P2) .jpar: a sidecar offering optional terms always gets the line (also
+        # 'applied', fix round 1), so a missing line marks a pre-change save (3.4)
         try:
             st = jio.JointSettings(fit_range='', fit_scale='Linear', fit_method='leastsq')
             txt0 = jio.jpar_text(_c10_spec(paths, (None, None)), st, base_dir=None)
-            check('C10.2 .jpar default policy: no #CovOptional line',
-                  '#CovOptional' not in txt0 and '#Cov: ' in txt0)
+            check('C10.2 .jpar default policy on on_ref: #CovOptional: applied per dataset',
+                  txt0.count('#CovOptional: applied\n') == 2 and '#Cov: ' in txt0,
+                  [l for l in txt0.splitlines() if 'Cov' in l])
+            gspec = JointFitSpec(default_model_class=Line)
+            for p in paths:
+                gspec.add_dataset(p, model=_c10_line(x), cov_path=GOOD)
+            gtxt = jio.jpar_text(gspec, st, base_dir=None)
+            check('C10.2 .jpar default policy on GOOD (no optional_terms): no line',
+                  '#CovOptional' not in gtxt and gtxt.count('#Cov: ') == 2)
             spec = _c10_spec(paths, ('none', None))
             txt = jio.jpar_text(spec, st, base_dir=None)
-            check('C10.2 .jpar policy none: one #CovOptional: none line',
-                  txt.count('#CovOptional: none\n') == 1 and txt.count('#CovOptional') == 1,
+            check('C10.2 .jpar policy none: #CovOptional: none, and applied for the other',
+                  txt.count('#CovOptional: none\n') == 1
+                  and txt.count('#CovOptional: applied\n') == 1
+                  and txt.count('#CovOptional') == 2,
                   [l for l in txt.splitlines() if 'Cov' in l])
             blocks = jio.parse_jpar(txt)['blocks']
             check('C10.2 parse_jpar block cov_optional', [b.get('cov_optional') for b in blocks]
-                  == ['none', None], str([b.get('cov_optional') for b in blocks]))
+                  == ['none', 'applied'], str([b.get('cov_optional') for b in blocks]))
             sp2, _st, d2, _rep = jio.spec_from_jpar(txt, tmp, data=data,
                                                     classes={'Line': Line})
             check('C10.2 spec_from_jpar restores cov_optional',
                   [e.cov_optional for e in sp2.datasets] == ['none', 'applied'],
                   str([e.cov_optional for e in sp2.datasets]))
+            check('C10.2 reload of a save with the lines: no 3.4 note',
+                  not [n for n in sp2.covariance_notes if C10_NOTE in n],
+                  str(sp2.covariance_notes))
+            cov_lines = lambda t: [l for l in t.splitlines() if l.startswith('#Cov')]
+            check('C10.2 re-saving the reloaded spec writes the same #Cov lines (path-only '
+                  'entries)', cov_lines(jio.jpar_text(sp2, st, base_dir=None)) == cov_lines(txt),
+                  str(cov_lines(jio.jpar_text(sp2, st, base_dir=None))))
             jf = sp2.compile(d2)
             check('C10.2 compile loads with the policy: [stitch] and [stitch, between_scan]',
                   [names(o['cov']) for o in jf.objectives]
@@ -1857,8 +1875,12 @@ def section_c10(cc):
             check('C10.2 old .jpar: the joint fit includes the term and reports the note',
                   all(names(o['cov']) == ['stitch', 'between_scan'] for o in jf5.objectives)
                   and rep5.count(C10_NOTE) == 2, ascii(rep5[-700:]))
-            sp6, _st, _d, _r = jio.spec_from_jpar(txt, tmp, data=data, classes={'Line': Line})
-            check('C10.2 a .jpar with the line on one dataset: the note only for the other',
+            check('C10.2 old .jpar: re-saving writes the lines again',
+                  jio.jpar_text(sp5, st, base_dir=None).count('#CovOptional: applied\n') == 2)
+            half = ''.join(l + '\n' for l in txt.splitlines()
+                           if l != '#CovOptional: applied')
+            sp6, _st, _d, _r = jio.spec_from_jpar(half, tmp, data=data, classes={'Line': Line})
+            check('C10.2 a .jpar with the line removed for one dataset: the note only for it',
                   len([n for n in sp6.covariance_notes if C10_NOTE in n]) == 1
                   and paths[1] in ' '.join(sp6.covariance_notes), str(sp6.covariance_notes))
         except Exception as e:

@@ -236,7 +236,8 @@ def format_jpar(settings, blocks, shares, priors=None, shared_exprs=None):
         and 'window_index' ((imin, imax) -> '#WindowIndex=<imin>:<imax>', the fit
         window by point index, for x that is unsorted or has duplicates).
         'cov_optional' (optional): the optional-terms policy text of 'cov' (spec 27
-        3.3) -> '#CovOptional: <policy>'; None (the 'applied' default) writes no line.
+        3.3) -> '#CovOptional: <policy>'; None writes no line (``jpar_text`` passes
+        None only for the default on a sidecar that offers no optional terms).
     shares   : list of dicts {'bare':bool,'name':str|None,
                               'endpoints':[(path, local_key), ...]}
     priors   : optional {master_key: (mu, sigma)} -> a '#Priors:' section
@@ -321,6 +322,7 @@ def parse_jpar(text):
     line);
     the result also has 'priors' {master: (mu, sigma)} and 'shared_exprs'
     {master: expr}. ``splitlines`` makes CRLF and LF files parse identically."""
+    import covariance_core as cc
     lines = text.splitlines()
     if not lines or not lines[0].startswith('#XModFit Joint Fit'):
         raise ValueError('not a .jpar file (missing magic header)')
@@ -415,7 +417,6 @@ def parse_jpar(text):
             continue
         if line.startswith('#CovOptional:'):    # spec 27 3.3; old parsers skip it
             if cur is not None:
-                import covariance_core as cc
                 cur['cov_optional'] = cc.parse_optional(line.split(':', 1)[1])
             continue
         if line.startswith('#Fixed Parameters:'):
@@ -777,10 +778,13 @@ def jpar_text(spec, settings, base_dir=None, embedded_names=()):
         if e.model is None:
             continue
         fixed, sfit, mfit = dump_model(e.model)
-        # an attached covariance carries its policy; else the entry's own (spec 27 3.3)
+        # an attached covariance carries its policy; else the entry's own (spec 27 3.3).
+        # The line is written off the default, and also for 'applied' when the sidecar
+        # offers optional terms, so that a missing line marks a pre-change save (3.4).
         pol = getattr(e, 'cov_optional', 'applied')
         if getattr(e, 'cov', None) is not None:
             pol = getattr(e.cov, 'optional_policy', pol)
+        write_pol = bool(e.cov_path) and (pol != 'applied' or _entry_offers(e))
         blocks.append({
             'path': label[e.name], 'category': _category_of_model(e.model),
             'func': type(e.model).__name__, 'xrange': _xrange_of(e.model),
@@ -788,8 +792,7 @@ def jpar_text(spec, settings, base_dir=None, embedded_names=()):
             'collimits': format_column_limits(e.limits) if e.limits else '',
             'cov': _portable(e.cov_path, base_dir) if e.cov_path else None,
             'raw': _portable(e.raw_path, base_dir) if e.raw_path else None,
-            'cov_optional': (cc.format_optional(pol)
-                             if e.cov_path and pol != 'applied' else None),
+            'cov_optional': cc.format_optional(pol) if write_pol else None,
             'columns': getattr(e, 'columns', None),
             'window_index': (getattr(spec, 'window_override', None) or {}).get(e.name),
             'embedded': label[e.name] if emb else None,
@@ -877,19 +880,28 @@ def _next_number(data):
     return (max(nums) + 1) if nums else 0
 
 
-def _optional_reload_notes(name, cov_path, raw_path):
-    """The one-time notes of spec 27 3.4 for a '#Cov:' block without '#CovOptional:'
-    (a file saved before the policy existed, or with the default): one per optional
-    term its producer applied, which this load now includes. A sidecar that cannot be
-    loaded gives none here (``compile`` reports it)."""
+def _probe_cov(cov_path, raw_path):
+    """The sidecar loaded with the default policy, or None when it cannot be (the
+    caller reports nothing; ``compile`` reports a load failure)."""
     import covariance_core as cc
-    if not os.path.isfile(cov_path):
-        return []
+    if not cov_path or not os.path.isfile(cov_path):
+        return None
     try:
-        cov = cc.load_covariance(cov_path, raw_path=raw_path)
+        return cc.load_covariance(cov_path, raw_path=raw_path)
     except Exception:                        # noqa: BLE001 -- compile notes the failure
-        return []
-    return cc.optional_reload_notes(cov, name)
+        return None
+
+
+def _entry_offers(e):
+    """Whether entry ``e``'s covariance offers optional terms: from its attached
+    object, else the entry's cached ``cov_offers_optional``, else one probe load of
+    ``cov_path`` (cached on the entry)."""
+    if getattr(e, 'cov', None) is not None:
+        return bool(getattr(e.cov, 'optional_offered', None))
+    if getattr(e, 'cov_offers_optional', None) is None:
+        got = _probe_cov(e.cov_path, e.raw_path)
+        e.cov_offers_optional = bool(got is not None and got.optional_offered)
+    return bool(e.cov_offers_optional)
 
 
 def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedded=None,
@@ -1029,7 +1041,13 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
                              fit_xmin=lo, fit_xmax=hi, limits=limits,
                              cov_optional=b.get('cov_optional') if cov_path else None)
         if cov_path and b.get('cov_optional') is None:
-            opt_notes.extend(_optional_reload_notes(name, cov_path, raw_path))
+            # no line: saved before the policy existed (a newer save writes 'applied'
+            # for a sidecar with optional terms), so 3.4's one-time note
+            import covariance_core as cc
+            got = _probe_cov(cov_path, raw_path)
+            e.cov_offers_optional = bool(got is not None and got.optional_offered)
+            if got is not None:
+                opt_notes.extend(cc.optional_reload_notes(got, name))
         e.columns = b.get('columns')
         if b.get('window_index') is not None:
             spec.window_override[name] = tuple(b['window_index'])

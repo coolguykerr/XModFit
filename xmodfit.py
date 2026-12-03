@@ -2201,8 +2201,9 @@ class XModFit(QWidget, FitLibraryGuiMixin):
             fit.set_x(x, **kw)
             fit.cov = cov
         if consume_notes:      # + an applied optional term left out, every fit (spec 27 3.2)
-            fit.pending_warnings = (list(self._cov_pending_notes.pop(data_key, [])) +
-                cc.optional_excluded_warnings(cov, os.path.basename(data_key.split('<>', 1)[-1])))
+            fit.pending_warnings = (
+                list(self._cov_pending_notes.pop(data_key, []))
+                + cc.optional_excluded_warnings(cov, os.path.basename(data_key.split('<>', 1)[-1])))
 
     def disconnect_fit_function(self):
         try:
@@ -5248,7 +5249,9 @@ class XModFit(QWidget, FitLibraryGuiMixin):
             out.append('Covariance Raw=%s' % raw)
         out.append('Covariance Mode=%s' % self.covariance_modes.get(data_key, 'model'))
         pol = self.covariance_optional.get(data_key, cov.optional_policy)
-        if pol != 'applied':                   # spec 27 3.3: default files stay identical
+        # spec 27 3.3: also 'applied' when the sidecar offers optional terms, so a missing
+        # line marks a pre-change save (3.4); other sidecars' files stay identical
+        if pol != 'applied' or cov.optional_offered:
             import covariance_core as cc
             out.append('Covariance Optional=%s' % cc.format_optional(pol))
         return out
