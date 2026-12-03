@@ -34,6 +34,7 @@ optional; edit the spec and recompile instead.
 
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import dataclass, field
 from typing import Optional, Dict, List, Tuple
@@ -471,6 +472,11 @@ class JointFitSpec:
                     if n in name_to_idx}
         if override:                        # honoured by JointFit._set_ranges
             jf._window_override = override
+            for n, (a, b) in override.items():
+                jf.warnings.append(
+                    "dataset %s: the fit window is fixed by index to points %d:%d (its x "
+                    "is unsorted or has duplicates); the Xrange and FitRange do not move "
+                    "it" % (n, a, b))
         # build-time entries (plain str, like the notes above): a _RunWarning would
         # be dropped by the next perform_fit, and these hold for every fit
         jf.warnings.extend(expr_notes)
@@ -614,21 +620,60 @@ def _file_curves(path):
     return d['x'], d['y'], d['yerr'], frame
 
 
-def _sync_locals(jf):
-    """Write each master parameter's value / vary / bounds / brute_step into its
-    endpoints' local Parameters (and the scalar attribute), as ``push_params`` already
-    does for values, so a rebuild from the models gives the same masters. A master
-    under an expression is not varied by lmfit; its endpoints are written fixed."""
+def _copy_value(v):
+    """A copy of one model attribute: lmfit ``Parameters`` deep-copied, dicts / lists /
+    sets copied level by level, everything else (arrays, tuples, numbers, caches held
+    as other objects) shared. Models write into dicts such as ``output_params`` but
+    replace, rather than modify, their arrays, so this keeps a copy independent
+    without duplicating heavy data (a PDB model's coordinate tuples, ...)."""
+    from lmfit import Parameters
+    if isinstance(v, Parameters):
+        return copy.deepcopy(v)
+    if isinstance(v, dict):
+        d = copy.copy(v)
+        for k in list(d.keys()):
+            d[k] = _copy_value(v[k])
+        return d
+    if isinstance(v, list):
+        return [_copy_value(i) for i in v]
+    if isinstance(v, set):
+        return set(v)
+    return v
+
+
+def _model_copy(model):
+    """A copy of a model instance that shares no mutable state ``dump_model``,
+    ``compile`` or a fit writes (``params``, ``__mpar__``, scalars, output dicts)."""
+    m = copy.copy(model)
+    for k, v in list(model.__dict__.items()):
+        m.__dict__[k] = _copy_value(v)
+    return m
+
+
+def _fitted_models(jf, notes):
+    """Copies of ``jf``'s models carrying the fitted values (``jf.result.params`` when
+    it matches the masters, else ``master_params``) and the masters' vary / min / max
+    / brute_step, local expressions cleared (as ``push_params`` does). A master under
+    an expression is not varied by lmfit; its endpoints are written fixed. ``jf`` and
+    its models are not changed."""
+    rp = getattr(getattr(jf, 'result', None), 'params', None)
+    if rp is not None and set(rp.keys()) != set(jf.master_params.keys()):
+        notes.append('the last fit result does not match the current master parameters; '
+                     'their starting values are stored instead')
+        rp = None
+    models = [_model_copy(o['func']) for o in jf.objectives]
     for mkey, targets in jf.param_map.items():
         p = jf.master_params[mkey]
+        value = rp[mkey].value if rp is not None else p.value
         for (idx, lkey) in targets:
-            func = jf.objectives[idx]["func"]
-            func.__dict__[lkey] = p.value
-            lp = func.params[lkey]
+            m = models[idx]
+            m.__dict__[lkey] = value
+            lp = m.params[lkey]
             if lp.expr:
                 lp.expr = None
-            lp.set(value=p.value, vary=bool(p.vary) and not p.expr,
-                   min=p.min, max=p.max, brute_step=p.brute_step)
+            lp.set(min=p.min, max=p.max)
+            lp.set(value=value, vary=bool(p.vary) and not p.expr, brute_step=p.brute_step)
+    return models
 
 
 def spec_from_jointfit(jf, sources=None, settings=None):
@@ -637,11 +682,13 @@ def spec_from_jointfit(jf, sources=None, settings=None):
 
     Returns ``(spec, settings, embedded, notes)``:
 
-    * ``spec`` -- one ``DatasetEntry`` per objective, holding the objective's model
-      instance. The local Parameters of those models are brought in line with the
-      master parameters (value, vary, min, max, brute_step; local expressions
-      cleared, as ``push_params`` does), because ``compile`` and ``jpar_text`` read
-      them; ``model.x`` is reset to the full data x. Nothing else on ``jf`` changes.
+    * ``spec`` -- one ``DatasetEntry`` per objective, holding a COPY of the
+      objective's model (``_model_copy``: params, ``__mpar__``, scalars and dicts
+      copied, arrays shared), so neither this call nor a fit of the compiled spec
+      moves ``jf``'s models. The copies carry the fitted values (``jf.result.params``,
+      else ``master_params``) with the masters' vary / min / max / brute_step, local
+      expressions cleared, because ``compile`` and ``jpar_text`` read the local
+      Parameters; ``model.x`` is the full data x. ``jf`` is not changed.
     * ``settings`` -- the ``settings`` passed, else a ``JointSettings`` from
       ``jf._fit_args`` (the last ``perform_fit``) and ``jf.rescale_errors``.
     * ``embedded`` -- ``{label: {...}}`` in the form ``joint_fit_io.spec_from_jpar``
@@ -662,7 +709,9 @@ def spec_from_jointfit(jf, sources=None, settings=None):
     legacy covariance (``legacy_y``: the fitted ``y`` is its corrected one) is reopened
     from the file pair when its sidecar reloads, and the data file need only reproduce
     ``x``. A file-backed entry whose name does not name its file is renamed
-    ``'<i><>' + path``. The window is ``x[imin]``, ``x[imax]``; when that does not give
+    ``'<i><>' + path``. A second dataset on a file an earlier entry already uses is
+    embedded under a unique name (``'<file> [<i>]'``), with a note, so that no two
+    entries share a ``#Dataset:`` label or an ``embedded`` key. The window is ``x[imin]``, ``x[imax]``; when that does not give
     the same indices back (unsorted or duplicate x), the indices go to
     ``spec.window_override``. A mask is stored as limits when ``limit_text`` rebuilds
     it exactly from the file, else embedded. A covariance whose ``source`` reloads
@@ -683,8 +732,9 @@ def spec_from_jointfit(jf, sources=None, settings=None):
     spec.covariance_mode = fa.get('covariance_mode') or jf.covariance_mode
     spec.rescale_errors = jf.rescale_errors
     spec.rescale_inflate_only = bool(jf.rescale_inflate_only)
-    _sync_locals(jf)
+    models = _fitted_models(jf, notes)
     taken = {o['name'] for o in jf.objectives}
+    used_files, used_labels = set(), set()
     entry_names = []
     for idx, o in enumerate(jf.objectives):
         name = o['name']
@@ -725,19 +775,38 @@ def spec_from_jointfit(jf, sources=None, settings=None):
         elif legacy:
             notes.append('%s: the corrected y of a legacy covariance is embedded (no '
                          'data file)' % name)
+        unique_from = None
+        if path is not None and os.path.normcase(path) in used_files:
+            unique_from = path          # one file, two entries: embed the later one
+            path = frame = None
 
         if path is not None:
             ename = (name if _norm_path(jio._path_part(name)) == path
                      else '%d<>%s' % (idx, path))
-            if ename != name and ename in taken:
-                ename = '%d<>%s' % (len(jf.objectives) + idx, path)
+            n = len(jf.objectives) + idx
+            while ename != name and ename in taken:
+                ename = '%d<>%s' % (n, path)
+                n += 1
             label = jio._path_part(ename)
+            used_files.add(os.path.normcase(path))
         else:
-            ename = label = name
+            ename = name
+            if unique_from is not None or ename in used_labels or (
+                    os.path.normcase(_norm_path(ename)) in used_files):
+                base = os.path.basename(unique_from or jio._path_part(name)) or name
+                ename, n = '%s [%d]' % (base, idx), 1
+                while ename in taken or ename in used_labels:
+                    ename = '%s [%d.%d]' % (base, idx, n)
+                    n += 1
+                notes.append('%s: %s; its data is embedded as %r' % (
+                    name, 'file %s is already used by another dataset' % unique_from
+                    if unique_from else 'its name is already a dataset label', ename))
+            label = ename
         taken.add(ename)
+        used_labels.add(label)
         entry_names.append(ename)
 
-        model = o['func']
+        model = models[idx]
         model.x = x
         e = spec.add_dataset(ename, model=model, cov_path=cov_path, raw_path=raw_path)
         e.model_class = type(model)

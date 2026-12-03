@@ -737,8 +737,11 @@ def test_io2b_new_file_old_parser():
     spec.datasets[0].columns = {'x': 'Col_0', 'y': 'Col_1', 'yerr': 'Col_2'}
     spec.datasets[1].embedded_cov = True
     spec.datasets[1].embedded_mask = True
+    spec.window_override = {spec.datasets[2].name: (3, 31)}
     st = jio.JointSettings(fit_range='0.1:2.0', cov_mode='data', rescale_errors='per_dataset')
     txt = jio.jpar_text(spec, st, base_dir=TMP)
+    check('IO2b #WindowIndex written for that dataset only',
+          txt.count('#WindowIndex=') == 1 and '#WindowIndex=3:31\n' in txt)
     old, new = parse_jpar_v0(txt), jio.parse_jpar(txt)
     known = ('path', 'category', 'func', 'xrange', 'fitrange', 'collimits', 'cov', 'raw',
              'fixed', 'sfit', 'mfit')
@@ -751,7 +754,8 @@ def test_io2b_new_file_old_parser():
     check('IO2b new parser reads the new lines', new['priors'] == {'D1_b': (0.5, 0.1)}
           and new['shared_exprs'] == {'d2_b': 'd1_b * 2'}
           and new['blocks'][0]['columns'] == spec.datasets[0].columns
-          and new['blocks'][1]['embedded_cov'] and new['blocks'][1]['embedded_mask'])
+          and new['blocks'][1]['embedded_cov'] and new['blocks'][1]['embedded_mask']
+          and [b['window_index'] for b in new['blocks']] == [None, None, (3, 31)])
 
 
 def test_io2c_crlf():                           # Review Focus 4
@@ -824,11 +828,31 @@ def cov_same(a, b):
                for s, t in zip(a.terms, b.terms))
 
 
+def expected_state(jf):
+    """master_state with the fitted values (``jf.result.params``) when jf was fitted:
+    the state a reopened fit must start from."""
+    st = master_state(jf)
+    rp = getattr(jf.result, 'params', None)
+    if rp is None:
+        return st
+    return {k: (rp[k].value,) + v[1:] for k, v in st.items()}
+
+
+def local_state(jf):
+    """Every objective model's local Parameters and scalar attributes."""
+    return [({k: (p.value, p.vary, p.min, p.max, p.expr) for k, p in o['func'].params.items()},
+             {k: o['func'].__dict__.get(k) for k in o['func'].params})
+            for o in jf.objectives]
+
+
 def same_fit(jf2, jf, tag):
     check(tag + ' param_map', jf2.param_map == jf.param_map,
           '%r != %r' % (jf2.param_map, jf.param_map))
-    check(tag + ' masters (value, vary, min, max, expr)', master_state(jf2) == master_state(jf),
-          '%r != %r' % (master_state(jf2), master_state(jf)))
+    check(tag + ' masters (value, vary, min, max, expr)',
+          master_state(jf2) == expected_state(jf),
+          '%r != %r' % (master_state(jf2), expected_state(jf)))
+    check(tag + ' no model shared with the source fit', not any(
+        o2['func'] is o['func'] for o2 in jf2.objectives for o in jf.objectives))
     check(tag + ' priors', jf2._priors == jf._priors)
     check(tag + ' masks', all(
         (o2['mask'] is None and o['mask'] is None)
@@ -858,8 +882,33 @@ def test_io4_reconstruct():                     # T-IO4
     jf.objectives[1]['mask'] = X > 0.3                     # mask-only limit
     fit(jf)
     before = (dict(jf.param_map), master_state(jf))
+    locals0 = local_state(jf)
+    ev0 = [np.array(v) for v in jf.evaluate()]
+    check('IO4 setup: the fitted locals differ from the start values',
+          locals0[0][0]['a'][0] != master_state(jf)['a'][0])
     spec, st, emb, notes = jfs.spec_from_jointfit(jf)
     check('IO4 the source fit is untouched', (jf.param_map, master_state(jf)) == before)
+    check('IO4 the source models are untouched (locals, scalars)', local_state(jf) == locals0)
+    check('IO4 the source models evaluate as before', all(
+        np.array_equal(a, b) for a, b in zip(jf.evaluate(), ev0)))
+    check('IO4 spec models are copies', all(
+        e.model is not o['func'] and e.model.params is not o['func'].params
+        and e.model.output_params is not o['func'].output_params
+        and e.model.output_params['scaler_parameters']
+        is not o['func'].output_params['scaler_parameters']
+        and e.model.x is o['x']                       # arrays are shared, not copied
+        for e, o in zip(spec.datasets, jf.objectives)))
+    rp = jf.result.params
+    check('IO4 spec model values are the fitted ones (result.params)', all(
+        spec.datasets[i].model.params[lk].value == rp[mk].value
+        and spec.datasets[i].model.__dict__[lk] == rp[mk].value
+        for mk, eps in jf.param_map.items() for (i, lk) in eps))
+    check('IO4 spec model vary/min/max from the masters', all(
+        (spec.datasets[i].model.params[lk].vary, spec.datasets[i].model.params[lk].min,
+         spec.datasets[i].model.params[lk].max)
+        == (bool(jf.master_params[mk].vary) and not jf.master_params[mk].expr,
+            jf.master_params[mk].min, jf.master_params[mk].max)
+        for mk, eps in jf.param_map.items() for (i, lk) in eps))
     check('IO4 nothing lost -> no notes', notes == [], repr(notes))
     check('IO4 entries named as the objectives, all embedded',
           [e.name for e in spec.datasets] == ['D0', 'D1', 'D2']
@@ -885,8 +934,13 @@ def test_io4_reconstruct():                     # T-IO4
         fit_method='leastsq', fit_iterations='1000', cov_mode='model'), repr(st))
     jf2 = spec.compile(data_from(emb), masks=None)
     same_fit(jf2, jf, 'IO4')
-    # through the .jpar text (what a library entry stores). Before any refit: the
-    # spec's entries hold jf's own model instances, which a fit of jf2 would move.
+    locals1 = local_state(jf)
+    fit(jf2, ranges=spec.fit_ranges())
+    check('IO4 refitting jf2 leaves jf\'s models unchanged', local_state(jf) == locals1)
+    # through the .jpar text (what a library entry stores), from a fresh reconstruction:
+    # compile hands the SPEC's model instances to jf2 (as for the GUI's specs), so the
+    # jf2 refit above moved `spec`'s models, though not jf's
+    spec, st, emb, notes = jfs.spec_from_jointfit(jf)
     txt = jio.jpar_text(spec, st)
     spec3, st3, data3, rep = jio.spec_from_jpar(txt, TMP, classes=CLASSES, embedded=emb)
     check('IO4 jpar route: all datasets, nothing skipped', len(spec3.datasets) == 3
@@ -1039,6 +1093,71 @@ def test_io4c_unsorted_x():                     # Review Focus 1
     check('IO4c compile reproduces imin/imax',
           [(o['imin'], o['imax']) for o in jf2.objectives] == want,
           repr([(o['imin'], o['imax']) for o in jf2.objectives]))
+    check('IO4c compile warns that the window is fixed by index', all(
+        any(nm in w and 'index' in w for w in jf2.warnings) for nm in ('R0', 'U2'))
+        and not any('S1' in w for w in jf2.warnings), repr(jf2.warnings))
+    # a .jpar alone keeps the index windows (#WindowIndex=)
+    txt = jio.jpar_text(spec, st)
+    check('IO4c #WindowIndex lines', txt.count('#WindowIndex=') == 2
+          and '#WindowIndex=5:30\n' in txt and '#WindowIndex=10:35\n' in txt)
+    spec3, _, data3, rep = jio.spec_from_jpar(txt, TMP, classes=CLASSES, embedded=emb)
+    check('IO4c jpar: window_override restored',
+          spec3.window_override == {'R0': (5, 30), 'U2': (10, 35)}, repr(spec3.window_override))
+    jf3 = spec3.compile(data3)
+    jf3._set_ranges(0.3, 1.8, ranges=spec3.fit_ranges())
+    check('IO4c jpar: imin/imax reproduced',
+          [(o['imin'], o['imax']) for o in jf3.objectives] == want)
+
+
+def test_io4e_same_file_twice():                # fix round 1, item 2
+    import joint_fit_spec as jfs
+    from Joint_Fit_Routines import JointFit
+    folder = tempfile.mkdtemp(prefix='io4e_', dir=TMP)
+    p = os.path.join(folder, 'F.txt')
+    rng = np.random.default_rng(13)
+    write_data(p, X, A_TRUE * X + B_TRUE + E * rng.standard_normal(len(X)), E * np.ones_like(X))
+    curves, _, _ = jdio.read_data_file(p)
+    d = next(iter(curves.values()))
+    jf = JointFit()
+    for i, m in enumerate((X > 0.3, X < 1.7)):
+        jf.add_dataset('%d<>%s' % (i, p), funcClass=Line, x=d['x'], y=d['y'], yerr=d['yerr'],
+                       mask=m)
+    jf.build_master_params(groups=[jf.share_all('a')])
+    for k in jf.master_params:
+        jf.master_params[k].vary = True
+    fit(jf)
+    spec, st, emb, notes = jfs.spec_from_jointfit(jf)
+    e0, e1 = spec.datasets
+    check('IO4e first keeps the file, second embedded under a unique name',
+          e0.name == '0<>' + p and not e0.embedded and e1.embedded
+          and e1.name not in (e0.name, p) and '<>' not in e1.name, repr(e1.name))
+    check('IO4e a note names both', any('1<>' in n and 'F.txt' in n for n in notes), repr(notes))
+    check('IO4e embedded entries do not overwrite each other',
+          sorted(emb) == sorted([p, e1.name])
+          and np.array_equal(emb[p]['mask'], X > 0.3)
+          and np.array_equal(emb[e1.name]['mask'], X < 1.7)
+          and np.array_equal(emb[e1.name]['y'], d['y']))
+    same_fit(spec.compile(data_from(emb, spec)), jf, 'IO4e')
+    txt = jio.jpar_text(spec, st, base_dir=folder)
+    emb2 = {jio._portable(k, folder) if os.path.isabs(k) else k: v for k, v in emb.items()}
+    spec2, _, data2, rep = jio.spec_from_jpar(txt, folder, classes=CLASSES, embedded=emb2)
+    check('IO4e jpar: both datasets, one group of two', len(spec2.datasets) == 2
+          and rep.skipped == [] and len(spec2.groups) == 1
+          and len(spec2.groups[0].endpoints) == 2, repr((rep, spec2.groups)))
+    same_fit(spec2.compile(data2), jf, 'IO4e jpar')
+    # the rename fallback is re-checked against every objective name (item 4)
+    jf = JointFit()
+    jf.add_dataset('A', funcClass=Line, x=d['x'], y=d['y'], yerr=d['yerr'])
+    for i in (0, 3):                 # p's GUI keys, incl. the first fallback (3<>p)
+        jf.add_dataset('%d<>%s' % (i, p), funcClass=Line, x=d['x'], y=d['y'] + 1 + i,
+                       yerr=d['yerr'])
+    jf.build_master_params(groups=[jf.share_all('a')])
+    spec, st, emb, notes = jfs.spec_from_jointfit(jf, sources={'A': p})
+    names = [e.name for e in spec.datasets]
+    check('IO4e rename fallback avoids every taken name',
+          len(set(names)) == 3 and names[0] == '4<>' + p and not spec.datasets[0].embedded
+          and spec.datasets[1].embedded and spec.datasets[2].embedded, repr(names))
+    same_fit(spec.compile(data_from(emb, spec)), jf, 'IO4e fallback')
 
 
 def test_io4d_remove_prunes_priors():           # carried ruling (Task 2 concern 4)
@@ -1079,7 +1198,7 @@ def main():
               test_io1d_same_basename, test_io1e_build_model, test_io2_old_files_load,
               test_io2d_moved_files, test_io2b_new_file_old_parser, test_io2c_crlf,
               test_io2e_reader_column_errors, test_io4_reconstruct, test_io4b_file_backed,
-              test_io4c_unsorted_x, test_io4d_remove_prunes_priors):
+              test_io4c_unsorted_x, test_io4d_remove_prunes_priors, test_io4e_same_file_twice):
         t()
     return finish()
 

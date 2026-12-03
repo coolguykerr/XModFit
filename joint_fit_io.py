@@ -54,7 +54,10 @@ Grammar
 WS3 additions (spec 24 3.2), all backward compatible in both directions:
     * ``#FitRange=`` is written with ``repr(float)`` (full precision); '%g' still reads.
     * per dataset, after ``#Raw:``: ``#Columns=x:<c>;y:<c>;yerr:<c|None>`` (the data
-      columns used; absent -> the reader's default), ``#Embedded: <label>``,
+      columns used; absent -> the reader's default), ``#WindowIndex=<imin>:<imax>``
+      (the fit window by point index, only for a dataset whose x is unsorted or has
+      duplicates, so ``#FitRange=`` cannot state it; -> ``spec.window_override``),
+      ``#Embedded: <label>``,
       ``#EmbeddedCov: <label>``, ``#EmbeddedMask: <label>`` (the dataset's data /
       full covariance / full-length mask live in a library entry's .npz). ``<label>``
       is the block's own ``#Dataset:`` string: the path as written (relative to the
@@ -229,7 +232,9 @@ def format_jpar(settings, blocks, shares, priors=None, shared_exprs=None):
         (blank => none). Unknown '#' lines are skipped by the parser, so old and
         new files load in either direction.
         WS3, optional per block: 'columns' ({'x','y','yerr'} names), and
-        'embedded' / 'embedded_cov' / 'embedded_mask' (the entry name, or falsy).
+        'embedded' / 'embedded_cov' / 'embedded_mask' (the entry name, or falsy),
+        and 'window_index' ((imin, imax) -> '#WindowIndex=<imin>:<imax>', the fit
+        window by point index, for x that is unsorted or has duplicates).
     shares   : list of dicts {'bare':bool,'name':str|None,
                               'endpoints':[(path, local_key), ...]}
     priors   : optional {master_key: (mu, sigma)} -> a '#Priors:' section
@@ -260,6 +265,8 @@ def format_jpar(settings, blocks, shares, priors=None, shared_exprs=None):
             out.append('#Raw: %s' % b['raw'])
         if b.get('columns'):
             out.append('#Columns=%s' % format_columns(b['columns']))
+        if b.get('window_index') is not None:
+            out.append('#WindowIndex=%d:%d' % tuple(int(v) for v in b['window_index']))
         for key, tag in (('embedded', '#Embedded: '), ('embedded_cov', '#EmbeddedCov: '),
                          ('embedded_mask', '#EmbeddedMask: ')):
             if b.get(key):
@@ -304,7 +311,8 @@ def parse_jpar(text):
 
     WS3: each block also has 'columns' (dict or None), 'embedded', 'embedded_cov',
     'embedded_mask' (bool) and 'embedded_name' (the label on those lines, or None;
-    written equal to the block's 'path', which is the .npz key);
+    written equal to the block's 'path', which is the .npz key), and 'window_index'
+    ((imin, imax) from '#WindowIndex=', or None);
     the result also has 'priors' {master: (mu, sigma)} and 'shared_exprs'
     {master: expr}. ``splitlines`` makes CRLF and LF files parse identically."""
     lines = text.splitlines()
@@ -351,12 +359,20 @@ def parse_jpar(text):
                    'xrange': '', 'fitrange': '', 'collimits': '',
                    'cov': None, 'raw': None,
                    'columns': None, 'embedded': False, 'embedded_cov': False,
-                   'embedded_mask': False, 'embedded_name': None,
+                   'embedded_mask': False, 'embedded_name': None, 'window_index': None,
                    'fixed': [], 'sfit': [], 'mfit': []}
             blocks.append(cur); section = None; in_shares = False; tail = None
             continue
         if line.startswith('#Columns='):
             if cur is not None: cur['columns'] = parse_columns(line.split('=', 1)[1])
+            continue
+        if line.startswith('#WindowIndex='):
+            if cur is not None:
+                a, _, b = line.split('=', 1)[1].partition(':')
+                try:
+                    cur['window_index'] = (int(a), int(b))
+                except ValueError:
+                    pass
             continue
         if line.startswith(('#EmbeddedCov:', '#EmbeddedMask:', '#Embedded:')):
             tag, _, nm = line.partition(':')
@@ -721,6 +737,7 @@ def jpar_text(spec, settings, base_dir=None, embedded_names=()):
             'cov': _portable(e.cov_path, base_dir) if e.cov_path else None,
             'raw': _portable(e.raw_path, base_dir) if e.raw_path else None,
             'columns': getattr(e, 'columns', None),
+            'window_index': (getattr(spec, 'window_override', None) or {}).get(e.name),
             'embedded': label[e.name] if emb else None,
             'embedded_cov': label[e.name] if getattr(e, 'embedded_cov', False) else None,
             'embedded_mask': label[e.name] if getattr(e, 'embedded_mask', False) else None,
@@ -915,6 +932,8 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
         e = spec.add_dataset(name, model=model, cov_path=cov_path, raw_path=raw_path,
                              fit_xmin=lo, fit_xmax=hi, limits=limits)
         e.columns = b.get('columns')
+        if b.get('window_index') is not None:
+            spec.window_override[name] = tuple(b['window_index'])
         e.embedded = bool(b.get('embedded'))
         e.embedded_cov = bool(b.get('embedded_cov'))
         e.embedded_mask = bool(b.get('embedded_mask'))
