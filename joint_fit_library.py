@@ -634,10 +634,19 @@ class FitLibrary:
         self._write_index()
 
     def _write_index(self):
+        """Rewrite ``index.json``. It is a cache: a failed write (read-only folder,
+        disk full) goes into ``problems`` and the library keeps working from the entry
+        files."""
         if self.path is None:
             return
-        _atomic_json(os.path.join(self.path, _INDEX),
-                     {'format': FORMAT, 'entries': [s.to_json() for s in self.list()]})
+        try:
+            _atomic_json(os.path.join(self.path, _INDEX),
+                         {'format': FORMAT, 'entries': [s.to_json() for s in self.list()]})
+        except OSError as e:
+            msg = ('index.json not written (%s: %s); it is rebuilt from the entries on '
+                   'the next open' % (type(e).__name__, e))
+            if msg not in self.problems:
+                self.problems.append(msg)
 
     def _write_entry(self, eid, jtext, doc, arrays):
         """``.npz``, ``.jpar``, ``.result.json`` (each atomic), then the summary; the
@@ -758,7 +767,9 @@ class FitLibrary:
     def list(self, kind=None):
         """Summaries in creation order, optionally only ``kind`` ('saved'/'autosaved')."""
         out = sorted(self._summaries.values(), key=_order)
-        return [dataclasses.replace(s) for s in out if kind is None or s.kind == kind]
+        return [dataclasses.replace(s, displays=list(s.displays), refs=list(s.refs),
+                                    stale=list(s.stale))
+                for s in out if kind is None or s.kind == kind]
 
     def remove(self, eid):
         """Delete the entry's three files (``result.json`` first, so an interrupted
@@ -800,9 +811,15 @@ class FitLibrary:
         os.makedirs(new, exist_ok=True)
         moved = [(s.id,) + _rebase(*self._load(s.id)[:2], self.path, new)
                  + (self._arrays(s.id),) for s in self.list()]
+        # a write that fails part-way leaves this library as it was: nothing is lost
+        old = self.path, self._mem, self._docs, self._summaries
         self.path, self._mem, self._docs, self._summaries = new, {}, {}, {}
-        for eid, jtext, doc, arrays in moved:
-            self._write_entry(eid, jtext, doc, arrays)
+        try:
+            for eid, jtext, doc, arrays in moved:
+                self._write_entry(eid, jtext, doc, arrays)
+        except BaseException:
+            self.path, self._mem, self._docs, self._summaries = old
+            raise
         self._write_index()
 
 
@@ -817,6 +834,52 @@ def _summary(rec):
         chisqr=res.get('chisqr'), redchi=res.get('redchi'), label=res.get('label'),
         parent=rec.parent, stale=[], portable=bool(rec.portable),
         reopenable=bool(rec.reopenable[0]))
+
+
+def _settings_as_run(jf, snap):
+    """The ``JointSettings`` of the last fit from the snapshot and ``jf._fit_args``
+    (what ``spec_from_jointfit`` records; used on the degraded store path)."""
+    import joint_fit_io as jio
+    fa = getattr(jf, '_fit_args', None) or {}
+
+    def num(v):
+        return '' if v is None else repr(float(v))
+    rescale = None
+    if getattr(jf, 'rescale_errors', None):
+        rescale = jf.rescale_errors + (' inflate_only' if jf.rescale_inflate_only else '')
+    return jio.JointSettings(
+        fit_range=('%s:%s' % (num(fa.get('xmin')), num(fa.get('xmax')))) if fa else '',
+        fit_method=str(snap.method or fa.get('fit_method') or ''),
+        fit_scale=str(snap.fit_scale or fa.get('fit_scale') or ''),
+        fit_iterations=('' if fa.get('maxiter') is None else str(int(fa['maxiter']))),
+        cov_mode=snap.cov_mode if snap.cov_in_use else None, rescale_errors=rescale)
+
+
+def _fallback_datasets(jf):
+    """``(spec-like, embedded)`` when ``spec_from_jointfit`` failed: a dataset whose
+    name names a file that holds its data is file-backed; every other one is embedded
+    (its full x, y, yerr kept in the entry), so the refs say where the data is."""
+    import types
+    import joint_data_io as jdio
+    import joint_fit_io as jio
+    entries, embedded = [], {}
+    for o in jf.objectives:
+        p = jio._path_part(o['name'])
+        fb = False
+        if os.path.isfile(p):
+            try:
+                fb = dataset_file_hash(p) == jdio.file_hash(o['x'], o['y'], o['yerr'])
+            except Exception:                    # noqa: BLE001 -- then embed it
+                fb = False
+        if fb:
+            name = '%d<>%s' % (len(entries), jio._norm(p))
+        else:
+            name = o['name']
+            embedded[name] = {'x': np.asarray(o['x'], float),
+                              'y': np.asarray(o['y'], float),
+                              'yerr': np.asarray(o['yerr'], float)}
+        entries.append(types.SimpleNamespace(name=name, embedded=not fb, columns=None))
+    return types.SimpleNamespace(datasets=entries), embedded
 
 
 def _build_entry(jf, name, notes, kind, parent, sources, base, eid, created):
@@ -835,8 +898,8 @@ def _build_entry(jf, name, notes, kind, parent, sources, base, eid, created):
         lossy = [n for n in sp_notes if not any(k in n for k in _KEPT)]
         reopenable = (not lossy, '; '.join(sp_notes))
     except Exception as e:                       # noqa: BLE001 -- degrade, report
-        spec, embedded = None, {}
-        settings = jio.JointSettings()
+        spec, embedded = _fallback_datasets(jf)
+        settings = _settings_as_run(jf, snap)
         jtext = jio._MAGIC + '\n'
         reopenable = (False, 'the fit could not be written as a .jpar (%s: %s)'
                       % (type(e).__name__, e))
@@ -846,10 +909,10 @@ def _build_entry(jf, name, notes, kind, parent, sources, base, eid, created):
     short = jfst.short_names([o['name'] for o in jf.objectives])
     refs, items = [], []
     for idx, o in enumerate(jf.objectives):
-        e = spec.datasets[idx] if spec is not None else None
-        emb = bool(e.embedded) if e is not None else False
+        e = spec.datasets[idx]
+        emb = bool(e.embedded)
         path = None
-        if e is not None and not emb:
+        if not emb:
             absp = jio._path_part(e.name)
             path = jio._portable(absp, base)
             paths.append(path)
@@ -864,12 +927,9 @@ def _build_entry(jf, name, notes, kind, parent, sources, base, eid, created):
                  for k, v in (sd.model_files or {}).items()}
         paths.extend(v for v in files.values() if _pathlike(v))
         refs.append(DatasetRef(path=path, embedded=emb, file_hash=fh,
-                               columns=(dict(e.columns) if e is not None and e.columns
-                                        else None),
+                               columns=dict(e.columns) if e.columns else None,
                                model_class=sd.model_class, model_files=files,
                                display=short[o['name']]))
-        if e is None:
-            continue
         old = e.name if emb else jio._path_part(e.name)
         if old not in embedded:
             continue

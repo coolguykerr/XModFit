@@ -1738,6 +1738,92 @@ def test_a1b_cap():
     check('A1b default cap is 50', jlib.FitLibrary(None).autosave_cap == 50)
 
 
+def test_l2e_failures_degrade():               # Task 6 fix round 1
+    import joint_fit_library as jlib
+    import joint_fit_spec as jfspec
+    base = _lfolder('L2e')
+    # 1. save_as that fails part-way keeps the in-memory library whole
+    jf = make_jf(2); fit(jf)
+    mem = jlib.FitLibrary(None)
+    ids = [mem.add(jf, 'one'), mem.add(jf, 'two')]
+    real_npz, calls = jlib.write_npz, []
+
+    def flaky(path, arrays):
+        calls.append(path)
+        if len(calls) == 2:
+            raise OSError(28, 'No space left on device')
+        return real_npz(path, arrays)
+    jlib.write_npz = flaky
+    try:
+        mem.save_as(os.path.join(base, 'full.jfits'))
+        raised = False
+    except OSError:
+        raised = True
+    finally:
+        jlib.write_npz = real_npz
+    check('L2e failed save_as raises', raised)
+    check('L2e failed save_as keeps the library in memory', mem.path is None
+          and [s.id for s in mem.list()] == ids)
+    ok = all(jlib.snapshots_equal(mem.snapshot(i), jf.last_snapshot)[0] for i in ids)
+    check('L2e every entry still readable after the failure', ok
+          and [mem.get(i).name for i in ids] == ['one', 'two'])
+    good = os.path.join(base, 'good.jfits')
+    mem.save_as(good)
+    check('L2e retried save_as succeeds', mem.path == os.path.normpath(good)
+          and [s.id for s in jlib.FitLibrary(good).list()] == ids)
+    # 2. a read-only folder: the index cannot be rewritten, the library still opens
+    os.remove(os.path.join(good, 'index.json'))
+    real_replace = os.replace
+
+    def denied(*a, **k):
+        raise PermissionError(13, 'Access is denied')
+    os.replace = denied
+    try:
+        ro, err = jlib.FitLibrary(good), ''
+    except Exception as e:                      # noqa: BLE001
+        ro, err = None, '%s: %s' % (type(e).__name__, e)
+    finally:
+        os.replace = real_replace
+    check('L2e read-only folder opens', ro is not None, err)
+    if ro is not None:
+        check('L2e entries listed from the entry files', [s.id for s in ro.list()] == ids)
+        check('L2e index failure reported in problems',
+              any('index.json not written' in p for p in ro.problems), repr(ro.problems))
+        check('L2e entries readable', ro.get(ids[0]).name == 'one')
+    # 3. the degraded store path records the settings run and where the data is
+    data = _lfolder(os.path.join('L2e', 'data'))
+    jff, paths = files_jf(2, folder=data); fit(jff)
+    lib = jlib.FitLibrary(os.path.join(base, 'deg.jfits'))
+    real_sfj = jfspec.spec_from_jointfit
+
+    def broken(*a, **k):
+        raise RuntimeError('a future JointFit feature')
+    jfspec.spec_from_jointfit = broken
+    try:
+        i_f, i_m = lib.add(jff, 'files'), lib.add(jf, 'arrays')
+    finally:
+        jfspec.spec_from_jointfit = real_sfj
+    rf, rm = lib.get(i_f), lib.get(i_m)
+    check('L2e degraded entry not reopenable, with the reason',
+          rf.reopenable[0] is False and 'RuntimeError' in rf.reopenable[1], repr(rf.reopenable))
+    want = real_sfj(jff)[1]          # what the normal path records for this fit
+    check('L2e degraded settings are the ones run', rf.settings == want, repr(rf.settings))
+    check('L2e degraded file-backed refs keep their paths',
+          [(d.path, d.embedded) for d in rf.datasets]
+          == [('../data/D0.txt', False), ('../data/D1.txt', False)],
+          repr([(d.path, d.embedded) for d in rf.datasets]))
+    check('L2e degraded array refs are embedded, data kept',
+          all(d.embedded and d.path is None for d in rm.datasets)
+          and np.array_equal(lib.embedded(i_m)['D0']['y'], jf.objectives[0]['y']))
+    # 4. list() hands out copies
+    s = lib.list()
+    s[0].stale.append('x'); s[0].displays.append('y'); s[0].refs.append(('z', 'h'))
+    t = lib.list()[0]
+    check('L2e list() returns copies of its lists', t.stale == [] and len(t.displays) == 2
+          and len(t.refs) == 2, repr(t))
+
+
+
 # ---------------------------------------------------------------------- E --
 def test_e1_embedded():                        # T-E1
     import joint_fit_library as jlib
@@ -1819,7 +1905,8 @@ def main():
               test_k1_names_ignored, test_k1b_refusals_kept, test_s0_cases_meaningful,
               test_s1_roundtrip, test_s2_renderers_identical, test_l2_store_reopen_library,
               test_l2b_half_written, test_l2c_update_remove_promote_export,
-              test_l2d_other_drive, test_a1b_cap, test_e1_embedded):
+              test_l2d_other_drive, test_a1b_cap, test_e1_embedded,
+              test_l2e_failures_degrade):
         t()
     return finish()
 
