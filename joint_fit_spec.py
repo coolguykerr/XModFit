@@ -34,6 +34,7 @@ optional; edit the spec and recompile instead.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Optional, Dict, List, Tuple
 
@@ -41,6 +42,12 @@ import numpy as np
 
 from Joint_Fit_Routines import JointFit, _Downgrade
 import covariance_core as cc
+
+# per-dataset master keys (JointFit._master_key): 'd{i}_<key>' / '__d{i}_<m>_<p>_<n>'
+_DKEY = re.compile(r'^(__)?d(\d+)_(?=.)')
+# the same prefix at the start of an identifier inside an expression
+_DREF = re.compile(r'(?<![A-Za-z0-9_.])(__)?d(\d+)_(?=[A-Za-z0-9_])')
+_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 
 
 # --------------------------------------------------------------------------- #
@@ -170,6 +177,13 @@ class JointFitSpec:
         # '#Priors:' / '#SharedExpr:' sections (WS3).
         self.priors: Dict[str, Tuple[float, float]] = {}
         self.shared_exprs: Dict[str, str] = {}
+        # index windows {dataset_name: (imin, imax)} for datasets whose x window cannot
+        # be stated as x values (unsorted or duplicate x; spec_from_jointfit); compile
+        # hands them to the JointFit as ``_window_override``
+        self.window_override: Dict[str, Tuple[int, int]] = {}
+        # build-time notes about edits to the spec (e.g. priors dropped by
+        # remove_dataset); compile copies them into jf.warnings, like covariance_notes
+        self.notes: List[str] = []
 
     # ---- dataset selection / add / remove --------------------------------- #
     def add_dataset(self, name, model_class=None, model=None,
@@ -203,11 +217,66 @@ class JointFitSpec:
 
         A share-group that drops below 2 members is deleted (a "shared" param
         with one endpoint is just a per-dataset param, so it falls back to the
-        default per-dataset treatment automatically at compile time)."""
+        default per-dataset treatment automatically at compile time).
+
+        ``priors`` and ``shared_exprs`` are keyed by master keys, and per-dataset
+        master keys carry the dataset's POSITION (``d{i}_`` / ``__d{i}_``). So a prior
+        or expression on the removed dataset's keys, or an expression that names one,
+        is dropped; the keys of later datasets are renumbered (``d{j}_`` ->
+        ``d{j-1}_``, in keys and in expression text) so they keep their dataset; and a
+        prior or expression on the explicit ``name`` of a group that is deleted here is
+        dropped. What was dropped goes to ``self.notes``. An UNNAMED group's master key
+        (``a`` / ``g{gid}_a``) is derived at compile time from the group order, so it
+        is left alone."""
+        pos = next((i for i, e in enumerate(self.datasets) if e.name == name), None)
         self.datasets = [e for e in self.datasets if e.name != name]
+        self.window_override.pop(name, None)
         for g in self.groups:
             g.prune_dataset(name)
+        lost_groups = {g.name for g in self.groups if g.n_members < 2 and g.name}
         self.groups = [g for g in self.groups if g.n_members >= 2]
+        if pos is not None:
+            self._drop_dataset_keys(name, pos, lost_groups)
+
+    def _drop_dataset_keys(self, name, pos, lost_groups):
+        """Drop / renumber the priors and shared expressions of a dataset removed from
+        position ``pos`` (see ``remove_dataset``)."""
+        def owner(key):
+            m = _DKEY.match(key)
+            return int(m.group(2)) if m else None
+
+        def gone(key):
+            return owner(key) == pos or key in lost_groups
+
+        def renum_key(key):
+            m = _DKEY.match(key)
+            if m and int(m.group(2)) > pos:
+                return '%sd%d_%s' % (m.group(1) or '', int(m.group(2)) - 1, key[m.end():])
+            return key
+
+        def renum_expr(expr):
+            return _DREF.sub(lambda m: '%sd%d_' % (m.group(1) or '', int(m.group(2)) - 1)
+                             if int(m.group(2)) > pos else m.group(0), str(expr))
+
+        dropped = []
+        priors = {}
+        for k, v in (self.priors or {}).items():
+            if gone(k):
+                dropped.append('prior on %r' % (k,))
+            else:
+                priors[renum_key(k)] = v
+        exprs = {}
+        for k, ex in (self.shared_exprs or {}).items():
+            refs = {r for r in _NAME.findall(str(ex)) if gone(r)}
+            if gone(k) or refs:
+                dropped.append('expression on %r (%s)' % (k, ex))
+            else:
+                exprs[renum_key(k)] = renum_expr(ex)
+        self.priors, self.shared_exprs = priors, exprs
+        if dropped:
+            self.notes.append('dataset %s removed: dropped %s, which referred to its '
+                              'parameters or to a share group it ended'
+                              % (name, ', '.join(dropped)))
 
     def inherit_covariances(self, attached, modes=None):
         """Pre-fill each entry without an explicit covariance from the host's
@@ -324,7 +393,9 @@ class JointFitSpec:
         min/max/vary raises ``ShareMismatchError`` unless it is 'first'.
         ``masks`` None -> each entry's own ``mask`` (when it has one). ``priors`` and
         ``shared_exprs`` are applied after ``build_master_params``; a key that is not
-        a master parameter is dropped with a warning.
+        a master parameter is dropped with a warning. ``window_override`` becomes the
+        JointFit's ``_window_override`` (index windows, taken as they are by
+        ``_set_ranges``); ``notes`` are copied into ``jf.warnings``.
         """
         if len(self.datasets) < 2:
             raise ValueError("a joint fit needs at least 2 datasets")
@@ -395,6 +466,11 @@ class JointFitSpec:
             jf.warnings.append("dataset %s has %d curves; only the first (%s) "
                                "enters the joint fit" % (nm, n, ck))
         jf.warnings.extend(self.covariance_notes)
+        jf.warnings.extend(self.notes)
+        override = {n: (int(a), int(b)) for n, (a, b) in (self.window_override or {}).items()
+                    if n in name_to_idx}
+        if override:                        # honoured by JointFit._set_ranges
+            jf._window_override = override
         # build-time entries (plain str, like the notes above): a _RunWarning would
         # be dropped by the next perform_fit, and these hold for every fit
         jf.warnings.extend(expr_notes)
@@ -476,3 +552,270 @@ def _primary_curve(dataset):
             np.asarray(d["y"], dtype=float),
             np.asarray(d["yerr"], dtype=float),
             len(keys))
+
+
+# --------------------------------------------------------------------------- #
+#  a spec from a live JointFit (script-built fits; WS3 spec 24 3.1)
+# --------------------------------------------------------------------------- #
+def _arrays_equal(a, b):
+    if a is None or b is None:
+        return a is None and b is None
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    return a.shape == b.shape and np.array_equal(a, b)
+
+
+def _cov_equal(a, b):
+    """Same arrays and terms, exactly (a reloaded sidecar vs the attached object)."""
+    if not (_arrays_equal(a.x, b.x) and _arrays_equal(a.sigma_meas, b.sigma_meas)
+            and _arrays_equal(a.y, b.y) and _arrays_equal(a.replaces_y, b.replaces_y)
+            and len(a.terms) == len(b.terms)):
+        return False
+    return all(s.name == t.name and s.kind == t.kind and s.scope == t.scope
+               and _arrays_equal(s.cov, t.cov) and _arrays_equal(s.weights, t.weights)
+               and (s.labels or None) == (t.labels or None)
+               for s, t in zip(a.terms, b.terms))
+
+
+def _norm_path(path):
+    import os
+    return os.path.normpath(os.path.abspath(path))
+
+
+def _cov_file(cov, data_path):
+    """``(cov_path, raw_path, None)`` when ``cov`` reloads, equal, from its ``source``
+    file (a ``*_c_factors.txt`` takes ``cov.data_file``, else the dataset's own file,
+    as raw); else ``(None, None, reason)``, the reason None for an in-memory one."""
+    import os
+    src = getattr(cov, 'source', '') or ''
+    if not src or src.startswith('<'):
+        return None, None, None
+    if not os.path.isfile(src):
+        return None, None, 'covariance file %s not found' % src
+    raw = None
+    if src.lower().endswith('_c_factors.txt'):
+        raw = cov.data_file or data_path
+    try:
+        got = cc.load_covariance(src, raw_path=raw)
+    except (cc.CovarianceError, OSError) as ex:
+        return None, None, 'covariance file %s could not be loaded (%s)' % (src, ex)
+    if not _cov_equal(got, cov):
+        return None, None, 'covariance file %s no longer holds the attached covariance' % src
+    return src, raw, None
+
+
+def _file_curves(path):
+    """``(x, y, yerr, frame)`` of ``path``'s first curve, or None when unreadable."""
+    import joint_data_io as jdio
+    try:
+        curves, frame, _meta = jdio.read_data_file(path)
+    except (OSError, ValueError, KeyError):
+        return None
+    d = next(iter(curves.values()))
+    return d['x'], d['y'], d['yerr'], frame
+
+
+def _sync_locals(jf):
+    """Write each master parameter's value / vary / bounds / brute_step into its
+    endpoints' local Parameters (and the scalar attribute), as ``push_params`` already
+    does for values, so a rebuild from the models gives the same masters. A master
+    under an expression is not varied by lmfit; its endpoints are written fixed."""
+    for mkey, targets in jf.param_map.items():
+        p = jf.master_params[mkey]
+        for (idx, lkey) in targets:
+            func = jf.objectives[idx]["func"]
+            func.__dict__[lkey] = p.value
+            lp = func.params[lkey]
+            if lp.expr:
+                lp.expr = None
+            lp.set(value=p.value, vary=bool(p.vary) and not p.expr,
+                   min=p.min, max=p.max, brute_step=p.brute_step)
+
+
+def spec_from_jointfit(jf, sources=None, settings=None):
+    """Reconstruct a ``JointFitSpec`` from a live ``JointFit`` (one a script built
+    without a spec), so that it can be saved and reopened.
+
+    Returns ``(spec, settings, embedded, notes)``:
+
+    * ``spec`` -- one ``DatasetEntry`` per objective, holding the objective's model
+      instance. The local Parameters of those models are brought in line with the
+      master parameters (value, vary, min, max, brute_step; local expressions
+      cleared, as ``push_params`` does), because ``compile`` and ``jpar_text`` read
+      them; ``model.x`` is reset to the full data x. Nothing else on ``jf`` changes.
+    * ``settings`` -- the ``settings`` passed, else a ``JointSettings`` from
+      ``jf._fit_args`` (the last ``perform_fit``) and ``jf.rescale_errors``.
+    * ``embedded`` -- ``{label: {...}}`` in the form ``joint_fit_io.spec_from_jpar``
+      takes: ``'x'``, ``'y'``, ``'yerr'`` for a dataset with no file (label = its entry
+      name), ``'cov'`` (the ``DatasetCovariance``) and ``'mask'`` (full length)
+      where those are embedded. A file-backed entry's label is the path part of its
+      name, i.e. the ``#Dataset:`` text ``jpar_text`` writes with ``base_dir=None``;
+      re-key it with ``joint_fit_io._portable(path, base_dir)`` for another base.
+      Embedded covariances and masks are also set on the entries (``e.cov``,
+      ``e.mask``), so ``spec.compile`` needs only the data.
+    * ``notes`` -- what could not be kept as it was (a file that no longer holds
+      the data, a stale limit text, an index window, ...).
+
+    ``sources`` is ``{objective name: path}`` or ``{name: (path, limit_text)}``.
+    The data source is ``sources[name]``, else the path part of the name (a GUI
+    ``'<n><>'`` prefix stripped), accepted only when ``read_data_file`` reproduces the
+    objective's ``x``, ``y`` and ``yerr`` exactly; otherwise the data is embedded. A
+    legacy covariance (``legacy_y``: the fitted ``y`` is its corrected one) is reopened
+    from the file pair when its sidecar reloads, and the data file need only reproduce
+    ``x``. A file-backed entry whose name does not name its file is renamed
+    ``'<i><>' + path``. The window is ``x[imin]``, ``x[imax]``; when that does not give
+    the same indices back (unsorted or duplicate x), the indices go to
+    ``spec.window_override``. A mask is stored as limits when ``limit_text`` rebuilds
+    it exactly from the file, else embedded. A covariance whose ``source`` reloads
+    equal becomes ``cov_path`` (with ``raw_path`` for ``*_c_factors.txt``), else it
+    is embedded. Every master key with more than one endpoint becomes a
+    ``ShareGroup`` named by that key. Priors and master-level expressions are copied."""
+    import contextlib
+    import io
+    import os
+    import joint_data_io as jdio
+    import joint_fit_io as jio
+    from Fit_Routines import _window_indices
+
+    sources = dict(sources or {})
+    notes, embedded = [], {}
+    fa = jf._fit_args or {}
+    spec = JointFitSpec()
+    spec.covariance_mode = fa.get('covariance_mode') or jf.covariance_mode
+    spec.rescale_errors = jf.rescale_errors
+    spec.rescale_inflate_only = bool(jf.rescale_inflate_only)
+    _sync_locals(jf)
+    taken = {o['name'] for o in jf.objectives}
+    entry_names = []
+    for idx, o in enumerate(jf.objectives):
+        name = o['name']
+        x = np.asarray(o['x'], float)
+        y, yerr = np.asarray(o['y'], float), np.asarray(o['yerr'], float)
+        cov, mask = o.get('cov'), o.get('mask')
+        legacy = bool(o.get('legacy_y'))
+        src, limit_text = sources.get(name), None
+        if isinstance(src, (tuple, list)):
+            src, limit_text = (tuple(src) + (None,))[:2]
+        cand = src if src is not None else jio._path_part(name)
+        path = _norm_path(cand) if cand and os.path.isfile(cand) else None
+        if src is not None and path is None:
+            notes.append('%s: source %s is not a file; its data is embedded' % (name, src))
+
+        cov_path = raw_path = None
+        if cov is not None:
+            cov_path, raw_path, why = _cov_file(cov, path)
+            if why:
+                notes.append('%s: %s; the covariance is embedded' % (name, why))
+        frame = None
+        if path is not None:
+            got = _file_curves(path)
+            if legacy:
+                ok = got is not None and cov_path is not None and _arrays_equal(got[0], x)
+            else:
+                ok = (got is not None and _arrays_equal(got[0], x)
+                      and _arrays_equal(got[1], y) and _arrays_equal(got[2], yerr))
+            if ok:
+                frame = got[3]
+            else:
+                if src is not None or legacy:
+                    notes.append('%s: %s does not reproduce the fitted data%s; its data '
+                                 'is embedded' % (name, os.path.basename(path),
+                                                  ' (a legacy covariance needs its sidecar)'
+                                                  if legacy and cov_path is None else ''))
+                path = None
+        elif legacy:
+            notes.append('%s: the corrected y of a legacy covariance is embedded (no '
+                         'data file)' % name)
+
+        if path is not None:
+            ename = (name if _norm_path(jio._path_part(name)) == path
+                     else '%d<>%s' % (idx, path))
+            if ename != name and ename in taken:
+                ename = '%d<>%s' % (len(jf.objectives) + idx, path)
+            label = jio._path_part(ename)
+        else:
+            ename = label = name
+        taken.add(ename)
+        entry_names.append(ename)
+
+        model = o['func']
+        model.x = x
+        e = spec.add_dataset(ename, model=model, cov_path=cov_path, raw_path=raw_path)
+        e.model_class = type(model)
+        imin, imax = int(o['imin']), int(o['imax'])
+        e.fit_xmin, e.fit_xmax = float(x[imin]), float(x[imax])
+        with contextlib.redirect_stdout(io.StringIO()):     # it prints when clamped
+            back = _window_indices(x, x[imin], x[imax])
+        if tuple(int(v) for v in back) != (imin, imax):
+            spec.window_override[ename] = (imin, imax)
+            notes.append('%s: x is not sorted or has duplicates, so the window %r:%r '
+                         'does not give points %d:%d back; the window is kept by index'
+                         % (name, e.fit_xmin, e.fit_xmax, imin, imax))
+        emb = {}
+        if path is None:
+            e.embedded = True
+            emb.update(x=x, y=y, yerr=yerr)
+        if cov is not None and cov_path is None:
+            e.embedded_cov = True
+            e.cov = cov
+            emb['cov'] = cov
+        if mask is not None:
+            mask = np.asarray(mask, bool)
+            limits = jio.parse_column_limits(limit_text) if limit_text else {}
+            rebuilt = jdio.column_mask(frame, limits) if (limits and frame is not None) \
+                else None
+            if rebuilt is not None and np.array_equal(np.asarray(rebuilt, bool), mask):
+                e.limits = limits
+                e.mask = np.asarray(rebuilt, bool)
+            else:
+                if limit_text:
+                    notes.append('%s: limit text %r does not rebuild the fit mask; the '
+                                 'mask is embedded' % (name, limit_text))
+                e.embedded_mask = True
+                e.mask = mask.copy()
+                emb['mask'] = e.mask
+        elif limit_text:
+            notes.append('%s: limit text %r ignored, the fit has no mask'
+                         % (name, limit_text))
+        if emb:
+            embedded[label] = emb
+
+    for mkey, eps in jf.param_map.items():
+        if len(eps) > 1:
+            # bare <=> the master key is the local key (JointFit._group_master_key)
+            spec.groups.append(ShareGroup(
+                endpoints=[(entry_names[i], lk) for (i, lk) in eps],
+                bare=all(mkey == lk for (_, lk) in eps), name=mkey))
+        elif eps:
+            i, lk = eps[0]
+            own = '__d%d_%s' % (i, lk[2:]) if lk.startswith('__') else 'd%d_%s' % (i, lk)
+            if mkey != own:
+                notes.append('%s: master %r has one endpoint (%s); a reopened fit names '
+                             'it %r' % (jf.objectives[i]['name'], mkey, lk, own))
+    spec.priors = dict(jf._priors)
+    spec.shared_exprs = {k: p.expr for k, p in jf.master_params.items() if p.expr}
+
+    extra = sorted(k for k, v in (fa.get('fit_kws') or {}).items()
+                   if not (k == 'x_scale' and v == 'jac'))
+    if extra:
+        notes.append('fit keywords %s are not recorded' % ', '.join(extra))
+    if settings is None:
+        rescale = None
+        if jf.rescale_errors:
+            rescale = jf.rescale_errors + (' inflate_only' if jf.rescale_inflate_only
+                                           else '')
+        has_cov = any(o.get('cov') is not None for o in jf.objectives)
+        cov_mode = spec.covariance_mode if has_cov else None
+
+        def num(v):
+            return '' if v is None else repr(float(v))
+        if fa:
+            settings = jio.JointSettings(
+                fit_range='%s:%s' % (num(fa.get('xmin')), num(fa.get('xmax'))),
+                fit_method=str(fa.get('fit_method') or ''),
+                fit_scale=str(fa.get('fit_scale') or ''),
+                fit_iterations=('' if fa.get('maxiter') is None
+                                else str(int(fa['maxiter']))),
+                cov_mode=cov_mode, rescale_errors=rescale)
+        else:
+            settings = jio.JointSettings(cov_mode=cov_mode, rescale_errors=rescale)
+    return spec, settings, embedded, notes

@@ -5,6 +5,9 @@ Section IO-a (Task 1): joint_data_io, the Qt-free data-file reader.
 Section IO-b (Task 2): joint_fit_io GUI-independent .jpar writing and reading
 (jpar_text, spec_from_jpar, build_model, the new grammar lines, old-file and
 old-parser compatibility, CRLF).
+Section IO-c (Task 3): joint_fit_spec.spec_from_jointfit for script-built fits
+(embedded / file-backed / sources / legacy covariance, index windows for unsorted x),
+and remove_dataset pruning priors and shared expressions.
 
 Later tasks add test functions and list them in main().
 
@@ -789,13 +792,294 @@ def test_io2e_reader_column_errors():
               'nosuch' in msg and os.path.basename(p) in msg)
 
 
+# -------------------------------------------------------------------- IO-c --
+def data_from(emb, spec=None):
+    """The ``data`` dict compile needs: embedded datasets from ``emb`` (keyed by entry
+    name), and, when ``spec`` is given, file-backed entries read from their files."""
+    out = {}
+    for k, v in emb.items():
+        if 'x' in v:
+            out[k] = {'embedded': {'x': v['x'], 'y': v['y'], 'yerr': v['yerr']}}
+    for e in (spec.datasets if spec is not None else ()):
+        if not e.embedded:
+            curves, _, _ = jdio.read_data_file(abspath_of(e.name), columns=e.columns)
+            out[e.name] = curves
+    return out
+
+
+def cov_same(a, b):
+    """Two DatasetCovariance objects carry the same arrays and terms (exact)."""
+    if a is None or b is None:
+        return a is b
+
+    def eq(u, v):
+        if u is None or v is None:
+            return u is None and v is None
+        return np.array_equal(np.asarray(u, float), np.asarray(v, float))
+    if not (eq(a.x, b.x) and eq(a.sigma_meas, b.sigma_meas) and eq(a.y, b.y)
+            and eq(a.replaces_y, b.replaces_y) and len(a.terms) == len(b.terms)):
+        return False
+    return all(s.name == t.name and s.kind == t.kind and s.scope == t.scope
+               and eq(s.cov, t.cov) and eq(s.weights, t.weights) and s.labels == t.labels
+               for s, t in zip(a.terms, b.terms))
+
+
+def same_fit(jf2, jf, tag):
+    check(tag + ' param_map', jf2.param_map == jf.param_map,
+          '%r != %r' % (jf2.param_map, jf.param_map))
+    check(tag + ' masters (value, vary, min, max, expr)', master_state(jf2) == master_state(jf),
+          '%r != %r' % (master_state(jf2), master_state(jf)))
+    check(tag + ' priors', jf2._priors == jf._priors)
+    check(tag + ' masks', all(
+        (o2['mask'] is None and o['mask'] is None)
+        or (o2['mask'] is not None and o['mask'] is not None
+            and np.array_equal(o2['mask'], o['mask']))
+        for o2, o in zip(jf2.objectives, jf.objectives)))
+    check(tag + ' covariances', all(cov_same(o2['cov'], o['cov'])
+                                    for o2, o in zip(jf2.objectives, jf.objectives)))
+    check(tag + ' data', all(np.array_equal(o2[k], o[k]) for o2, o in zip(jf2.objectives,
+                                                                          jf.objectives)
+                             for k in ('x', 'y', 'yerr'))
+          and [o['legacy_y'] for o in jf2.objectives] == [o['legacy_y'] for o in jf.objectives])
+
+
+def test_io4_reconstruct():                     # T-IO4
+    import joint_fit_spec as jfs
+    jf = make_jf(3, cov=private_cov, share='a')            # in-memory, no files
+    jf.objectives[2]['cov'] = None
+    jf.build_master_params(groups=[jf.share_all('a'),
+                                   jf.share_endpoints([(0, 'b'), (1, 'b')])])
+    check('IO4 setup: bare group a, subset group g1_b, per-dataset d2_b',
+          set(jf.param_map) == {'a', 'g1_b', 'd2_b'})
+    jf.master_params['a'].vary = True                      # g1_b stays fixed
+    jf.master_params['g1_b'].set(min=-5.0, max=5.0)        # carried by the master only
+    jf.set_shared_expr('d2_b', 'a - 2.5')
+    jf.set_priors({'a': (3.0, 0.1)})
+    jf.objectives[1]['mask'] = X > 0.3                     # mask-only limit
+    fit(jf)
+    before = (dict(jf.param_map), master_state(jf))
+    spec, st, emb, notes = jfs.spec_from_jointfit(jf)
+    check('IO4 the source fit is untouched', (jf.param_map, master_state(jf)) == before)
+    check('IO4 nothing lost -> no notes', notes == [], repr(notes))
+    check('IO4 entries named as the objectives, all embedded',
+          [e.name for e in spec.datasets] == ['D0', 'D1', 'D2']
+          and all(e.embedded and e.cov_path is None for e in spec.datasets))
+    check('IO4 embedded cov / mask flags',
+          [(e.embedded_cov, e.embedded_mask) for e in spec.datasets]
+          == [(True, False), (True, True), (False, False)])
+    check('IO4 embedded dict', sorted(emb) == ['D0', 'D1', 'D2'] and all(
+        np.array_equal(emb[o['name']][k], o[k]) for o in jf.objectives
+        for k in ('x', 'y', 'yerr'))
+        and emb['D0']['cov'] is jf.objectives[0]['cov'] and emb['D2'].get('cov') is None
+        and np.array_equal(emb['D1']['mask'], X > 0.3) and emb['D0'].get('mask') is None)
+    check('IO4 groups named by their master keys', groups_of(spec) == tuple(sorted([
+        (True, 'a', (('D0', 'a'), ('D1', 'a'), ('D2', 'a'))),
+        (False, 'g1_b', (('D0', 'b'), ('D1', 'b')))])), repr(groups_of(spec)))
+    check('IO4 priors / shared exprs', spec.priors == {'a': (3.0, 0.1)}
+          and spec.shared_exprs == {'d2_b': 'a - 2.5'})
+    check('IO4 windows', [(e.fit_xmin, e.fit_xmax) for e in spec.datasets]
+          == [(float(X[0]), float(X[-1]))] * 3 and spec.window_override == {}
+          and all(type(v) is float for e in spec.datasets for v in (e.fit_xmin, e.fit_xmax)))
+    check('IO4 settings from _fit_args', st == jio.JointSettings(
+        fit_range='%r:%r' % (float(X[0]), float(X[-1])), fit_scale='Linear',
+        fit_method='leastsq', fit_iterations='1000', cov_mode='model'), repr(st))
+    jf2 = spec.compile(data_from(emb), masks=None)
+    same_fit(jf2, jf, 'IO4')
+    # through the .jpar text (what a library entry stores). Before any refit: the
+    # spec's entries hold jf's own model instances, which a fit of jf2 would move.
+    txt = jio.jpar_text(spec, st)
+    spec3, st3, data3, rep = jio.spec_from_jpar(txt, TMP, classes=CLASSES, embedded=emb)
+    check('IO4 jpar route: all datasets, nothing skipped', len(spec3.datasets) == 3
+          and rep.skipped == [] and rep.notes == [], repr(rep))
+    jf3 = spec3.compile(data3)
+    same_fit(jf3, jf, 'IO4 jpar')
+    check('IO4 jpar settings', st3 == st, '%r != %r' % (st3, st))
+    fit(jf3, ranges=spec3.fit_ranges())
+    check('IO4 refit reproduces chisqr', abs(jf3.result.chisqr - jf.result.chisqr)
+          <= 1e-8 * jf.result.chisqr, '%r vs %r' % (jf3.result.chisqr, jf.result.chisqr))
+    # rescale settings come through too
+    jf.rescale_errors, jf.rescale_inflate_only = 'per_dataset', True
+    spec4, st4, _, _ = jfs.spec_from_jointfit(jf)
+    check('IO4 rescale', st4.rescale_errors == 'per_dataset inflate_only'
+          and spec4.rescale_errors == 'per_dataset' and spec4.rescale_inflate_only is True)
+    jf.rescale_errors, jf.rescale_inflate_only = None, False
+    # passed settings win
+    mine = jio.JointSettings(fit_range='0.5:1.5')
+    check('IO4 passed settings returned', jfs.spec_from_jointfit(jf, settings=mine)[1] is mine)
+
+
+def _legacy_npz(path, x, y_corr, sigma):
+    np.savez(path, x=np.asarray(x, float), y_corr=np.asarray(y_corr, float),
+             sigma_meas=np.asarray(sigma, float), k_index=np.zeros(len(x), int),
+             SF_LIST=np.array([1.0]), Sigma_logc=np.array([[1e-4]]))
+    return path
+
+
+def test_io4b_file_backed():
+    import joint_fit_spec as jfs
+    from Joint_Fit_Routines import JointFit
+    folder = tempfile.mkdtemp(prefix='io4b_', dir=TMP)
+    jf, paths = files_jf(2, cov=private_cov, folder=folder)
+    fit(jf)
+    spec, st, emb, notes = jfs.spec_from_jointfit(jf)
+    check('IO4b names kept, nothing embedded', [e.name for e in spec.datasets]
+          == [o['name'] for o in jf.objectives] and emb == {} and notes == []
+          and not any(e.embedded or e.embedded_cov or e.embedded_mask for e in spec.datasets),
+          repr((emb, notes)))
+    check('IO4b cov_path from the sidecar', [e.cov_path for e in spec.datasets]
+          == [os.path.join(folder, 'D%d.cov.json' % i) for i in range(2)]
+          and all(e.raw_path is None for e in spec.datasets))
+    same_fit(spec.compile(data_from(emb, spec)), jf, 'IO4b')
+
+    # sources: objectives named S0/S1 whose data is in files; S0 masked by a column limit
+    p0, p1 = os.path.join(folder, 'S0.txt'), os.path.join(folder, 'S1.txt')
+    rng = np.random.default_rng(5)
+    jf = JointFit()
+    for i, p in enumerate((p0, p1)):
+        y = A_TRUE * X + B_TRUE + E * rng.standard_normal(len(X))
+        with open(p, 'w') as fh:
+            for row in zip(X, y, E * np.ones_like(X), X * 10):
+                fh.write('\t'.join(repr(float(v)) for v in row) + '\n')
+        curves, frame, _ = jdio.read_data_file(p)
+        d = next(iter(curves.values()))
+        jf.add_dataset('S%d' % i, funcClass=Line, x=d['x'], y=d['y'], yerr=d['yerr'],
+                       mask=(frame['Col_3'].values >= 5.0) if i == 0 else None)
+    jf.build_master_params(groups=[jf.share_all('a')])
+    fit(jf)
+    spec, st, emb, notes = jfs.spec_from_jointfit(
+        jf, sources={'S0': (p0, 'Col_3:5.0:'), 'S1': p1})
+    n0, n1 = '0<>' + os.path.normpath(p0), '1<>' + os.path.normpath(p1)
+    check('IO4b sources: entries renamed to <n><>path', [e.name for e in spec.datasets]
+          == [n0, n1] and emb == {} and notes == [], repr(([e.name for e in spec.datasets],
+                                                           emb, notes)))
+    e0 = spec.datasets[0]
+    check('IO4b sources: limit text kept as limits, mask rebuilt',
+          e0.limits == {'Col_3': (5.0, None)} and not e0.embedded_mask
+          and np.array_equal(e0.mask, jf.objectives[0]['mask']))
+    check('IO4b sources: groups use the new names',
+          groups_of(spec) == ((True, 'a', ((os.path.normpath(p0), 'a'),
+                                           (os.path.normpath(p1), 'a'))),))
+    same_fit(spec.compile(data_from(emb, spec)), jf, 'IO4b sources')
+    txt = jio.jpar_text(spec, st, base_dir=folder)
+    check('IO4b sources: jpar names the files', '#Dataset: S0.txt' in txt
+          and '#Dataset: S1.txt' in txt and 'Col_3:5.0:' in txt)
+    spec2, _, data2, rep = jio.spec_from_jpar(txt, folder, classes=CLASSES)
+    same_fit(spec2.compile(data2), jf, 'IO4b sources jpar')
+    # a stale limit text and a file that no longer holds the data -> embedded + notes
+    spec, st, emb, notes = jfs.spec_from_jointfit(
+        jf, sources={'S0': (p0, 'Col_3:9.0:'), 'S1': p0})
+    check('IO4b stale limit -> embedded mask + note', spec.datasets[0].embedded_mask
+          and spec.datasets[0].limits is None
+          and np.array_equal(emb[spec.datasets[0].name.split('<>', 1)[1]]['mask'],
+                             jf.objectives[0]['mask'])
+          and any('S0' in n and 'Col_3:9.0:' in n for n in notes), repr(notes))
+    check('IO4b data not in the named file -> embedded + note',
+          spec.datasets[1].name == 'S1' and spec.datasets[1].embedded
+          and any('S1' in n and 'S0.txt' in n for n in notes), repr(notes))
+    same_fit(spec.compile(data_from(emb, spec)), jf, 'IO4b stale')
+
+    # a legacy covariance (replaces_y): reopened from its file pair, not from y_corr
+    pd = os.path.join(folder, 'L0.txt')
+    rng = np.random.default_rng(9)
+    y = A_TRUE * X + B_TRUE + E * rng.standard_normal(len(X))
+    write_data(pd, X, y, E * np.ones_like(X))
+    pc = _legacy_npz(os.path.join(folder, 'L0_corrected_cov.npz'), X, 1.01 * y,
+                     0.9 * E * np.ones_like(X))
+    curves, _, _ = jdio.read_data_file(pd)
+    d = next(iter(curves.values()))
+    jf = JointFit()
+    jf.add_dataset('0<>' + pd, funcClass=Line, x=d['x'], y=d['y'], yerr=d['yerr'],
+                   cov=cc.load_covariance(pc))
+    jf.add_dataset('1<>' + paths[1], funcClass=Line, x=d['x'], y=d['y'], yerr=d['yerr'])
+    jf.build_master_params(groups=[jf.share_all('a')])
+    check('IO4b legacy setup', jf.objectives[0]['legacy_y']
+          and not np.array_equal(jf.objectives[0]['y'], d['y']))
+    spec, st, emb, notes = jfs.spec_from_jointfit(jf)
+    e0 = spec.datasets[0]
+    check('IO4b legacy: the file pair, nothing embedded', e0.name == '0<>' + pd
+          and not e0.embedded and not e0.embedded_cov and e0.cov_path == pc
+          and '0<>' + pd not in emb and pd not in emb, repr((emb.keys(), notes)))
+    same_fit(spec.compile(data_from(emb, spec)), jf, 'IO4b legacy')
+    os.remove(pc)                           # the sidecar is gone: embed y_corr and the cov
+    spec, st, emb, notes = jfs.spec_from_jointfit(jf)
+    e0 = spec.datasets[0]
+    check('IO4b legacy, sidecar gone: embedded + note', e0.embedded and e0.embedded_cov
+          and e0.cov_path is None and any('L0_corrected_cov.npz' in n for n in notes),
+          repr(notes))
+    same_fit(spec.compile(data_from(emb, spec)), jf, 'IO4b legacy embedded')
+
+
+def test_io4c_unsorted_x():                     # Review Focus 1
+    import joint_fit_spec as jfs
+    from Joint_Fit_Routines import JointFit
+    rng = np.random.default_rng(11)
+    xr = X[::-1].copy()                          # reversed x
+    xd = X.copy(); xd[10] = xd[9]                # duplicate x at the window edge
+    jf = JointFit()
+    for nm, x in (('R0', xr), ('S1', X), ('U2', xd)):
+        y = A_TRUE * x + B_TRUE + E * rng.standard_normal(len(x))
+        jf.add_dataset(nm, funcClass=Line, x=x, y=y, yerr=E * np.ones_like(x))
+    jf.build_master_params(groups=[jf.share_all('a')])
+    for k in jf.master_params:
+        jf.master_params[k].vary = True
+    jf._window_override = {'R0': (5, 30), 'U2': (10, 35)}   # index windows (as LOO)
+    jf.perform_fit(0.3, 1.8, fit_scale='Linear', fit_method='leastsq')
+    jf._window_override = None
+    want = [(o['imin'], o['imax']) for o in jf.objectives]
+    check('IO4c setup', want[0] == (5, 30) and want[2] == (10, 35), repr(want))
+    spec, st, emb, notes = jfs.spec_from_jointfit(jf)
+    check('IO4c override recorded for the unsorted / duplicate x only',
+          spec.window_override == {'R0': (5, 30), 'U2': (10, 35)}, repr(spec.window_override))
+    check('IO4c a note says so', len(notes) == 2 and all(
+        ('R0' in n or 'U2' in n) and 'index' in n for n in notes), repr(notes))
+    jf2 = spec.compile(data_from(emb))
+    check('IO4c compile sets _window_override', jf2._window_override
+          == {'R0': (5, 30), 'U2': (10, 35)})
+    jf2._set_ranges(0.3, 1.8, ranges=spec.fit_ranges())
+    check('IO4c compile reproduces imin/imax',
+          [(o['imin'], o['imax']) for o in jf2.objectives] == want,
+          repr([(o['imin'], o['imax']) for o in jf2.objectives]))
+
+
+def test_io4d_remove_prunes_priors():           # carried ruling (Task 2 concern 4)
+    jf, paths = files_jf(3, share='a')
+    spec = spec_for(jf, paths)
+    n0, n1, n2 = spec.dataset_names
+    spec.set_shared_endpoints([(n0, 'b'), (n1, 'b')], master_name='gb')
+    spec.priors = {'a': (3.0, 0.1), 'd1_b': (0.5, 0.1), 'd2_b': (0.6, 0.1),
+                   'gb': (0.5, 0.2), '__d2_Model_d_000': (1.0, 1.0)}
+    spec.shared_exprs = {'d2_b': 'd1_b + 1', 'd0_b': 'a - 2.5', 'd3_b': 'd2_b*2'}
+    spec.remove_dataset(n1)
+    check('IO4d priors: removed dataset and its group dropped, later ones renumbered',
+          spec.priors == {'a': (3.0, 0.1), 'd1_b': (0.6, 0.1),
+                          '__d1_Model_d_000': (1.0, 1.0)}, repr(spec.priors))
+    check('IO4d exprs: those naming the removed dataset dropped, the rest renumbered',
+          spec.shared_exprs == {'d0_b': 'a - 2.5', 'd2_b': 'd1_b*2'}, repr(spec.shared_exprs))
+    check('IO4d a note names what was dropped', any(
+        os.path.basename(n1) in n and 'd1_b' in n and 'gb' in n for n in spec.notes),
+        repr(spec.notes))
+    spec.shared_exprs = {'d0_b': 'a - 2.5'}
+    jf2 = spec.compile({o['name']: {'c': {'x': o['x'], 'y': o['y'], 'yerr': o['yerr']}}
+                        for o in jf.objectives})
+    check('IO4d compile: the renumbered prior targets the same dataset',
+          jf2._priors == {'a': (3.0, 0.1), 'd1_b': (0.6, 0.1)}
+          and jf2.objectives[1]['name'] == n2)
+    check('IO4d compile copies the notes into warnings',
+          all(n in jf2.warnings for n in spec.notes) and spec.notes)
+    spec.notes = []
+    gone = spec.prune_missing([n0])
+    check('IO4d prune_missing prunes too', gone == [n2] and spec.priors == {'a': (3.0, 0.1)}
+          and spec.shared_exprs == {'d0_b': 'a - 2.5'} and spec.notes, repr(spec.priors))
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
               test_io1_roundtrip, test_io1b_compile, test_io1c_columns_embedded,
               test_io1d_same_basename, test_io1e_build_model, test_io2_old_files_load,
               test_io2d_moved_files, test_io2b_new_file_old_parser, test_io2c_crlf,
-              test_io2e_reader_column_errors):
+              test_io2e_reader_column_errors, test_io4_reconstruct, test_io4b_file_backed,
+              test_io4c_unsorted_x, test_io4d_remove_prunes_priors):
         t()
     return finish()
 
