@@ -2,6 +2,9 @@
 validate_joint_library.py -- WS3 joint-fit library harness.
 
 Section IO-a (Task 1): joint_data_io, the Qt-free data-file reader.
+Section IO-b (Task 2): joint_fit_io GUI-independent .jpar writing and reading
+(jpar_text, spec_from_jpar, build_model, the new grammar lines, old-file and
+old-parser compatibility, CRLF).
 
 Later tasks add test functions and list them in main().
 
@@ -27,7 +30,10 @@ from PyQt5.QtWidgets import QApplication
 from tests.harness import check, finish
 from validate_joint_stats import Line, X, A_TRUE, B_TRUE, E, make_jf, private_cov, shared_cov
 
+import covariance_core as cc
 import joint_data_io as jdio
+import joint_fit_io as jio
+from joint_fit_spec import JointFitSpec
 
 # ----------------------------------------------------------------- fixtures --
 CLASSES = {'Line': Line}
@@ -45,6 +51,115 @@ def write_data(path, x, y, yerr=None, header='', delim='\t'):
         for row in zip(*cols):
             fh.write(delim.join(repr(float(v)) for v in row) + '\n')
     return path
+
+
+def write_cov(path, cov):
+    """A v1 JSON sidecar of the in-memory DatasetCovariance ``cov`` (full precision)."""
+    import json
+    terms = [{'name': t.name, 'kind': t.kind, 'scope': t.scope,
+              'cov': np.asarray(t.cov).tolist(),
+              'weights': None if t.weights is None else np.asarray(t.weights).tolist(),
+              'labels': t.labels} for t in cov.terms]
+    doc = {'format': 'xmodfit-covariance', 'version': 1, 'x': np.asarray(cov.x).tolist(),
+           'y': np.asarray(cov.y).tolist(), 'sigma_meas': np.asarray(cov.sigma_meas).tolist(),
+           'terms': terms}
+    with open(path, 'w') as fh:
+        json.dump(doc, fh)
+    return path
+
+
+def files_jf(nds, cov=None, share='a', seed=0, folder=TMP):
+    """Like make_jf, but file-backed: dataset i is written to folder/D<i>.txt (and its
+    covariance, when ``cov`` is given, to folder/D<i>.cov.json) and the objective is
+    named '<i><>' + abs path, the GUI naming. Returns ``(jf, paths)``."""
+    from Joint_Fit_Routines import JointFit
+    rng = np.random.default_rng(seed)
+    jf = JointFit()
+    paths = []
+    for i in range(nds):
+        y = A_TRUE * X + B_TRUE + E * rng.standard_normal(len(X))
+        p = os.path.abspath(os.path.join(folder, 'D%d.txt' % i))
+        write_data(p, X, y, E * np.ones_like(X))
+        curves, _, _ = jdio.read_data_file(p)
+        d = next(iter(curves.values()))
+        c = None
+        if cov is not None:
+            try:
+                c0 = cov(d['y'], i)
+            except TypeError:
+                c0 = cov(d['y'])
+            cp = write_cov(os.path.join(folder, 'D%d.cov.json' % i), c0)
+            c = cc.load_covariance(cp)
+        jf.add_dataset('%d<>%s' % (i, p), funcClass=Line, x=d['x'], y=d['y'],
+                       yerr=d['yerr'], cov=c)
+        paths.append(p)
+    groups = [jf.share_all(share)] if share else None
+    jf.build_master_params(groups=groups)
+    for k in jf.master_params:
+        jf.master_params[k].vary = True
+    return jf, paths
+
+
+def fit(jf, scale='Linear', **kw):
+    return jf.perform_fit(X[0], X[-1], fit_scale=scale, fit_method='leastsq', **kw)
+
+
+def abspath_of(name):
+    """The path part of a GUI dataset key '<n><>path' (the name itself otherwise)."""
+    return name.split('<>', 1)[1] if '<>' in name else name
+
+
+def master_state(jf):
+    return {k: (p.value, p.vary, p.min, p.max, p.expr) for k, p in jf.master_params.items()}
+
+
+def groups_of(spec):
+    """Sorted tuple of (bare, name, sorted endpoints as (abspath or name, local_key))."""
+    return tuple(sorted((bool(g.bare), g.name or '',
+                         tuple(sorted((abspath_of(n), k) for (n, k) in g.endpoints)))
+                        for g in spec.groups))
+
+
+def groups_of_jf(jf):
+    """The same shape as groups_of, read off the engine's param_map. The engine keeps
+    no explicit group name, so name is '' and bare means the master key is the local
+    key; compare against a spec whose groups carry no explicit name."""
+    out = []
+    for mk, eps in jf.param_map.items():
+        if len(eps) > 1:
+            out.append((all(mk == lk for (_, lk) in eps), '',
+                        tuple(sorted((abspath_of(jf.objectives[i]['name']), lk)
+                                     for (i, lk) in eps))))
+    return tuple(sorted(out))
+
+
+def spec_for(jf, paths):
+    """The JointFitSpec the GUI would hold for a files_jf fit: one entry per objective
+    (same model instance, its covariance sidecar), and `a` shared across all (bare)."""
+    spec = JointFitSpec(default_model_class=Line)
+    for o in jf.objectives:
+        c = o.get('cov')
+        spec.add_dataset(o['name'], model=o['func'],
+                         cov_path=(c.source if c is not None else None))
+    if any(len(eps) > 1 for eps in jf.param_map.values()):
+        for mk, eps in jf.param_map.items():
+            if len(eps) > 1:
+                spec.set_shared(eps[0][1])
+    return spec
+
+
+def quiet_rows(jf):
+    """The data rows of _assemble_residual at master_params, inside jf.quiet()."""
+    with jf.quiet():
+        p = jf.master_params
+        jf.push_params(p)
+        r = jf._assemble_residual(p, jf._fit_scale, jf.evaluate())
+    return np.asarray(r[:jf.row_ranges()[-1][1]])
+
+
+def rel_err(a, b):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    return float(np.max(np.abs(a - b)) / np.max(np.abs(b)))
 
 
 def generated_files():
@@ -151,9 +266,457 @@ def test_io3c_hash():
     check('IO3c hash all rows', jdio.file_hash(x, y2, e) != jdio.file_hash(x, y, e))
 
 
+# -------------------------------------------------------------------- IO-b --
+def parse_jpar_v0(text):
+    """A FROZEN copy of joint_fit_io.parse_jpar as of WS2 (commit 0dad9a4), before WS3.
+
+    Kept here on purpose, as a format fixture: it pins what an older XModFit does with
+    a .jpar written by this one (test_io2b). Do not update it with the live parser."""
+    lines = text.splitlines()
+    if not lines or not lines[0].startswith('#XModFit Joint Fit'):
+        raise ValueError('not a .jpar file (missing magic header)')
+    settings = {}
+    blocks = []
+    shares = []
+    cur = None
+    section = None
+    in_shares = False
+    cur_group = None
+
+    def _finish_group():
+        nonlocal cur_group
+        if cur_group is not None:
+            shares.append(cur_group)
+            cur_group = None
+
+    for raw in lines[1:]:
+        line = raw.rstrip('\n')
+        if line == '':
+            continue
+        if line.startswith('#Fit Range='):
+            settings['fit_range'] = line.split('=', 1)[1]; continue
+        if line.startswith('#Column Limits='):
+            settings['column_limits'] = line.split('=', 1)[1]; continue
+        if line.startswith('#Fit Method='):
+            settings['fit_method'] = line.split('=', 1)[1]; continue
+        if line.startswith('#Fit Scale='):
+            settings['fit_scale'] = line.split('=', 1)[1]; continue
+        if line.startswith('#Fit Iterations='):
+            settings['fit_iterations'] = line.split('=', 1)[1]; continue
+        if line.startswith('#CovMode:'):
+            settings['cov_mode'] = line.split(':', 1)[1].strip(); continue
+        if line.startswith('#RescaleErrors:'):
+            settings['rescale_errors'] = line.split(':', 1)[1].strip() or None; continue
+        if line.startswith('#Dataset:'):
+            cur = {'path': line.split(':', 1)[1].strip(), 'category': '', 'func': '',
+                   'xrange': '', 'fitrange': '', 'collimits': '',
+                   'cov': None, 'raw': None,
+                   'fixed': [], 'sfit': [], 'mfit': []}
+            blocks.append(cur); section = None; in_shares = False
+            continue
+        if line.startswith('#Category:'):
+            if cur is not None: cur['category'] = line.split(':', 1)[1].strip()
+            continue
+        if line.startswith('#Function:'):
+            if cur is not None: cur['func'] = line.split(':', 1)[1].strip()
+            continue
+        if line.startswith('#Xrange='):
+            if cur is not None: cur['xrange'] = line.split('=', 1)[1]
+            continue
+        if line.startswith('#FitRange='):
+            if cur is not None: cur['fitrange'] = line.split('=', 1)[1]
+            continue
+        if line.startswith('#ColumnLimits='):
+            if cur is not None: cur['collimits'] = line.split('=', 1)[1]
+            continue
+        if line.startswith('#Cov:'):
+            if cur is not None: cur['cov'] = line.split(':', 1)[1].strip()
+            continue
+        if line.startswith('#Raw:'):
+            if cur is not None: cur['raw'] = line.split(':', 1)[1].strip()
+            continue
+        if line.startswith('#Fixed Parameters:'):
+            section = 'fixed'; continue
+        if line.startswith('#Single fitting parameters:'):
+            section = 'sfit'; continue
+        if line.startswith('#Multiple fitting parameters:'):
+            section = 'mfit'; continue
+        if line.startswith('#Shared:'):
+            in_shares = True; section = None; continue
+        if in_shares and line.startswith('#group'):
+            _finish_group()
+            bare = 'bare=1' in line
+            name = None
+            for tok in line.split('\t'):
+                if tok.startswith('name='):
+                    nm = tok.split('=', 1)[1]
+                    name = None if nm in ('-', '', 'None') else nm
+            cur_group = {'bare': bare, 'name': name, 'endpoints': []}
+            continue
+        if line.startswith('#'):
+            continue
+        if in_shares:
+            if cur_group is not None and '\t' in line:
+                path, lkey = line.split('\t', 1)
+                cur_group['endpoints'].append((path, lkey))
+        elif cur is not None and section is not None:
+            cur[section].append(line)
+    _finish_group()
+    return {'settings': settings, 'blocks': blocks, 'shares': shares}
+
+
+def _io1_spec(nds=3, cov=private_cov, folder=TMP):
+    jf, paths = files_jf(nds, cov=cov, folder=folder)
+    fit(jf)
+    spec = spec_for(jf, paths)
+    spec.datasets[0].fit_xmin, spec.datasets[0].fit_xmax = 0.123456789, 1.9876543210123
+    spec.datasets[1].fit_xmin = 0.2 + 1e-13
+    spec.datasets[-1].limits = {'Col_2': (0.01, None)}
+    return jf, paths, spec
+
+
+def test_io1_roundtrip():                       # T-IO1
+    jf, paths, spec = _io1_spec()
+    spec.priors = {'D1_b': (0.5, 0.1)}
+    spec.shared_exprs = {}
+    spec.rescale_errors = 'per_dataset'
+    st = jio.JointSettings(fit_range='0.1:2.0', fit_scale='Linear', fit_method='leastsq',
+                           cov_mode='data', rescale_errors='per_dataset')
+    txt = jio.jpar_text(spec, st, base_dir=TMP)
+    spec2, st2, data2, rep = jio.spec_from_jpar(txt, TMP, classes=CLASSES)
+    check('IO1 datasets', [abspath_of(e.name) for e in spec2.datasets] == paths)
+    check('IO1 values bit-identical', all(
+        e2.model.params[k].value == e.model.params[k].value
+        for e, e2 in zip(spec.datasets, spec2.datasets) for k in e.model.params))
+    check('IO1 vary/min/max', all(
+        (e2.model.params[k].vary, e2.model.params[k].min, e2.model.params[k].max)
+        == (e.model.params[k].vary, e.model.params[k].min, e.model.params[k].max)
+        for e, e2 in zip(spec.datasets, spec2.datasets) for k in e.model.params))
+    check('IO1 windows exact', [(e.fit_xmin, e.fit_xmax) for e in spec2.datasets]
+          == [(e.fit_xmin, e.fit_xmax) for e in spec.datasets])
+    check('IO1 groups', groups_of(spec2) == groups_of(spec) and len(spec.groups) == 1)
+    check('IO1 priors', spec2.priors == spec.priors)
+    check('IO1 settings', st2 == st, '%r != %r' % (st2, st))
+    check('IO1 rescale', spec2.rescale_errors == 'per_dataset'
+          and spec2.rescale_inflate_only is False)
+    check('IO1 cov mode', spec2.covariance_mode == 'data' and spec2.covariance_notes == [])
+    check('IO1 relative paths', '#Dataset: D0.txt' in txt and '#Cov: D0.cov.json' in txt)
+    check('IO1 no absolute path written', TMP not in txt)
+    check('IO1 cov paths resolved', [e.cov_path for e in spec2.datasets]
+          == [e.cov_path for e in spec.datasets])
+    check('IO1 limits', spec2.datasets[-1].limits == {'Col_2': (0.01, None)}
+          and spec2.datasets[0].limits is None)
+    _, fr, _ = jdio.read_data_file(paths[-1])
+    check('IO1 mask from the frame', spec2.datasets[-1].mask is not None and np.array_equal(
+        spec2.datasets[-1].mask, fr['Col_2'].values >= 0.01)
+        and spec2.datasets[0].mask is None)
+    check('IO1 report', rep.loaded_from_disk == paths and rep.not_found == []
+          and rep.skipped == [])
+    check('IO1 data keyed <n><>abspath', sorted(data2) == sorted(e.name for e in spec2.datasets)
+          and [e.name for e in spec2.datasets] == ['%d<>%s' % (i, p) for i, p in enumerate(paths)])
+    k0 = spec2.datasets[0].name
+    check('IO1 data arrays', np.array_equal(next(iter(data2[k0].values()))['y'],
+                                            jf.objectives[0]['y']))
+    # a second save of the reload is the same text
+    check('IO1 save(load(save)) == save', jio.jpar_text(spec2, st2, base_dir=TMP) == txt)
+
+
+def test_io1b_compile():
+    """compile() applies priors, master-level expressions and the entries' own masks."""
+    jf, paths, spec = _io1_spec(cov=None)
+    st = jio.JointSettings(fit_range='0.1:2.0', fit_scale='Linear', fit_method='leastsq')
+    spec.priors = {'d1_b': (0.5, 0.1)}
+    spec.shared_exprs = {'d2_b': 'd1_b + 0.25'}
+    txt = jio.jpar_text(spec, st, base_dir=TMP)
+    check('IO1b #Priors section', '#Priors:\nd1_b\t0.5\t0.1\n' in txt)
+    check('IO1b #SharedExpr section', '#SharedExpr:\nd2_b\td1_b + 0.25\n' in txt)
+    spec2, st2, data2, rep = jio.spec_from_jpar(txt, TMP, classes=CLASSES)
+    check('IO1b parsed priors/exprs', spec2.priors == spec.priors
+          and spec2.shared_exprs == spec.shared_exprs)
+    check('IO1b no cov -> no #CovMode, cov_mode None', '#CovMode' not in txt
+          and st2.cov_mode is None and spec2.covariance_mode == 'model')
+    jf2 = spec2.compile(data2)
+    check('IO1b priors on the JointFit', jf2._priors == {'d1_b': (0.5, 0.1)})
+    check('IO1b shared expr on the JointFit', jf2.master_params['d2_b'].expr == 'd1_b + 0.25')
+    m = spec2.datasets[-1].mask
+    check('IO1b entry mask reaches the objective',
+          np.array_equal(jf2.objectives[-1]['mask'], m)
+          and jf2.objectives[0]['mask'] is None)
+    jf3 = spec2.compile(data2, masks={})
+    check('IO1b passed masks win over entry masks', jf3.objectives[-1]['mask'] is None)
+    spec2.priors = {'nope': (0.0, 1.0)}
+    jf4 = spec2.compile(data2)
+    check('IO1b unknown prior key -> warning, not a crash',
+          jf4._priors == {} and any('nope' in w for w in jf4.warnings))
+
+
+def test_io1c_columns_embedded():
+    """#Columns=, #Embedded:, #EmbeddedCov:, #EmbeddedMask: round-trip."""
+    p = os.path.join(TMP, 'cols4.txt')
+    rng = np.random.default_rng(3)
+    y = A_TRUE * X + B_TRUE + E * rng.standard_normal(len(X))
+    with open(p, 'w') as fh:
+        fh.write("#col_names=['q','R','dR','other']\n")
+        for row in zip(X, 9 * X, E * np.ones_like(X), y):
+            fh.write('\t'.join(repr(float(v)) for v in row) + '\n')
+    spec = JointFitSpec(default_model_class=Line)
+    e0 = spec.add_dataset('0<>' + p, model=Line(x=X, a=2.0))
+    e0.columns = {'x': 'q', 'y': 'other', 'yerr': None}
+    e1 = spec.add_dataset('S1', model=Line(x=X, a=3.0))
+    e1.embedded = True; e1.embedded_cov = True; e1.embedded_mask = True
+    spec.set_shared('a')
+    txt = jio.jpar_text(spec, jio.JointSettings(), base_dir=TMP)
+    check('IO1c #Columns= line', '#Columns=x:q;y:other;yerr:None' in txt)
+    check('IO1c #Embedded lines', '#Embedded: S1' in txt and '#EmbeddedCov: S1' in txt
+          and '#EmbeddedMask: S1' in txt)
+    parsed = jio.parse_jpar(txt)
+    b0, b1 = parsed['blocks']
+    check('IO1c parsed columns', b0['columns'] == {'x': 'q', 'y': 'other', 'yerr': None}
+          and b1['columns'] is None)
+    check('IO1c parsed flags', (b0['embedded'], b0['embedded_cov'], b0['embedded_mask'])
+          == (False, False, False) and (b1['embedded'], b1['embedded_cov'],
+                                        b1['embedded_mask']) == (True, True, True))
+    mask = X < 1.5
+    ecov = private_cov(y, 1)
+    emb = {'S1': {'x': X, 'y': y, 'yerr': E * np.ones_like(X), 'cov': ecov, 'mask': mask}}
+    spec2, _, data2, rep = jio.spec_from_jpar(txt, TMP, classes=CLASSES, embedded=emb)
+    f0, f1 = spec2.datasets
+    d0 = data2[f0.name]
+    check('IO1c columns used', list(d0) == ['other'] and np.array_equal(d0['other']['y'], y)
+          and np.array_equal(d0['other']['yerr'], np.ones_like(X)) and f0.columns == e0.columns)
+    check('IO1c embedded entry', f1.name == 'S1' and f1.embedded and f1.embedded_cov
+          and f1.embedded_mask and f1.cov is ecov and np.array_equal(f1.mask, mask)
+          and np.array_equal(next(iter(data2['S1'].values()))['y'], y))
+    check('IO1c embedded groups', groups_of(spec2) == groups_of(spec))
+    check('IO1c embedded not from disk', rep.loaded_from_disk == [p])
+    spec3, _, data3, rep3 = jio.spec_from_jpar(txt, TMP, classes=CLASSES)
+    check('IO1c standalone embedded -> skipped with reason',
+          [e.name for e in spec3.datasets] == [f0.name] and len(rep3.skipped) == 1
+          and rep3.skipped[0][0] == 'S1' and 'embedded' in rep3.skipped[0][1])
+    bad = txt.replace('yerr:None', 'yerr:nosuchcol')
+    spec4, _, _, rep4 = jio.spec_from_jpar(bad, TMP, classes=CLASSES, embedded=emb)
+    check('IO1c a bad #Columns= skips that dataset, naming the column',
+          [e.name for e in spec4.datasets] == ['S1'] and len(rep4.skipped) == 1
+          and 'nosuchcol' in rep4.skipped[0][1])
+
+
+def test_io1d_same_basename():                  # Review Focus 3
+    s1, s2 = os.path.join(TMP, 'sub1'), os.path.join(TMP, 'sub2')
+    os.makedirs(s1, exist_ok=True); os.makedirs(s2, exist_ok=True)
+    p1, p2 = os.path.join(s1, 'D.txt'), os.path.join(s2, 'D.txt')
+    write_data(p1, X, 1 * X, E * np.ones_like(X))
+    write_data(p2, X, 2 * X, E * np.ones_like(X))
+    host = {'0<>' + p1: jdio.read_data_file(p1)[0], '5<>' + p2: jdio.read_data_file(p2)[0]}
+    s3 = os.path.join(TMP, 'sub3'); os.makedirs(s3, exist_ok=True)
+    p3 = os.path.join(s3, 'D.txt'); write_data(p3, X, 3 * X, E * np.ones_like(X))
+    spec = JointFitSpec(default_model_class=Line)
+    spec.add_dataset('9<>' + p2, model=Line(x=X))
+    spec.add_dataset('8<>' + p3, model=Line(x=X))
+    spec.set_shared('a')
+    txt = jio.jpar_text(spec, jio.JointSettings())          # no base_dir -> absolute
+    check('IO1d absolute without base_dir', ('#Dataset: %s' % p2) in txt)
+    spec2, _, data2, rep = jio.spec_from_jpar(txt, TMP, data=host, classes=CLASSES)
+    check('IO1d binds sub2, not sub1', spec2.datasets[0].name == '5<>' + p2)
+    check('IO1d the host data is used, not re-read',
+          data2['5<>' + p2] is host['5<>' + p2] and p2 not in rep.loaded_from_disk)
+    check('IO1d a non-unique basename is read from disk, numbered past the host',
+          spec2.datasets[1].name == '6<>' + os.path.abspath(p3)
+          and rep.loaded_from_disk == [os.path.abspath(p3)]
+          and np.array_equal(next(iter(data2[spec2.datasets[1].name].values()))['y'], 3 * X))
+    check('IO1d groups bound to the right keys', groups_of(spec2) == groups_of(spec)
+          and sorted(n for (n, _) in spec2.groups[0].endpoints)
+          == sorted(['5<>' + p2, '6<>' + os.path.abspath(p3)]))
+
+
+def test_io1e_build_model():
+    blk = {'category': '', 'func': 'Gaussian', 'xrange': 'np.linspace(0.0,1.0,11)',
+           'fixed': [], 'sfit': ['pos\t0.3\t1\t0.0\t1.0\tNone\tNone'], 'mfit': []}
+    m = jio.build_model(blk)
+    check('IO1e Functions model, category looked up',
+          type(m).__name__ == 'Gaussian' and m.params['pos'].value == 0.3
+          and np.array_equal(m.x, np.linspace(0.0, 1.0, 11)))
+    check('IO1e category_of_func', jio.category_of_func('Gaussian') == 'PeakFunctions'
+          and jio.category_of_func('NoSuchModel') is None)
+    check('IO1e parse_fitrange', jio.parse_fitrange('0.1:') == (0.1, None)
+          and jio.parse_fitrange('') == (None, None) and jio.parse_fitrange('a:b') == (None, None)
+          and jio.parse_fitrange(':%r' % 0.123456789) == (None, 0.123456789))
+    try:
+        jio.build_model(dict(blk, func='NoSuchModel'))
+        check('IO1e unknown class raises ModelBuildError', False)
+    except jio.ModelBuildError as ex:
+        check('IO1e unknown class raises ModelBuildError', ex.func == 'NoSuchModel'
+              and 'NoSuchModel' in str(ex) and bool(ex.reason))
+
+    class FileLine(Line):
+        def __init__(self, x=0, fname=None, **kw):
+            self.fname = fname
+            Line.__init__(self, x=x, **kw)
+    sub = os.path.join(TMP, 'pdbdir'); os.makedirs(sub, exist_ok=True)
+    blk2 = {'category': '', 'func': 'FileLine', 'xrange': '',
+            'fixed': ['fname\tpdbdir/model.pdb'], 'sfit': [], 'mfit': []}
+    m2 = jio.build_model(blk2, classes={'FileLine': FileLine}, base_dir=TMP)
+    check('IO1e relative fname resolves against base_dir',
+          os.path.normcase(m2.fname) == os.path.normcase(os.path.join(sub, 'model.pdb')))
+
+    class Broken(Line):
+        def __init__(self, *a, **kw):
+            raise RuntimeError('cannot construct')
+    try:
+        jio.build_model(dict(blk2, func='Broken', fixed=[]), classes={'Broken': Broken})
+        check('IO1e failing constructor raises ModelBuildError', False)
+    except jio.ModelBuildError as ex:
+        check('IO1e failing constructor raises ModelBuildError', 'Broken' in str(ex))
+    # spec_from_jpar: a block whose class is gone is skipped, the rest still load
+    jf, paths, spec = _io1_spec(cov=None)
+    txt = jio.jpar_text(spec, jio.JointSettings(), base_dir=TMP)
+    txt = txt.replace('#Function: Line', '#Function: Gone', 1)
+    spec2, _, _, rep = jio.spec_from_jpar(txt, TMP, classes=CLASSES)
+    check('IO1e missing class: skipped with its name, others load',
+          [abspath_of(e.name) for e in spec2.datasets] == paths[1:]
+          and len(rep.skipped) == 1 and 'Gone' in rep.skipped[0][1])
+
+
+def _old_gui_text(paths, covs):
+    """What the pre-WS3 GUI wrote: '%g' windows, absolute paths, no #Columns=, and (for
+    a file saved before covariance modes existed) a #Cov: with no #CovMode:."""
+    blocks = []
+    for i, p in enumerate(paths):
+        fixed, sfit, mfit = jio.dump_model(Line(x=X, a=3.0, b=(0.4, 0.45)[i]))
+        blocks.append({'path': p, 'category': 'Misc', 'func': 'Line',
+                       'xrange': 'np.linspace(0.1,2.0,40)',
+                       'fitrange': '%g:%g' % (0.123456789, 1.987654321) if i == 0 else '',
+                       'cov': covs[i], 'fixed': fixed, 'sfit': sfit, 'mfit': mfit})
+    shares = [{'bare': True, 'name': None, 'endpoints': [(p, 'a') for p in paths]}]
+    txt = jio.format_jpar({'fit_range': '0.1:2.0', 'fit_method': 'leastsq',
+                           'fit_scale': 'Linear', 'fit_iterations': '1000'}, blocks, shares)
+    return '\n'.join(l for l in txt.split('\n') if not l.startswith('#CovMode'))
+
+
+def test_io2_old_files_load():                  # T-IO2
+    folder = tempfile.mkdtemp(prefix='ws3_old_')
+    jf, paths = files_jf(2, cov=private_cov, folder=folder)
+    covs = [o['cov'].source for o in jf.objectives]
+    txt = _old_gui_text(paths, covs)
+    check('IO2 fixture is pre-mode', '#CovMode' not in txt and '#Cov: ' in txt)
+    elsewhere = tempfile.mkdtemp(prefix='ws3_elsewhere_')   # base_dir must not matter
+    spec, st, data, rep = jio.spec_from_jpar(txt, elsewhere, classes=CLASSES)
+    check('IO2 loads every dataset', [abspath_of(e.name) for e in spec.datasets] == paths
+          and rep.not_found == [] and rep.skipped == [])
+    check('IO2 %g window', (spec.datasets[0].fit_xmin, spec.datasets[0].fit_xmax)
+          == (0.123457, 1.98765) and spec.datasets[1].fit_xmin is None)
+    check('IO2 cov mode data + PRE_MODE_NOTE', spec.covariance_mode == 'data'
+          and spec.covariance_notes == [jio.PRE_MODE_NOTE] and st.cov_mode == 'data')
+    check('IO2 settings', (st.fit_range, st.fit_method, st.fit_scale, st.fit_iterations,
+                           st.rescale_errors) == ('0.1:2.0', 'leastsq', 'Linear', '1000', None))
+    check('IO2 no columns / flags', all(e.columns is None and not e.embedded
+                                        and not e.embedded_cov and not e.embedded_mask
+                                        for e in spec.datasets))
+    check('IO2 values', [e.model.params['b'].value for e in spec.datasets] == [0.4, 0.45])
+    check('IO2 groups', groups_of(spec) == ((True, '', tuple((p, 'a') for p in paths)),))
+    check('IO2 priors/exprs empty', spec.priors == {} and spec.shared_exprs == {})
+    check('IO2 cov paths', [e.cov_path for e in spec.datasets] == covs)
+    jf2 = spec.compile(data)
+    check('IO2 compiles, with the note', jio.PRE_MODE_NOTE in jf2.warnings
+          and all(o.get('cov') is not None for o in jf2.objectives))
+
+
+def test_io2d_moved_files():
+    folder = tempfile.mkdtemp(prefix='ws3_mv_')
+    jf, paths = files_jf(3, folder=folder)
+    fit(jf)
+    spec = spec_for(jf, paths)
+    txt = jio.jpar_text(spec, jio.JointSettings(), base_dir=folder)
+    moved = os.path.join(folder, 'moved'); os.makedirs(moved)
+    os.replace(paths[1], os.path.join(moved, 'D1.txt'))
+    os.remove(paths[2])
+    asked = []
+
+    def resolve(p):
+        asked.append(p)
+        q = os.path.join(moved, os.path.basename(p))
+        return q if os.path.exists(q) else None
+    spec2, _, data2, rep = jio.spec_from_jpar(txt, folder, resolve=resolve, classes=CLASSES)
+    check('IO2d resolve asked for both missing files', asked == paths[1:])
+    check('IO2d the moved file loads from its new place',
+          [abspath_of(e.name) for e in spec2.datasets]
+          == [paths[0], os.path.abspath(os.path.join(moved, 'D1.txt'))])
+    check('IO2d not found listed', rep.not_found == [paths[2]])
+    check('IO2d a note names the move', any('D1.txt' in n for n in rep.notes))
+    check('IO2d share group keeps the two left', len(spec2.groups) == 1
+          and len(spec2.groups[0].endpoints) == 2)
+    spec3, _, _, rep3 = jio.spec_from_jpar(txt, folder, classes=CLASSES)
+    check('IO2d without resolve: not found', rep3.not_found == paths[1:])
+
+
+def test_io2b_new_file_old_parser():
+    jf, paths, spec = _io1_spec()
+    spec.priors = {'D1_b': (0.5, 0.1)}
+    spec.shared_exprs = {'d2_b': 'd1_b * 2'}
+    spec.datasets[0].columns = {'x': 'Col_0', 'y': 'Col_1', 'yerr': 'Col_2'}
+    spec.datasets[1].embedded_cov = True
+    spec.datasets[1].embedded_mask = True
+    st = jio.JointSettings(fit_range='0.1:2.0', cov_mode='data', rescale_errors='per_dataset')
+    txt = jio.jpar_text(spec, st, base_dir=TMP)
+    old, new = parse_jpar_v0(txt), jio.parse_jpar(txt)
+    known = ('path', 'category', 'func', 'xrange', 'fitrange', 'collimits', 'cov', 'raw',
+             'fixed', 'sfit', 'mfit')
+    check('IO2b old parser: same blocks',
+          [{k: b[k] for k in known} for b in new['blocks']] == old['blocks'])
+    check('IO2b old parser: same shares (priors/exprs not read as endpoints)',
+          old['shares'] == new['shares'] and len(old['shares']) == 1
+          and len(old['shares'][0]['endpoints']) == 3)
+    check('IO2b old parser: same settings', old['settings'] == new['settings'])
+    check('IO2b new parser reads the new lines', new['priors'] == {'D1_b': (0.5, 0.1)}
+          and new['shared_exprs'] == {'d2_b': 'd1_b * 2'}
+          and new['blocks'][0]['columns'] == spec.datasets[0].columns
+          and new['blocks'][1]['embedded_cov'] and new['blocks'][1]['embedded_mask'])
+
+
+def test_io2c_crlf():                           # Review Focus 4
+    jf, paths, spec = _io1_spec()
+    spec.priors = {'d1_b': (0.5, 0.1)}
+    spec.shared_exprs = {'d2_b': 'd1_b * 2'}
+    spec.datasets[0].columns = {'x': 'Col_0', 'y': 'Col_1', 'yerr': 'Col_2'}
+    st = jio.JointSettings(fit_range='0.1:2.0', cov_mode='data', rescale_errors='per_dataset')
+    txt = jio.jpar_text(spec, st, base_dir=TMP)
+    crlf = txt.replace('\n', '\r\n') + '\r\n'
+    check('IO2c CRLF + trailing blank parses identically',
+          jio.parse_jpar(crlf) == jio.parse_jpar(txt))
+    a = jio.spec_from_jpar(txt, TMP, classes=CLASSES)
+    b = jio.spec_from_jpar(crlf, TMP, classes=CLASSES)
+    check('IO2c CRLF spec identical',
+          [(e.name, e.fit_xmin, e.fit_xmax, e.cov_path, e.columns, e.limits)
+           for e in a[0].datasets]
+          == [(e.name, e.fit_xmin, e.fit_xmax, e.cov_path, e.columns, e.limits)
+              for e in b[0].datasets]
+          and groups_of(a[0]) == groups_of(b[0]) and a[1] == b[1]
+          and a[0].priors == b[0].priors and a[0].shared_exprs == b[0].shared_exprs)
+    p = os.path.join(TMP, 'crlf.jpar')
+    with open(p, 'wb') as fh:
+        fh.write(crlf.encode('ascii'))
+    with open(p, 'rb') as fh:
+        raw = fh.read().decode('ascii')
+    check('IO2c CRLF read in binary mode', jio.parse_jpar(raw) == jio.parse_jpar(txt))
+
+
+def test_io2e_reader_column_errors():
+    p = generated_files()[3]
+    try:
+        jdio.read_data_file(p, columns={'x': 'q', 'y': 'nosuch', 'yerr': None})
+        check('IO2e missing column raises', False)
+    except (KeyError, ValueError) as ex:
+        msg = str(ex)
+        check('IO2e missing column raises, naming column and file',
+              'nosuch' in msg and os.path.basename(p) in msg)
+
+
 def main():
     app = QApplication.instance() or QApplication([])
-    for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash):
+    for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
+              test_io1_roundtrip, test_io1b_compile, test_io1c_columns_embedded,
+              test_io1d_same_basename, test_io1e_build_model, test_io2_old_files_load,
+              test_io2d_moved_files, test_io2b_new_file_old_parser, test_io2c_crlf,
+              test_io2e_reader_column_errors):
         t()
     return finish()
 

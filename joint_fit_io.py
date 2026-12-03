@@ -42,13 +42,41 @@ Grammar
     #Dataset: <path2>
     ...
     #Shared:
+    #Priors:                    (optional, WS3)
+    <master_key>\t<mu>\t<sigma>
+    #SharedExpr:                (optional, WS3)
+    <master_key>\t<expr>
     #group\tbare=<0|1>\tname=<master_name or ->
     <path>\t<local_key>
     <path>\t<local_key>
     #group\t...
+
+WS3 additions (spec 24 3.2), all backward compatible in both directions:
+    * ``#FitRange=`` is written with ``repr(float)`` (full precision); '%g' still reads.
+    * per dataset, after ``#Raw:``: ``#Columns=x:<c>;y:<c>;yerr:<c|None>`` (the data
+      columns used; absent -> the reader's default), ``#Embedded: <name>``,
+      ``#EmbeddedCov: <name>``, ``#EmbeddedMask: <name>`` (the dataset's data /
+      full covariance / full-length mask live in a library entry's .npz, keyed by
+      ``<name>``, the entry name at save time).
+    * ``#Dataset:``, ``#Cov:``, ``#Raw:`` and a ``fname`` fixed parameter may be
+      relative: a relative path resolves against the folder containing the .jpar.
+    * ``#Priors:`` and ``#SharedExpr:`` come right after ``#Shared:`` and BEFORE the
+      first ``#group``. That order is load-bearing: a pre-WS3 parser treats a data
+      line after ``#Shared:`` as a share endpoint only once a ``#group`` has started,
+      so it drops these lines instead of misreading them as endpoints.
+
+``jpar_text`` / ``spec_from_jpar`` (WS3) write and read a whole joint fit from a
+``JointFitSpec`` without the GUI; ``build_model`` builds a model instance from a
+parsed block. No widgets, no dialogs.
 """
 
 from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from importlib import import_module
+
+import numpy as np
 
 # keys on a model's __dict__ that are NOT user "fixed parameters"
 _SPECIAL_KEYS = ('x', 'params', 'choices', 'output_params', '__mpar__', 'filepaths')
@@ -185,7 +213,7 @@ def apply_block(model, fixed_lines, sfit_lines, mfit_lines):
 # --------------------------------------------------------------------------- #
 #  format a .jpar
 # --------------------------------------------------------------------------- #
-def format_jpar(settings, blocks, shares):
+def format_jpar(settings, blocks, shares, priors=None, shared_exprs=None):
     """Assemble a ``.jpar`` string.
 
     settings : dict with 'fit_range','fit_method','fit_scale','fit_iterations'
@@ -197,8 +225,12 @@ def format_jpar(settings, blocks, shares):
         'collimits' is the per-dataset 'name:lo:hi;...' limits on NON-x columns
         (blank => none). Unknown '#' lines are skipped by the parser, so old and
         new files load in either direction.
+        WS3, optional per block: 'columns' ({'x','y','yerr'} names), and
+        'embedded' / 'embedded_cov' / 'embedded_mask' (the entry name, or falsy).
     shares   : list of dicts {'bare':bool,'name':str|None,
                               'endpoints':[(path, local_key), ...]}
+    priors   : optional {master_key: (mu, sigma)} -> a '#Priors:' section
+    shared_exprs : optional {master_key: expr} -> a '#SharedExpr:' section
     """
     out = [_MAGIC,
            '#Fit Range=%s' % settings.get('fit_range', ''),
@@ -206,7 +238,8 @@ def format_jpar(settings, blocks, shares):
            '#Fit Method=%s' % settings.get('fit_method', ''),
            '#Fit Scale=%s' % settings.get('fit_scale', ''),
            '#Fit Iterations=%s' % settings.get('fit_iterations', '')]
-    if any(b.get('cov') for b in blocks):     # files without a covariance stay unchanged
+    if any(b.get('cov') or b.get('embedded_cov') for b in blocks):
+        # files without a covariance stay unchanged
         out.append('#CovMode: %s' % (settings.get('cov_mode') or 'model'))
     if settings.get('rescale_errors'):        # opt-in error rescaling (WS2 6.3); off = no line
         out.append('#RescaleErrors: %s' % settings['rescale_errors'])
@@ -222,6 +255,12 @@ def format_jpar(settings, blocks, shares):
             out.append('#Cov: %s' % b['cov'])
         if b.get('raw'):
             out.append('#Raw: %s' % b['raw'])
+        if b.get('columns'):
+            out.append('#Columns=%s' % format_columns(b['columns']))
+        for key, tag in (('embedded', '#Embedded: '), ('embedded_cov', '#EmbeddedCov: '),
+                         ('embedded_mask', '#EmbeddedMask: ')):
+            if b.get(key):
+                out.append(tag + str(b[key]))
         out.append('#Fixed Parameters:')
         out.append('#param\tvalue')
         out.extend(b.get('fixed', []))
@@ -232,6 +271,15 @@ def format_jpar(settings, blocks, shares):
         out.append('#param\tvalue\tfit\tmin\tmax\texpr\tbrute_step')
         out.extend(b.get('mfit', []))
     out.append('#Shared:')
+    # before the first #group: see the module docstring (old parsers drop these)
+    if priors:
+        out.append('#Priors:')
+        for k, (mu, sig) in priors.items():
+            out.append('%s\t%r\t%r' % (k, float(mu), float(sig)))
+    if shared_exprs:
+        out.append('#SharedExpr:')
+        for k, ex in shared_exprs.items():
+            out.append('%s\t%s' % (k, ex))
     for g in shares:
         out.append('#group\tbare=%d\tname=%s' % (1 if g.get('bare') else 0,
                                                   g.get('name') or '-'))
@@ -249,7 +297,12 @@ def parse_jpar(text):
 
     Each block: path, category, func, xrange, cov, raw, and the three parsed
     section line-lists 'fixed'/'sfit'/'mfit' (data lines only, comments stripped).
-    Each share: {'bare':bool,'name':str|None,'endpoints':[(path,local_key),...]}."""
+    Each share: {'bare':bool,'name':str|None,'endpoints':[(path,local_key),...]}.
+
+    WS3: each block also has 'columns' (dict or None), 'embedded', 'embedded_cov',
+    'embedded_mask' (bool) and 'embedded_name' (the name on those lines, or None);
+    the result also has 'priors' {master: (mu, sigma)} and 'shared_exprs'
+    {master: expr}. ``splitlines`` makes CRLF and LF files parse identically."""
     lines = text.splitlines()
     if not lines or not lines[0].startswith('#XModFit Joint Fit'):
         raise ValueError('not a .jpar file (missing magic header)')
@@ -257,10 +310,13 @@ def parse_jpar(text):
     settings = {}
     blocks = []
     shares = []
+    priors = {}
+    shared_exprs = {}
     cur = None            # current block dict
     section = None        # 'fixed'|'sfit'|'mfit' within a block
     in_shares = False
     cur_group = None
+    tail = None           # 'priors'|'exprs' after '#Shared:', until the next '#group'
 
     def _finish_group():
         nonlocal cur_group
@@ -290,9 +346,25 @@ def parse_jpar(text):
             cur = {'path': line.split(':', 1)[1].strip(), 'category': '', 'func': '',
                    'xrange': '', 'fitrange': '', 'collimits': '',
                    'cov': None, 'raw': None,
+                   'columns': None, 'embedded': False, 'embedded_cov': False,
+                   'embedded_mask': False, 'embedded_name': None,
                    'fixed': [], 'sfit': [], 'mfit': []}
-            blocks.append(cur); section = None; in_shares = False
+            blocks.append(cur); section = None; in_shares = False; tail = None
             continue
+        if line.startswith('#Columns='):
+            if cur is not None: cur['columns'] = parse_columns(line.split('=', 1)[1])
+            continue
+        if line.startswith(('#EmbeddedCov:', '#EmbeddedMask:', '#Embedded:')):
+            tag, _, nm = line.partition(':')
+            if cur is not None:
+                cur[{'#EmbeddedCov': 'embedded_cov', '#EmbeddedMask': 'embedded_mask',
+                     '#Embedded': 'embedded'}[tag]] = True
+                cur['embedded_name'] = nm.strip() or cur['embedded_name']
+            continue
+        if line.startswith('#Priors:'):
+            tail = 'priors'; section = None; continue
+        if line.startswith('#SharedExpr:'):
+            tail = 'exprs'; section = None; continue
         if line.startswith('#Category:'):
             if cur is not None: cur['category'] = line.split(':', 1)[1].strip()
             continue
@@ -324,6 +396,7 @@ def parse_jpar(text):
             in_shares = True; section = None; continue
         if in_shares and line.startswith('#group'):
             _finish_group()
+            tail = None
             bare = 'bare=1' in line
             name = None
             for tok in line.split('\t'):
@@ -335,6 +408,19 @@ def parse_jpar(text):
         if line.startswith('#'):
             continue  # a column-header comment (#param ...) or unknown comment
         # data line
+        if tail == 'priors':
+            toks = line.split('\t')
+            if len(toks) >= 3:
+                try:
+                    priors[toks[0]] = (float(toks[1]), float(toks[2]))
+                except ValueError:
+                    pass
+            continue
+        if tail == 'exprs':
+            if '\t' in line:
+                k, ex = line.split('\t', 1)
+                shared_exprs[k] = ex
+            continue
         if in_shares:
             if cur_group is not None and '\t' in line:
                 path, lkey = line.split('\t', 1)
@@ -342,7 +428,8 @@ def parse_jpar(text):
         elif cur is not None and section is not None:
             cur[section].append(line)
     _finish_group()
-    return {'settings': settings, 'blocks': blocks, 'shares': shares}
+    return {'settings': settings, 'blocks': blocks, 'shares': shares,
+            'priors': priors, 'shared_exprs': shared_exprs}
 
 
 def jpar_cov_mode(parsed):
@@ -370,6 +457,488 @@ def jpar_rescale(parsed):
     if toks and toks[0] == 'per_dataset':
         return 'per_dataset', 'inflate_only' in toks[1:]
     return None, False
+
+
+# --------------------------------------------------------------------------- #
+#  WS3: GUI-independent .jpar writing and reading (spec 24 3.1-3.3)
+# --------------------------------------------------------------------------- #
+@dataclass
+class JointSettings:
+    """The global fit settings a ``.jpar`` records (all strings, as in the file).
+
+    ``cov_mode`` is 'model' | 'data' | None; ``rescale_errors`` is the
+    ``#RescaleErrors:`` value (e.g. ``'per_dataset inflate_only'``) or None. On read,
+    ``cov_mode`` is the mode the file resolves to (``jpar_cov_mode``) when the file
+    has a covariance or a ``#CovMode:`` line, else None."""
+    fit_range: str = ''
+    column_limits: str = ''
+    fit_method: str = ''
+    fit_scale: str = ''
+    fit_iterations: str = ''
+    cov_mode: str | None = None
+    rescale_errors: str | None = None
+
+
+@dataclass
+class LoadReport:
+    """What ``spec_from_jpar`` did with each dataset block (paths as resolved)."""
+    loaded_from_disk: list = field(default_factory=list)   # [path]
+    not_found: list = field(default_factory=list)          # [path]
+    skipped: list = field(default_factory=list)            # [(path or name, reason)]
+    notes: list = field(default_factory=list)              # [str]
+
+
+class ModelBuildError(Exception):
+    """A model instance could not be built from a ``.jpar`` block."""
+
+    def __init__(self, func, reason):
+        self.func, self.reason = func, reason
+        Exception.__init__(self, 'model %s could not be built: %s' % (func, reason))
+
+
+def category_of_func(funcname):
+    """Find which Functions/<category>/ folder defines <funcname>.py.
+
+    Moved from ``xmodfit._category_of_func``: the current directory's Functions/
+    first (as before), then the one next to this module."""
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Functions')
+    for base in (os.path.join(os.curdir, 'Functions'), here):
+        try:
+            for cat in os.listdir(base):
+                d = os.path.join(base, cat)
+                if os.path.isdir(d) and os.path.exists(os.path.join(d, funcname + '.py')):
+                    return cat
+        except Exception:
+            pass
+    return None
+
+
+def parse_fitrange(text):
+    """Parse a per-dataset '#FitRange=<xmin>:<xmax>' value into (xmin, xmax).
+
+    Either side may be blank (-> None -> global-Xrange fallback). Returns
+    (None, None) for a missing/blank/malformed value. (Moved from
+    ``xmodfit._parse_fitrange``.)"""
+    if not text or ':' not in text:
+        return None, None
+    lo, _, hi = text.partition(':')
+
+    def _f(s):
+        s = s.strip()
+        if s == '':
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    return _f(lo), _f(hi)
+
+
+def parse_column_limits(text):
+    """'qxy:0.9:1.7;qz::0.8' -> {name: (lo, hi)} (as ``xmodfit._parse_column_limits``)."""
+    out = {}
+    for rec in str(text or '').strip().split(';'):
+        if not rec.strip():
+            continue
+        parts = rec.split(':')
+        if len(parts) < 3:
+            continue
+        name = parts[0].strip()
+
+        def _f(t):
+            t = t.strip()
+            if t == '':
+                return None
+            try:
+                return float(t)
+            except ValueError:
+                return None
+        lo, hi = _f(parts[1]), _f(parts[2])
+        if name and name != 'x' and not (lo is None and hi is None):
+            out[name] = (lo, hi)
+    return out
+
+
+def format_column_limits(limits):
+    """{name: (lo, hi)} -> 'name:lo:hi;...' (sorted, 'x' dropped, repr precision)."""
+    recs = []
+    for c in sorted(k for k in (limits or {}) if k != 'x'):
+        v = limits[c]
+        if v is None:
+            continue
+        lo, hi = v
+        recs.append('%s:%s:%s' % (c, '' if lo is None else repr(float(lo)),
+                                  '' if hi is None else repr(float(hi))))
+    return ';'.join(recs)
+
+
+def format_columns(columns):
+    """{'x': c, 'y': c, 'yerr': c | None} -> 'x:<c>;y:<c>;yerr:<c|None>'."""
+    keys = [k for k in ('x', 'y', 'yerr') if k in columns] + \
+           [k for k in columns if k not in ('x', 'y', 'yerr')]
+    return ';'.join('%s:%s' % (k, columns[k]) for k in keys)
+
+
+def parse_columns(text):
+    """Inverse of ``format_columns``; 'None' -> None. Blank -> None."""
+    out = {}
+    for rec in str(text or '').split(';'):
+        if ':' not in rec:
+            continue
+        k, _, v = rec.partition(':')
+        v = v.strip()
+        out[k.strip()] = None if v in ('None', '') else v
+    return out or None
+
+
+def _path_part(name):
+    """The path part of a GUI dataset key '<n><>path' (the name itself otherwise)."""
+    return name.split('<>', 1)[1] if '<>' in name else name
+
+
+def _portable(path, base_dir):
+    """``path`` relative to ``base_dir`` with '/' separators when possible; as given
+    when ``base_dir`` is None or the two are on different drives."""
+    if not path or base_dir is None or path.startswith('<'):   # '<in memory>', '<dict>'
+        return path
+    try:
+        rel = os.path.relpath(os.path.abspath(path), os.path.abspath(base_dir))
+    except ValueError:                      # another drive (Windows)
+        return path
+    return rel.replace(os.sep, '/')
+
+
+def _resolve(path, base_dir):
+    """A ``.jpar`` path as a file path: absolute paths as written, relative ones
+    against ``base_dir`` (the folder containing the .jpar)."""
+    if not path:
+        return path
+    if os.path.isabs(path):
+        return path
+    return os.path.abspath(os.path.join(base_dir or os.curdir, path))
+
+
+def loaded_key_for_path(data, path):
+    """Map a file PATH to a key of a host ``data`` dict ("<num><>path"), matching on
+    the path portion (the <num> prefix is volatile). Full resolved path first, then a
+    unique-basename fallback; None if not loaded (as ``xmodfit._loaded_key_for_path``)."""
+    target = os.path.normcase(os.path.abspath(path))
+    keys = list((data or {}).keys())
+    for k in keys:
+        if os.path.normcase(os.path.abspath(_path_part(k))) == target:
+            return k
+    base = os.path.basename(path)
+    cand = [k for k in keys if os.path.basename(_path_part(k)) == base]
+    return cand[0] if len(cand) == 1 else None
+
+
+def _xrange_of(model):
+    """The model x-grid expression: the GUI's ``_xmod_xexpr`` when the model carries
+    one, else an exact ``np.linspace`` of ``model.x``, else ''."""
+    ex = getattr(model, '_xmod_xexpr', None)
+    if ex:
+        return ex
+    x = getattr(model, 'x', None)
+    try:
+        x = np.asarray(x, dtype=float)
+    except (TypeError, ValueError):
+        return ''
+    if x.ndim != 1 or x.size < 2:
+        return ''
+    expr = 'np.linspace(%r, %r, %d)' % (float(x[0]), float(x[-1]), x.size)
+    if np.array_equal(np.linspace(float(x[0]), float(x[-1]), x.size), x):
+        return expr
+    return ''
+
+
+def _category_of_model(model):
+    func = type(model).__name__
+    cat = category_of_func(func)
+    if cat:
+        return cat
+    parts = type(model).__module__.split('.')
+    if len(parts) == 3 and parts[0] == 'Functions':
+        return parts[1]
+    return ''
+
+
+def _fmt_window(lo, hi):
+    if lo is None and hi is None:
+        return ''
+    return '%s:%s' % ('' if lo is None else repr(float(lo)),
+                      '' if hi is None else repr(float(hi)))
+
+
+def jpar_text(spec, settings, base_dir=None, embedded_names=()):
+    """The full ``.jpar`` text for a ``JointFitSpec`` (what ``xmodfit.saveJointFit``
+    writes, built from the spec alone).
+
+    Dataset, covariance and raw paths are written relative to ``base_dir`` when it is
+    given and possible (else as stored). Windows are written at full precision.
+    ``embedded_names`` (or ``entry.embedded``) marks datasets whose data is not in a
+    file: their block is ``#Dataset: <name>`` plus ``#Embedded: <name>``. When
+    ``settings.cov_mode`` / ``settings.rescale_errors`` are None the spec's own
+    ``covariance_mode`` / ``rescale_errors`` are written. An entry without a model
+    instance is not written (as the GUI)."""
+    st = settings if settings is not None else JointSettings()
+    rescale = st.rescale_errors
+    if rescale is None and getattr(spec, 'rescale_errors', None):
+        rescale = spec.rescale_errors + (' inflate_only'
+                                         if getattr(spec, 'rescale_inflate_only', False)
+                                         else '')
+    sdict = {'fit_range': st.fit_range, 'column_limits': st.column_limits,
+             'fit_method': st.fit_method, 'fit_scale': st.fit_scale,
+             'fit_iterations': st.fit_iterations,
+             'cov_mode': st.cov_mode or getattr(spec, 'covariance_mode', None),
+             'rescale_errors': rescale}
+    embedded_names = set(embedded_names or ())
+    label = {}                                   # entry name -> '#Dataset:' string
+    blocks = []
+    for e in spec.datasets:
+        emb = bool(getattr(e, 'embedded', False)) or e.name in embedded_names
+        label[e.name] = e.name if emb else _portable(_path_part(e.name), base_dir)
+        if e.model is None:
+            continue
+        fixed, sfit, mfit = dump_model(e.model)
+        blocks.append({
+            'path': label[e.name], 'category': _category_of_model(e.model),
+            'func': type(e.model).__name__, 'xrange': _xrange_of(e.model),
+            'fitrange': _fmt_window(e.fit_xmin, e.fit_xmax),
+            'collimits': format_column_limits(e.limits) if e.limits else '',
+            'cov': _portable(e.cov_path, base_dir) if e.cov_path else None,
+            'raw': _portable(e.raw_path, base_dir) if e.raw_path else None,
+            'columns': getattr(e, 'columns', None),
+            'embedded': e.name if emb else None,
+            'embedded_cov': e.name if getattr(e, 'embedded_cov', False) else None,
+            'embedded_mask': e.name if getattr(e, 'embedded_mask', False) else None,
+            'fixed': fixed, 'sfit': sfit, 'mfit': mfit})
+    shares = []
+    for g in spec.groups:
+        eps = [(label.get(nm, _portable(_path_part(nm), base_dir)), lk)
+               for (nm, lk) in g.endpoints]
+        shares.append({'bare': g.bare, 'name': g.name, 'endpoints': eps})
+    return format_jpar(sdict, blocks, shares, priors=getattr(spec, 'priors', None),
+                       shared_exprs=getattr(spec, 'shared_exprs', None))
+
+
+def build_model(block, classes=None, base_dir=None):
+    """A fresh model INSTANCE from a parsed ``.jpar`` block, with its saved parameter
+    values applied (the body of ``xmodfit._build_joint_model``).
+
+    The class is ``classes[func]`` when given, else ``Functions.<category>.<func>``
+    (category from the block, or ``category_of_func`` when blank). A relative
+    ``fname`` fixed parameter resolves against ``base_dir``. Raises
+    ``ModelBuildError(func, reason)`` when the class cannot be found or built, or the
+    saved values cannot be applied."""
+    func = block.get('func') or ''
+    if not func:
+        raise ModelBuildError('<none>', 'the block names no #Function:')
+    if classes and func in classes:
+        cls = classes[func]
+    else:
+        category = block.get('category') or category_of_func(func)
+        if not category:
+            raise ModelBuildError(func, 'no Functions/<category>/%s.py found' % func)
+        module = 'Functions.%s.%s' % (category, func)
+        try:
+            cls = getattr(import_module(module), func)
+        except Exception as ex:
+            raise ModelBuildError(func, 'cannot import %s (%s: %s)'
+                                  % (module, type(ex).__name__, ex))
+    # a PDB model must construct against a real file: pull fname from the block
+    fixed = list(block.get('fixed', []))
+    fname = None
+    for i, line in enumerate(fixed):
+        k, _, v = line.partition('\t')
+        if k == 'fname':
+            if (base_dir is not None and v and v not in ('None', 'none')
+                    and not os.path.isabs(v)):
+                v = os.path.abspath(os.path.join(base_dir, v))
+                fixed[i] = 'fname\t' + v
+            fname = v
+    try:
+        m = cls(fname=fname) if fname else cls()
+    except Exception:
+        try:
+            m = cls()
+        except Exception as ex:
+            raise ModelBuildError(func, 'the constructor failed (%s: %s)'
+                                  % (type(ex).__name__, ex))
+    try:
+        m.x = eval(block.get('xrange') or 'np.linspace(0.0,1.0,100)',
+                   {'np': np, 'numpy': np})
+    except Exception:
+        pass
+    if getattr(m, 'params', None) is None:
+        m.init_params()
+    try:
+        apply_block(m, fixed, block.get('sfit', []), block.get('mfit', []))
+    except Exception as ex:
+        raise ModelBuildError(func, 'the saved parameters could not be applied (%s: %s)'
+                              % (type(ex).__name__, ex))
+    return m
+
+
+def _next_number(data):
+    nums = []
+    for k in (data or {}):
+        head = k.split('<>', 1)[0] if '<>' in k else ''
+        if head.isdigit():
+            nums.append(int(head))
+    return (max(nums) + 1) if nums else 0
+
+
+def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedded=None):
+    """Rebuild a ``JointFitSpec`` from ``.jpar`` text, without the GUI (what
+    ``xmodfit.loadJointFit`` does, minus the dialogs).
+
+    Returns ``(spec, settings, data_out, report)``:
+      * ``spec`` -- one entry per block that could be loaded, named by the host key
+        it matched, else ``'<n><>' + abspath`` (n continuing past the host's keys),
+        or, for an embedded dataset, its name; share groups, priors, master-level
+        expressions, covariance mode and error rescaling restored.
+      * ``settings`` -- a ``JointSettings``.
+      * ``data_out`` -- ``{entry name: {curve: {'x','y','yerr'}}}`` for every entry:
+        the host's own dict objects for matched keys, freshly read curves otherwise.
+      * ``report`` -- a ``LoadReport``.
+
+    ``data`` is the host's loaded ``data`` dict, matched first (full resolved path,
+    then a unique basename). Other files are read with ``joint_data_io.read_data_file``
+    using the block's ``#Columns=``. A missing file calls ``resolve(path) -> str |
+    None``. ``classes`` is passed to ``build_model``. ``embedded`` is
+    ``{name: {'x','y','yerr','cov','mask'}}`` for ``#Embedded*`` blocks."""
+    import joint_data_io as jdio
+    from joint_fit_spec import JointFitSpec
+
+    parsed = parse_jpar(text)
+    s = parsed.get('settings', {})
+    report = LoadReport()
+    spec = JointFitSpec()
+    data = data if data is not None else {}
+    embedded = embedded or {}
+    data_out = {}
+    nxt = _next_number(data)
+    label_to_name = {}
+
+    def _find(path, what):
+        """A resolved path that exists, via ``resolve`` when needed, else None."""
+        if os.path.exists(path):
+            return path
+        if resolve is not None:
+            try:
+                q = resolve(path)
+            except Exception as ex:          # a callback failure must not stop the load
+                report.notes.append('resolve(%s) failed (%s: %s)'
+                                    % (path, type(ex).__name__, ex))
+                q = None
+            if q and os.path.exists(q):
+                report.notes.append('%s %s not found at %s; using %s'
+                                    % (what, os.path.basename(path), path, q))
+                return q
+        return None
+
+    for b in parsed['blocks']:
+        label = b['path']
+        emb_name = b.get('embedded_name') or label
+        emb = embedded.get(emb_name)
+        frame = None
+        if b.get('embedded'):
+            if emb is None:
+                report.skipped.append((label, 'embedded dataset: its data is stored in '
+                                              'a library entry, not in this file'))
+                continue
+            path, host_key = None, None
+        else:
+            path = _resolve(label, base_dir)
+            host_key = loaded_key_for_path(data, path) if data else None
+            if host_key is None:
+                found = _find(path, 'data file')
+                if found is None:
+                    report.not_found.append(path)
+                    continue
+                path = found
+        try:
+            model = build_model(b, classes=classes, base_dir=base_dir)
+        except ModelBuildError as ex:
+            report.skipped.append((path or label, str(ex)))
+            continue
+        if b.get('embedded'):
+            name = label
+            curves = {'embedded': {'x': np.asarray(emb['x'], float),
+                                   'y': np.asarray(emb['y'], float),
+                                   'yerr': (np.ones(len(emb['x'])) if emb.get('yerr') is None
+                                            else np.asarray(emb['yerr'], float))}}
+        elif host_key is not None:
+            name, curves = host_key, data[host_key]
+        else:
+            try:
+                curves, frame, _meta = jdio.read_data_file(path, columns=b.get('columns'))
+            except (OSError, ValueError, KeyError) as ex:
+                report.skipped.append((path, 'could not read the data file (%s)'
+                                       % (ex.args[0] if isinstance(ex, KeyError) and ex.args
+                                          else ex)))
+                continue
+            name = '%d<>%s' % (nxt, path)
+            nxt += 1
+            report.loaded_from_disk.append(path)
+        lo, hi = parse_fitrange(b.get('fitrange'))
+        limits = parse_column_limits(b.get('collimits') or '') or None
+        cov_path = _resolve(b.get('cov'), base_dir) if b.get('cov') else None
+        raw_path = _resolve(b.get('raw'), base_dir) if b.get('raw') else None
+        if cov_path and not os.path.exists(cov_path):
+            cov_path = _find(cov_path, 'covariance file') or cov_path  # compile notes it
+        if raw_path and not os.path.exists(raw_path):
+            raw_path = _find(raw_path, 'raw file') or raw_path
+        e = spec.add_dataset(name, model=model, cov_path=cov_path, raw_path=raw_path,
+                             fit_xmin=lo, fit_xmax=hi, limits=limits)
+        e.columns = b.get('columns')
+        e.embedded = bool(b.get('embedded'))
+        e.embedded_cov = bool(b.get('embedded_cov'))
+        e.embedded_mask = bool(b.get('embedded_mask'))
+        if e.embedded_cov:
+            if emb is not None and emb.get('cov') is not None:
+                e.cov = emb['cov']
+            else:
+                report.notes.append('%s: its covariance is stored in a library entry, '
+                                    'not in this file; fitted without it' % name)
+        if e.embedded_mask:
+            if emb is not None and emb.get('mask') is not None:
+                e.mask = np.asarray(emb['mask'], dtype=bool)
+            else:
+                report.notes.append('%s: its fit mask is stored in a library entry, '
+                                    'not in this file; fitted without it' % name)
+        elif limits:
+            if frame is None and path is not None:
+                try:
+                    _c, frame, _m = jdio.read_data_file(path, columns=b.get('columns'))
+                except (OSError, ValueError, KeyError) as ex:
+                    report.notes.append('%s: column limits not applied (%s)' % (name, ex))
+            if frame is not None:
+                e.mask = jdio.column_mask(frame, limits)
+        data_out[name] = curves
+        label_to_name[label] = name
+
+    for g in parsed['shares']:
+        eps = [(label_to_name[p], lk) for (p, lk) in g['endpoints'] if p in label_to_name]
+        if len(eps) >= 2:
+            spec.set_shared_endpoints(eps, bare=g.get('bare', False),
+                                      master_name=g.get('name'))
+    mode, note = jpar_cov_mode(parsed)
+    spec.covariance_mode = mode
+    spec.covariance_notes = [note] if note else []
+    spec.rescale_errors, spec.rescale_inflate_only = jpar_rescale(parsed)
+    spec.priors = dict(parsed.get('priors', {}))
+    spec.shared_exprs = dict(parsed.get('shared_exprs', {}))
+    has_cov = bool(s.get('cov_mode')) or any(b.get('cov') or b.get('embedded_cov')
+                                             for b in parsed['blocks'])
+    settings = JointSettings(fit_range=s.get('fit_range', ''),
+                             column_limits=s.get('column_limits', ''),
+                             fit_method=s.get('fit_method', ''),
+                             fit_scale=s.get('fit_scale', ''),
+                             fit_iterations=s.get('fit_iterations', ''),
+                             cov_mode=mode if has_cov else None,
+                             rescale_errors=s.get('rescale_errors'))
+    return spec, settings, data_out, report
 
 
 def parse_par(text):

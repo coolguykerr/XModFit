@@ -83,6 +83,15 @@ class DatasetEntry:
                  mask itself is built by the HOST (which owns the DataFrames) and
                  passed to compile(), because this module is deliberately free of
                  XModFit data structures.
+    columns    : optional {'x','y','yerr'} data-file column names the dataset was
+                 read with (the .jpar '#Columns=' line); None -> reader default.
+    embedded   : True when the dataset has no file (its arrays live in a library
+                 entry; '#Embedded:').
+    embedded_cov / embedded_mask : the covariance / full-length mask live in a
+                 library entry ('#EmbeddedCov:' / '#EmbeddedMask:').
+    mask       : optional full-length boolean fit mask, used by compile() when no
+                 ``masks`` dict is passed (built by joint_fit_io.spec_from_jpar from
+                 the column limits, or from an embedded mask).
     """
     name: str
     model_class: Optional[type] = None
@@ -95,6 +104,11 @@ class DatasetEntry:
     cov: Optional[object] = None
     cov_inherited: bool = False
     cov_mode: Optional[str] = None
+    columns: Optional[Dict[str, Optional[str]]] = None
+    embedded: bool = False
+    embedded_cov: bool = False
+    embedded_mask: bool = False
+    mask: Optional[np.ndarray] = None
 
 
 # --------------------------------------------------------------------------- #
@@ -150,6 +164,12 @@ class JointFitSpec:
         # the .jpar '#RescaleErrors:' line; copied onto the JointFit by compile()
         self.rescale_errors: Optional[str] = None
         self.rescale_inflate_only: bool = False
+        # Gaussian priors {master_key: (mu, sigma)} and master-level expressions
+        # {master_key: expr}, applied by compile() after build_master_params
+        # (JointFit.set_priors / set_shared_expr); persisted as the .jpar
+        # '#Priors:' / '#SharedExpr:' sections (WS3).
+        self.priors: Dict[str, Tuple[float, float]] = {}
+        self.shared_exprs: Dict[str, str] = {}
 
     # ---- dataset selection / add / remove --------------------------------- #
     def add_dataset(self, name, model_class=None, model=None,
@@ -302,6 +322,9 @@ class JointFitSpec:
         ``build_master_params(groups=...)``. ``on_mismatch`` ('raise' | 'first')
         is passed through: a share-group whose endpoints disagree on
         min/max/vary raises ``ShareMismatchError`` unless it is 'first'.
+        ``masks`` None -> each entry's own ``mask`` (when it has one). ``priors`` and
+        ``shared_exprs`` are applied after ``build_master_params``; a key that is not
+        a master parameter is dropped with a warning.
         """
         if len(self.datasets) < 2:
             raise ValueError("a joint fit needs at least 2 datasets")
@@ -313,6 +336,8 @@ class JointFitSpec:
                 "They were removed from the Data list; call prune_missing() "
                 "(the GUI does this on data removal) or re-add them." % missing)
 
+        if masks is None:
+            masks = {e.name: e.mask for e in self.datasets if e.mask is not None}
         jf = JointFit()
         jf.covariance_mode = self.covariance_mode
         jf.rescale_errors = self.rescale_errors
@@ -355,12 +380,23 @@ class JointFitSpec:
                                       "bare": g.bare, "name": g.name})
 
         jf.build_master_params(groups=engine_groups or None, on_mismatch=on_mismatch)
+        for k, ex in (self.shared_exprs or {}).items():
+            if k in jf.master_params:
+                jf.set_shared_expr(k, ex)
+        priors = {k: v for k, v in (self.priors or {}).items() if k in jf.master_params}
+        if priors:
+            jf.set_priors(priors)
         # 01 6.14: only the first curve of a dataset enters the fit. Appended
         # after build_master_params, which resets the build-time warnings.
         for (nm, n, ck) in multi_curve:
             jf.warnings.append("dataset %s has %d curves; only the first (%s) "
                                "enters the joint fit" % (nm, n, ck))
         jf.warnings.extend(self.covariance_notes)
+        for what, d in (('expression', self.shared_exprs), ('prior', self.priors)):
+            for k in (d or {}):
+                if k not in jf.master_params:
+                    jf.warnings.append("%s on %r dropped: no such master parameter"
+                                       % (what, k))
         for e in self.datasets:             # one mode per joint fit (T8 ruling; M3)
             if e.cov_inherited and e.cov_mode and e.cov_mode != self.covariance_mode:
                 jf.warnings.append(

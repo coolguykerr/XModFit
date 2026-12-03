@@ -59,7 +59,7 @@ def _read_frame(path):
             arr = arr.reshape(-1, 1) if frame.shape[1] == 1 else arr.reshape(1, -1)
         if arr.shape == frame.shape:
             frame = pd.DataFrame(arr, columns=list(frame.columns))
-    except Exception:
+    except ValueError:
         pass
     if names is None:
         frame.columns = ['Col_%d' % i for i in range(frame.shape[1])]
@@ -73,7 +73,9 @@ def read_data_file(path, columns=None):
     ``curves`` is ``{y_col_name: {'x', 'y', 'yerr'}}`` (XModFit's ``data[key]`` shape
     with one curve). ``columns`` is ``{'x': name, 'y': name, 'yerr': name | None}``;
     the default is x = column 0, y = column 1, yerr = column 2 when there are three
-    or more columns, otherwise ones. Raises FileNotFoundError naming ``path``.
+    or more columns, otherwise ones. Raises FileNotFoundError naming ``path``, and
+    KeyError naming the column and the file when ``columns`` names a column the file
+    does not have.
     """
     if not os.path.exists(os.path.abspath(path)):
         raise FileNotFoundError('data file not found: %s' % path)
@@ -86,6 +88,11 @@ def read_data_file(path, columns=None):
         ec = names[2] if len(names) > 2 else None
     else:
         xc, yc, ec = columns['x'], columns['y'], columns.get('yerr')
+        missing = [c for c in (xc, yc, ec) if c is not None and c not in names]
+        if missing:
+            raise KeyError('data file %s has no column %s (columns: %s)'
+                           % (path, ', '.join(repr(c) for c in missing),
+                              ', '.join(str(c) for c in names)))
     x = np.array(frame[xc].values)
     y = np.array(frame[yc].values)
     yerr = np.ones_like(x) if ec is None else np.array(frame[ec].values)
