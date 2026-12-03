@@ -144,6 +144,11 @@ already found to be stated against a superseded implementation.
 - Analytic Jacobian: 261 -> 41 model calls, gated at `nvarys >= 4` because a loss was
   measured below that.
 - `projected_area` matches XPR's Green's-theorem union area to 0.07-0.31% at `fslice=0.5`.
+- (01 claim 9, added 2026-12-03) `.jpar` round-trips old and new files in either
+  direction: **PARTLY CONFIRMED 2026-12-03 by WS3** (`validate_joint_library.py` IO2, IO2b,
+  IO2c: a pre-WS3 GUI-form file, including a block with no `#FitRange=`, loads in the new
+  code; a new file read by a frozen copy of the pre-WS3 parser gives the same blocks, shares
+  and settings). Still open: a pre-August build (no column-limit code) reading a new file.
 
 ## 7. P4 — never exercised live
 

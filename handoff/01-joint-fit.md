@@ -388,6 +388,25 @@ datasets from their stored paths, rebuilds each model with `_build_joint_model`
 constructed), restores sharing via `set_shared_endpoints`, restores the global fit settings,
 and compiles a viewable `JointFit` flagged `_jpar_incomplete` if any dataset was skipped.
 
+**Since WS3 (2026-12-03)** the description above is the pre-WS3 state. Save/Load Joint Fit
+are thin wrappers over the Qt-free `joint_fit_io.jpar_text` / `spec_from_jpar` (and
+`build_model`, which `_build_joint_model` now wraps), and the grammar gained `#Columns=`,
+`#RescaleErrors:`, `#Embedded*`, `#Priors:`, `#SharedExpr:` and `#WindowIndex=`, with paths
+relative to the `.jpar`'s folder. The basename fallback now applies **only when the named
+file does not exist** (`joint_fit_io.loaded_key_for_path`, which the GUI's
+`_loaded_key_for_path` calls), so an existing file is never bound to a loaded namesake in
+another folder. Spec `24-spec-ws3-library.md` §3 has the details.
+
+**Fit library (WS3).** Joint fits can be stored, listed, compared without a refit and
+reopened as live fits (ready for MCMC when every file is found): `joint_fit_library.FitLibrary`,
+a folder `<name>.jfits/` of one `.jpar` + `.result.json` + `.snapshot.npz` per entry, with
+autosave of every finished fit when `jf.library` is set; comparisons and the per-dataset
+view in `joint_fit_compare.py`; starting values from another fit in `joint_fit_values.py`.
+In the GUI: **File > Fit library**. Design and implementation record:
+`24-spec-ws3-library.md` (§13); plan `25-plan-ws3-library.md`; tests
+`validate_joint_library.py`, `validate_joint_library_real.py`, `validate_jointfit_gui.py`
+(IO5, G1).
+
 **Headless / scripted use** (the covariance and footprint route, as used by the bilayer
 campaign's `run_fit.py`):
 
@@ -529,7 +548,7 @@ which upstream also touched for its new MCMC framework (`merge-with-upstream-dev
 | 6 | `rsplit('_', 2)` in `loadParameters` (cited as xmodfit.py ~3246/3254) tolerates the `d{i}_`/`g{gid}_` prefixes | `Joint_Fit_Routines.py:243-244`, `377-378` | Those line numbers are stale (the file has grown); locate the current `rsplit('_', 2)` sites and confirm a `__d0_Model_d_005`-style key round-trips through `.par` load |
 | 7 | Per-dataset parameter edits in the stock tables survive a re-`compile()` | `joint_fit_panel.py:31-33` | Edit a value for dataset 1, add a dataset (forces `_resync_all`), re-run, confirm the edit is in `jf.master_params['d1_...']` |
 | 8 | Fixed-parameter sharing across objectives is always correct for PDB models (`filepaths`) | `xmodfit.py:5854-5877`; `validate_jointfit_gui.py:165-170` | Run the GUI harness checks; additionally confirm a PDB swap re-reads the structure per objective rather than leaving a stale cached geometry |
-| 9 | `.jpar` round-trips old and new files in either direction (the `#FitRange=`/`#ColumnLimits=` additions are back-compatible) | `joint_fit_io.py:190-195`; `column-fit-limits.md` | Load a pre-August `.jpar` (no `#FitRange=`) and confirm `fit_xmin/fit_xmax` come out `None`; write a new one and load it in a build without the column-limit code |
+| 9 | `.jpar` round-trips old and new files in either direction (the `#FitRange=`/`#ColumnLimits=` additions are back-compatible) | `joint_fit_io.py:190-195`; `column-fit-limits.md` | Load a pre-August `.jpar` (no `#FitRange=`) and confirm `fit_xmin/fit_xmax` come out `None`; write a new one and load it in a build without the column-limit code. **PARTLY CONFIRMED 2026-12-03 (WS3)** by `validate_joint_library.py`: IO2 loads a pre-WS3 GUI-form `.jpar` (`'%g'` windows, absolute paths, no `#Columns=`, no `#CovMode:`, one block with no `#FitRange=`, which comes out `fit_xmin None`); IO2b parses a new file with a frozen copy of the pre-WS3 parser and gets the same blocks, shares and settings, the new lines ignored; IO2c: CRLF parses identically. Not checked: a build without the column-limit code (pre-August) reading a new file |
 | 10 | The `0.99*xmin` -> exact-bound change shifts `imin` by zero points on the real test data | `column-fit-limits.md` (measured claim) | Re-measure on `Data/i2_tim3_1000_test.txt` at its own `#Fit Range=0.026:0.550`; the note admits a one-point shift is possible for a datum in `[0.99*xmin, xmin)` |
 | 11 | Masks compose identically in `_build_chol` and `residual` (whitening rows aligned) | `Joint_Fit_Routines.py:474-479`, `532-536` | Run `validate_joint_mask.py`; add a case where the two datasets have *different* masks and a non-trivial `Sigma_logc` off-diagonal, and check the length guard is not the only protection **Seed scans and parallel MCMC sampling, 2026-11-06 (WS1, `98618c3`, `34650cc`):** the same frozen window mask now reaches the seed workers and the parallel log-probs; `validate_seed_mask.py` shows serial == parallel with a mask on, and differs from mask-off. Covariance-whitening side was covered 2026-11-04 (`validate_joint_gls.py` G4/G4b) |
 | 12 | The panel's headless-testable-with-a-stub-parent claim | `joint_fit_panel.py:6-8` | Instantiate `JointFitPanel(parent_app=stub)` with a stub exposing only the documented contract and confirm no `AttributeError` (the panel calls `_refresh_data_labels`, `_overlay_modifier_active`, `joint_model_for`, `confInterval_joint_emcee`, none of which are in the documented list) |

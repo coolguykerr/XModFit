@@ -713,7 +713,10 @@ re-review found no new Critical or Important issues. Remaining minors from it: c
   so the WS6 question is not answerable on that parametrisation without fixing or
   reparametrising the rho-d directions.
 - Open: leave-one-out deep-copies the models; this is untested for heavy or Julia-backed models.
-- Open: the GUI `.jpar` save/load drops `#RescaleErrors` until WS4.
+- ~~Open: the GUI `.jpar` save/load drops `#RescaleErrors` until WS4.~~ **Closed 2026-12-03 by
+  WS3 Task 12** (`8add1f0`, `642445d`): GUI Save/Load Joint Fit now run on the shared
+  `joint_fit_io.jpar_text` / `spec_from_jpar`, which write `#RescaleErrors:` and apply it on
+  load (`jpar_rescale`); test IO5 in `validate_jointfit_gui.py` (spec 24 §3.2 item 3, §13).
 - Deferred minors that remain: `quiet()` restores only listed state (caches and output_params of
   XLayersPDB-style models are not restored); Q1 does not exercise the `lp.expr` branch; K1 index case
   does not pin index-before-data ordering; windows compared as exact floats; `rescale` dict not

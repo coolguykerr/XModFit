@@ -233,6 +233,23 @@ must name the differing field.
 
 ## WS3 — Joint-fit library: store, list, reload, compare
 
+> **WS3 DONE 2026-12-03** (commits `720d2b0` to the Task 14 record commit, on `develop`, not pushed;
+> spec `24-spec-ws3-library.md`, which wins over this section where they differ; plan
+> `25-plan-ws3-library.md`; implementation record in spec 24 §13). Verified by
+> `validate_joint_library.py`, `validate_jointfit_gui.py` (IO5, G1),
+> `validate_joint_library_real.py` (real TIM3 and bilayer files) and the full
+> `tests/run_all.py`. Built: GUI-independent `.jpar` I/O and a Qt-free data reader, the
+> `FitLibrary` folder format with exact snapshots, autosave, reopening as a live fit ready
+> for MCMC, staleness and moved files, comparisons and the per-dataset view, starting values
+> from another fit, and a plain **File > Fit library** submenu in the GUI. The `#RescaleErrors`
+> GUI pass-through left to WS4 by WS2 is done. **Left to WS4** (spec 24 §8): a library panel or
+> table widget in place of the menu and text dialogs, column layout, sorting, multi-select,
+> colour for autosaved rows, structured (non-text) views of comparisons and of the dataset
+> history, folding the menu actions into the redesigned panels; plus the WS2 items still
+> open there (the GUI rescale control, the comparison-panel swap). Still open from spec 24
+> §2: "full snapshot vs numbers only", for the user to revisit with the sizes measured in
+> spec 24 §13.6.
+
 ### 3.1 Data model
 
 ```

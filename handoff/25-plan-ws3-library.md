@@ -1,5 +1,8 @@
 # WS3 Joint-Fit Library Implementation Plan
 
+**Status: executed 2026-12-03, all 14 tasks** (the checkboxes below were not ticked as the
+work went; the per-task commits, rulings and deviations are in spec 24 §13).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Joint fits become durable objects. They can be stored in a project library folder, listed, compared without a refit (whole fit against whole fit, or one dataset across many fits), and reopened as live fits ready to refit or to go straight into MCMC, and used as a source of starting values for other fits. All of it works from scripts and from the GUI.

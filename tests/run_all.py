@@ -76,6 +76,11 @@ REGISTRY = {
         'interp': 'cmcars', 'external': 'XPR-main/test_data, sibling of the repo',
         'slow': True, 'timeout': 900},
     'tests/recovered/test_gui_listing.py': {'interp': 'cmcars'},
+
+    # WS3 Task 14: the joint-fit library on the real TIM3 files (Data/) and the
+    # bilayer bundle (outside the repo); exits 77 when the TIM3 files are absent.
+    'validate_joint_library_real.py': {'external': 'bilayer bundle and TIM3 files',
+                                       'slow': True},
 }
 
 DEFAULT_TIMEOUT = 600
