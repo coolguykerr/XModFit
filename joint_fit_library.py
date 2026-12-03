@@ -415,14 +415,15 @@ def _mapper(old_base, new_base):
     return fn
 
 
-def _rewrite_jpar(text, fn):
+def _rewrite_jpar(text, fn, fname_fn=None):
     """``(text', paths)``: ``text`` with every file path mapped through ``fn`` --
     ``#Dataset:`` of file-backed blocks, ``#Cov:``, ``#Raw:``, the ``#Embedded*``
-    labels and share endpoints that name a file, and a relative ``fname`` fixed
-    parameter (an absolute one is left as ``jpar_text`` wrote it). ``paths`` are the
-    mapped data/cov/raw paths (what decides ``portable``). Embedded datasets' labels
-    are names, not paths, and are left alone."""
+    labels and share endpoints that name a file -- and every ``fname`` fixed parameter
+    (the PDB template, relative or absolute) through ``fname_fn`` (default ``fn``).
+    ``paths`` are the mapped data/cov/raw/fname paths (what decides ``portable``).
+    Embedded datasets' labels are names, not paths, and are left alone."""
     import joint_fit_io as jio
+    fname_fn = fn if fname_fn is None else fname_fn
     emb = {b['path'] for b in jio.parse_jpar(text)['blocks'] if b['embedded']}
 
     def lab(p):
@@ -462,9 +463,9 @@ def _rewrite_jpar(text, fn):
                     line = lab(p) + '\t' + k
             elif section == 'fixed':
                 k, _, v = line.partition('\t')
-                if k == 'fname' and _pathlike(v) and v not in ('None', 'none') \
-                        and not os.path.isabs(v):
-                    line = 'fname\t' + fn(v)
+                if k == 'fname' and _pathlike(v) and v not in ('None', 'none'):
+                    line = 'fname\t' + fname_fn(v)
+                    paths.append(fname_fn(v))
         out.append(line)
     return '\n'.join(out) + '\n', paths
 
@@ -476,7 +477,13 @@ def _all_relative(paths, base):
 def _rebase(jtext, doc, old_base, new_base):
     """The entry's ``.jpar`` text and ``result.json`` doc with every stored path moved
     from ``old_base`` to ``new_base`` (spec 5.3; ``save_as``, ``export``)."""
-    fn = _mapper(old_base, new_base)
+    return _rewrite_entry(jtext, doc, _mapper(old_base, new_base), new_base)
+
+
+def _rewrite_entry(jtext, doc, fn, new_base):
+    """``_rebase`` with any path map ``fn`` (``relocate`` passes a prefix map): the
+    ``.jpar``, the record's dataset paths and model files, and the embedded labels of
+    file-backed datasets; ``portable`` recomputed against ``new_base``."""
     jtext2, paths = _rewrite_jpar(jtext, fn)
     rec = FitRecord.from_json(doc['record'])
     for d in rec.datasets:
@@ -496,6 +503,50 @@ def _rebase(jtext, doc, old_base, new_base):
     doc2['record'] = rec.to_json()
     doc2['embedded'] = items
     return jtext2, doc2
+
+
+def _jpar_files(text, base):
+    """``[(what, abspath)]``: every file a ``.jpar`` needs, resolved against ``base``
+    -- the data of file-backed blocks, ``#Cov:`` (unless the covariance is embedded),
+    ``#Raw:`` and the ``fname`` template."""
+    import joint_fit_io as jio
+    out = []
+    for b in jio.parse_jpar(text)['blocks']:
+        if not b.get('embedded') and _pathlike(b.get('path')):
+            out.append(('data file', jio._resolve(b['path'], base)))
+        if b.get('cov') and not b.get('embedded_cov'):
+            out.append(('covariance file', jio._resolve(b['cov'], base)))
+        if b.get('raw'):
+            out.append(('raw file', jio._resolve(b['raw'], base)))
+        for line in b.get('fixed') or ():
+            k, _, v = line.partition('\t')
+            if k == 'fname' and _pathlike(v) and v not in ('None', 'none'):
+                out.append(('model file', jio._resolve(v, base)))
+    return out
+
+
+def _prefix_fn(old_prefix, new_prefix, base):
+    """label -> label: a stored path (relative to ``base``) under ``old_prefix`` moved
+    to the same place under ``new_prefix``, re-expressed relative to ``base`` when
+    possible; any other label unchanged (its text kept exactly)."""
+    import joint_fit_io as jio
+    old = jio._norm(old_prefix).rstrip('\\/')
+    new = jio._norm(new_prefix).rstrip('\\/')
+    old_c = os.path.normcase(old)
+
+    def fn(p):
+        if not _pathlike(p):
+            return p
+        a = jio._resolve(p, base)
+        ac = os.path.normcase(a)
+        if ac == old_c:
+            rest = ''
+        elif ac.startswith(old_c + os.sep):
+            rest = a[len(old):]
+        else:
+            return p
+        return jio._portable(new + rest, base)
+    return fn
 
 
 def dataset_file_hash(path, columns=None):
@@ -786,6 +837,142 @@ class FitLibrary:
         del self._summaries[eid]
         self._write_index()
 
+    # ------------------------------------------------ reopening (Task 7) --
+    def spec(self, eid, data=None, resolve=None, classes=None, relocate_all=True):
+        """The entry as a starting point (spec 6.3): ``(JointFitSpec, JointSettings,
+        data, LoadReport)`` from its ``.jpar`` and embedded arrays, models carrying the
+        stored values. Missing files are located as in ``live``."""
+        spec, settings, data_out, report, _missing = self._load_spec(
+            eid, data, resolve, classes, relocate_all)
+        spec.library_parent = eid
+        return spec, settings, data_out, report
+
+    def live(self, eid, data=None, resolve=None, classes=None, relocate_all=True):
+        """Reopen the entry as a live fit (spec 6.4): ``(JointFit | None, LoadReport)``.
+
+        Step 1 is ``spec`` -> ``compile`` -> ``_set_ranges`` with the stored windows;
+        ``JointFit.restore_from_record`` does steps 2-6. A file that is not where the
+        entry says (data, covariance, raw, the ``fname`` template) is passed to
+        ``resolve(path) -> path | None`` (a callable or a mapping), once; a new location
+        is offered to ``relocate`` as ``(old_dir, new_dir)`` (``report.relocations``,
+        ``report.notes``) and applied to every entry when ``relocate_all``. The fit gets
+        a stand-in result (ready for MCMC) only when everything was located and the
+        residual reproduces; else ``result`` is None and the report says why. When the
+        entry cannot be compiled at all (a model class gone, fewer than 2 datasets) the
+        fit is None, the report names the reason, and the library is untouched."""
+        import joint_fit_io as jio
+        rec = self.get(eid)
+        spec, settings, data_out, report, missing = self._load_spec(
+            eid, data, resolve, classes, relocate_all)
+        try:
+            jf = spec.compile(data_out, masks=None)
+            xmin, xmax = jio.parse_fitrange(settings.fit_range)
+            jf._set_ranges(xmin, xmax, ranges=spec.fit_ranges())
+        except Exception as e:                   # noqa: BLE001 -- degrade, report
+            why = ['%s: %s' % (os.path.basename(str(p)) if p else p, r)
+                   for p, r in report.skipped]
+            why += ['%s not found' % p for p in report.not_found]
+            report.notes.append('the entry cannot be reopened as a live fit (%s: %s)%s'
+                                % (type(e).__name__, e,
+                                   ('; ' + '; '.join(why)) if why else ''))
+            return None, report
+        lost = [n for n in report.notes if 'fitted without it' in n]
+        cov_lost = [w for o in jf.objectives for w in (o.get('cov_notes') or [])]
+        complete = (not missing and not report.not_found and not report.skipped
+                    and not lost and not cov_lost
+                    and len(jf.objectives) == len(rec.datasets))
+        report.notes.extend(jf.restore_from_record(rec, self.snapshot(eid), complete))
+        jf.library_parent = eid
+        return jf, report
+
+    def _load_spec(self, eid, data, resolve, classes, relocate_all):
+        """``spec_from_jpar`` on the entry after locating its files: every stored path
+        that does not exist (and is not a loaded host dataset) is passed to ``resolve``
+        once; a found file gives a ``(old, new)`` folder pair (the file pair when it was
+        renamed) applied to the rest of this entry and, with ``relocate_all``, to every
+        entry (``relocate``). Returns ``(spec, settings, data, report, missing)``;
+        ``missing`` are the paths still not found (``report.relocations`` lists
+        ``(old, new, applied)``)."""
+        import joint_fit_io as jio
+        look = resolve
+        if isinstance(resolve, dict):
+            table = {os.path.normcase(jio._norm(k)): v for k, v in resolve.items()}
+
+            def look(p):
+                return table.get(os.path.normcase(jio._norm(p)))
+        jtext = self._jpar(eid)
+        notes, relocs, asked = [], [], set()
+
+        def gone(text):
+            return [(what, q) for what, q in _jpar_files(text, self.path)
+                    if not os.path.exists(q) and not (
+                        what == 'data file' and data and jio.loaded_key_for_path(data, q))]
+        while look is not None:
+            todo = [(w, q) for w, q in gone(jtext) if os.path.normcase(q) not in asked]
+            if not todo:
+                break
+            what, q = todo[0]
+            asked.add(os.path.normcase(q))
+            try:
+                new = look(q)
+            except Exception as e:               # noqa: BLE001 -- the load goes on
+                notes.append('resolve(%s) failed (%s: %s)' % (q, type(e).__name__, e))
+                new = None
+            if not new or not os.path.exists(new):
+                continue
+            new = jio._norm(new)
+            same_name = os.path.normcase(os.path.basename(new)) ==                 os.path.normcase(os.path.basename(q))
+            if same_name:                        # the folder moved
+                old_p, new_p = os.path.dirname(q), os.path.dirname(new)
+            else:
+                old_p, new_p = q, new
+            if relocate_all:
+                ids = self.relocate(old_p, new_p)
+                jtext = self._jpar(eid)
+                notes.append('%s %s not found at %s; found in %s: relocate(%r, %r) applied '
+                             'to %d entr%s' % (what, os.path.basename(q), q, new_p, old_p, new_p,
+                                               len(ids), 'y' if len(ids) == 1 else 'ies'))
+            else:
+                jtext, _ = _rewrite_jpar(jtext, _prefix_fn(old_p, new_p, self.path))
+                notes.append('%s %s not found at %s; found in %s: relocate(%r, %r) offered, '
+                             'not applied (relocate_all=False)'
+                             % (what, os.path.basename(q), q, new_p, old_p, new_p))
+            relocs.append((old_p, new_p, bool(relocate_all)))
+        missing = gone(jtext)
+        spec, settings, data_out, report = jio.spec_from_jpar(
+            jtext, self.path, data=data, resolve=None, classes=classes,
+            embedded=self.embedded(eid))
+        for what, q in missing:
+            if what != 'data file':              # spec_from_jpar lists those as not_found
+                notes.append('%s %s not found (%s)' % (what, os.path.basename(q), q))
+        report.notes[:0] = notes
+        report.relocations = relocs
+        return spec, settings, data_out, report, [q for _w, q in missing]
+
+    def relocate(self, old_prefix, new_prefix):
+        """Moved files (spec 5.3): in every entry's ``.jpar`` and record, rewrite each
+        stored path under ``old_prefix`` (a folder, or one file) to the same place under
+        ``new_prefix`` -- data, covariance and raw files, embedded labels, the
+        ``fname`` template and the records' model files -- stored relative to the
+        library when possible. Returns the ids changed."""
+        fn = _prefix_fn(old_prefix, new_prefix, self.path)
+        same = lambda p: p                      # noqa: E731
+        changed = []
+        for s in self.list():
+            jtext, doc = self._jpar(s.id), self._doc(s.id)
+            j0, d0 = _rewrite_entry(jtext, doc, same, self.path)
+            j2, d2 = _rewrite_entry(jtext, doc, fn, self.path)
+            if j2 == j0 and d2 == d0:
+                continue
+            if self.path is None:
+                _, d, arrays = self._mem[s.id]
+                self._mem[s.id] = (j2, d, arrays)
+            else:
+                _atomic_text(self._file(s.id, _EXT_JPAR), j2)
+            self._write_doc(s.id, d2)
+            changed.append(s.id)
+        return changed
+
     def export(self, eid, path, with_results=True):
         """Write the entry as a standalone ``.jpar`` at ``path``, paths relative to its
         folder (spec 5.3); with ``with_results`` also ``<stem>.snapshot.npz`` and
@@ -903,7 +1090,10 @@ def _build_entry(jf, name, notes, kind, parent, sources, base, eid, created):
         jtext = jio._MAGIC + '\n'
         reopenable = (False, 'the fit could not be written as a .jpar (%s: %s)'
                       % (type(e).__name__, e))
-    _, paths = _rewrite_jpar(jtext, lambda p: p)
+    # the PDB template ('fname') relative to the library, like the data (spec 5.3);
+    # build_model resolves a relative fname against the .jpar folder
+    jtext, paths = _rewrite_jpar(jtext, lambda p: p, fname_fn=lambda p: (
+        jio._portable(p, base) if os.path.isabs(p) else p))
 
     snap_json, arrays = snapshot_to_files(snap)
     short = jfst.short_names([o['name'] for o in jf.objectives])

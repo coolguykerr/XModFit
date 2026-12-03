@@ -13,6 +13,8 @@ Section S (Task 5): joint_fit_library snapshot serialisation (json + npz), exact
 Section L-a (Task 6): the FitLibrary storage core (records, entry files, index,
 in-memory libraries, save_as, export, other-drive paths, the autosave cap).
 Section E (Task 6): embedded (no-file) datasets through the library.
+Section L-b (Task 7): reopening a stored fit live (the stand-in result, MCMC
+readiness), moved and copied files, relocate, a PDB-like template file.
 
 Later tasks add test functions and list them in main().
 
@@ -77,10 +79,11 @@ def write_cov(path, cov):
     return path
 
 
-def files_jf(nds, cov=None, share='a', seed=0, folder=TMP):
+def files_jf(nds, cov=None, share='a', seed=0, folder=TMP, make_model=None):
     """Like make_jf, but file-backed: dataset i is written to folder/D<i>.txt (and its
     covariance, when ``cov`` is given, to folder/D<i>.cov.json) and the objective is
-    named '<i><>' + abs path, the GUI naming. Returns ``(jf, paths)``."""
+    named '<i><>' + abs path, the GUI naming. ``make_model(i)``, when given, returns
+    the model instance of dataset i (else a ``Line``). Returns ``(jf, paths)``."""
     from Joint_Fit_Routines import JointFit
     rng = np.random.default_rng(seed)
     jf = JointFit()
@@ -99,8 +102,12 @@ def files_jf(nds, cov=None, share='a', seed=0, folder=TMP):
                 c0 = cov(d['y'])
             cp = write_cov(os.path.join(folder, 'D%d.cov.json' % i), c0)
             c = cc.load_covariance(cp)
-        jf.add_dataset('%d<>%s' % (i, p), funcClass=Line, x=d['x'], y=d['y'],
-                       yerr=d['yerr'], cov=c)
+        if make_model is None:
+            jf.add_dataset('%d<>%s' % (i, p), funcClass=Line, x=d['x'], y=d['y'],
+                           yerr=d['yerr'], cov=c)
+        else:
+            jf.add_dataset('%d<>%s' % (i, p), func=make_model(i), x=d['x'], y=d['y'],
+                           yerr=d['yerr'], cov=c)
         paths.append(p)
     groups = [jf.share_all(share)] if share else None
     jf.build_master_params(groups=groups)
@@ -1893,6 +1900,457 @@ def test_e1_embedded():                        # T-E1
     check('E1 file-backed embedded cov reattached', not rep3.notes and
           cov_same(spec3.datasets[0].cov, jf3.objectives[0]['cov']), repr(rep3))
 
+# -------------------------------------------------------------------- L-b --
+class FileLine(Line):
+    """A PDB-like test model: it must construct against a real file (its ``fname``),
+    from which it reads one number; ``filepaths`` names the file, as XLayersPDB does."""
+
+    def __init__(self, x=0, fname=None, **kw):
+        if fname is None:
+            raise ValueError('FileLine needs fname')
+        with open(fname) as fh:
+            self.scale = float(fh.read().strip())
+        self.fname = fname
+        Line.__init__(self, x=x, **kw)
+        self.filepaths = {'fname': fname}
+
+
+CLASSES_F = {'Line': Line, 'FileLine': FileLine}
+
+
+def fitted_state(jf):
+    """``master_state`` at the fitted values (perform_fit never updates master_params)."""
+    return {k: (p.value, p.vary, p.min, p.max, p.expr) for k, p in jf.result.params.items()}
+
+
+def counting(fn):
+    """A ``resolve`` callback that records each path it is asked about."""
+    calls = []
+
+    def look(p):
+        calls.append(p)
+        return fn(p)
+    look.calls = calls
+    return look
+
+
+def L_used_by_emcee(jf):
+    """``jf._L`` after perform_fit returns (emcee freezes it there)."""
+    return np.array(jf._L, float)
+
+
+def emcee(jf):
+    return jf.perform_fit(X[0], X[-1], fit_scale='Linear', fit_method='emcee',
+                          emcee_walkers=8, emcee_steps=10)
+
+
+def _restored(jf2, i):
+    return (jf2 is not None and jf2.result is not None
+            and getattr(jf2.result, '_from_library', None) == i)
+
+
+def test_l1_live_reproduces():                  # T-L1
+    import lmfit
+    import joint_fit_library as jlib
+    base = _lfolder('L1')
+    data = _lfolder(os.path.join('L1', 'data'))
+    lib = jlib.FitLibrary(os.path.join(base, 'l.jfits'))
+    jf, paths = files_jf(4, cov=private_cov, folder=data); fit(jf)
+    i = lib.add(jf, 'x')
+    before = lib.list()
+    rec = lib.get(i)
+    jf2, rep = lib.live(i, classes=CLASSES)
+    check('L1 live returns a fit', jf2 is not None, repr(rep))
+    if jf2 is None:
+        return
+    check('L1 masters', master_state(jf2) == fitted_state(jf))
+    check('L1 result restored', _restored(jf2, i))
+    check('L1 spec', groups_of_jf(jf2) == groups_of_jf(jf))
+    check('L1 residual', rel_err(quiet_rows(jf2), jf.last_snapshot.z_fit) <= 1e-10,
+          '%.3g' % rel_err(quiet_rows(jf2), jf.last_snapshot.z_fit))
+    check('L1 the same datasets, in order',
+          [abspath_of(o['name']) for o in jf2.objectives] == paths)
+    check('L1 windows as fitted', jf2._fit_args['windows'] == {
+        o2['name']: jf._fit_args['windows'][o['name']]
+        for o, o2 in zip(jf.objectives, jf2.objectives)})
+    check('L1 fit state restored', jf2._fit_scale == 'Linear' and jf2._fit_method == 'leastsq'
+          and jf2.covariance_mode == 'model' and jf2._fit_args['fit_scale'] == 'Linear'
+          and jf2._fit_args['xmin'] == X[0] and jf2._fit_args['xmax'] == X[-1]
+          and jf2.cov_info.get('mode') == 'model')
+    check('L1 lineage and record', jf2.library_parent == i and jf2.library_record.id == i
+          and jf.library_parent is None and jf.library is None and jf.library_record is None)
+    ok, where = jlib.snapshots_equal(jf2.last_snapshot, lib.snapshot(i))
+    check('L1 last_snapshot is the stored one', ok, where)
+    r, r0 = jf2.result, jf.result
+    check('L1 stand-in is a MinimizerResult',
+          isinstance(r, lmfit.minimizer.MinimizerResult))
+    check('L1 stand-in statistics', r.chisqr == jf.last_snapshot.chisqr
+          and r.redchi == r0.redchi and r.ndata == r0.ndata and r.nvarys == r0.nvarys
+          and r.nfev == r0.nfev and r.method == 'leastsq' and r.success == r0.success
+          and r.message == r0.message and r.nfree == r0.ndata - r0.nvarys
+          and list(r.var_names) == list(r0.var_names))
+    check('L1 stand-in covar and stderr', np.array_equal(r.covar, r0.covar)
+          and all(r.params[k].stderr == r0.params[k].stderr for k in r0.params)
+          and all(r.params[k].value == r0.params[k].value for k in r0.params))
+    check('L1 stand-in stamped', r._cov_stamp == jf2._cov_data_stamp())
+    check('L1 stand-in params are a copy', r.params is not jf2.master_params)
+    try:
+        txt = lmfit.fit_report(r)
+    except Exception as e:                       # noqa: BLE001
+        txt = '%s: %s' % (type(e).__name__, e)
+    check('L1 fit_report works on the stand-in', '[[Variables]]' in txt, txt[:200])
+    snap2 = jfst.snapshot(jf2)
+    check('L1 WS2 snapshot of the reopened fit', rel_err(snap2.z_fit, jf.last_snapshot.z_fit)
+          <= 1e-10 and snap2.chisqr == jf.last_snapshot.chisqr)
+    check('L1 report carries no restore warning',
+          not any('refit before MCMC' in n for n in rep.notes), repr(rep.notes))
+    check('L1 library unchanged',
+          lib.list() == before and lib.get(i).to_json() == rec.to_json())
+    # ready to continue: a refit from the reopened state lands on the same minimum
+    fit(jf2)
+    # step 2 pushes result.json's values, exact, whatever the .jpar text holds
+    jpath = os.path.join(lib.path, i + '.jpar')
+    with open(jpath, encoding='utf-8', newline='') as fh:
+        jt = fh.read()
+    bval = jf.result.params[[k for k in jf.result.params if k != 'a'][0]].value
+    jt2 = jt.replace('b	%s	' % bval, 'b	%s	' % (bval + 1e-3), 1)
+    with open(jpath, 'w', encoding='utf-8', newline='') as fh:
+        fh.write(jt2)
+    jf7, rep7 = lib.live(i, classes=CLASSES)
+    with open(jpath, 'w', encoding='utf-8', newline='') as fh:
+        fh.write(jt)
+    check('L1 values from result.json, not the .jpar text', jt2 != jt and
+          _restored(jf7, i) and master_state(jf7) == fitted_state(jf), repr(rep7.notes))
+    check('L1 the models hold the pushed values (viewers, the GUI tables read them)',
+          all(jf7.objectives[n]['func'].params[lk].value == jf7.master_params[mk].value
+              and getattr(jf7.objectives[n]['func'], lk) == jf7.master_params[mk].value
+              for mk, eps in jf7.param_map.items() for (n, lk) in eps))
+    check('L1 refit from the reopened fit', abs(jf2.result.chisqr - r0.chisqr)
+          <= 1e-8 * r0.chisqr, '%r %r' % (jf2.result.chisqr, r0.chisqr))
+    # no covariance, Log scale, in an in-memory library (absolute paths)
+    jf3, p3 = files_jf(3, folder=_lfolder(os.path.join('L1', 'nocov')), seed=3)
+    fit(jf3, scale='Log')
+    mem = jlib.FitLibrary()
+    k = mem.add(jf3, 'nocov')
+    jf4, rep4 = mem.live(k, classes=CLASSES)
+    check('L1 no covariance, Log, in memory: restored', _restored(jf4, k), repr(rep4))
+    if jf4 is not None:
+        check('L1 no covariance residual',
+              rel_err(quiet_rows(jf4), jf3.last_snapshot.z_fit) <= 1e-10
+              and jf4._fit_scale == 'Log' and jf4._L is None)
+    # a data file changed since the fit: the check fails, the fit is live but unfitted
+    def bump(path):
+        with open(path) as fh:
+            rows = fh.read().splitlines()
+        vals = rows[5].split('\t')
+        vals[1] = repr(float(vals[1]) + 0.3)
+        rows[5] = '\t'.join(vals)
+        with open(path, 'w') as fh:
+            fh.write('\n'.join(rows) + '\n')
+    bump(p3[1])                 # no covariance: everything located, only the check fails
+    jf6, rep6 = mem.live(k, classes=CLASSES)
+    w6 = [n for n in rep6.notes if 'refit before MCMC' in n]
+    check('L1 changed data, no covariance: only the reproduction check fails',
+          jf6 is not None and jf6.result is None and len(w6) == 1 and
+          'located' not in w6[0] and 'reproduction check failed' in w6[0] and
+          'D1.txt' in w6[0], repr(rep6.notes))
+    bump(paths[2])              # with its covariance sidecar, whose y no longer matches
+    jf5, rep5 = lib.live(i, classes=CLASSES)
+    w = [n for n in rep5.notes if 'refit before MCMC' in n]
+    check('L1 changed data: live but no result', jf5 is not None and jf5.result is None
+          and jf5.last_snapshot is not None and jf5.library_record.id == i)
+    check('L1 changed data: the warning names the check and the dataset',
+          len(w) == 1 and w[0].startswith('restored without a fit result (')
+          and 'reproduction' in w[0] and 'D2.txt' in w[0], repr(rep5.notes))
+    check('L1 changed data: warning on the fit too',
+          any('refit before MCMC' in str(x) for x in jf5.warnings))
+
+
+def test_l1d_model_missing():                   # Review Focus 5
+    import joint_fit_library as jlib
+    base = _lfolder('L1d')
+    data = _lfolder(os.path.join('L1d', 'data'))
+    lib = jlib.FitLibrary(os.path.join(base, 'm.jfits'))
+    jf, _ = files_jf(2, folder=data); fit(jf)
+    i = lib.add(jf, 'one')
+    j = lib.add(jf, 'two')
+    before = [s.to_json() for s in lib.list()]
+    files = {f: os.path.getmtime(os.path.join(lib.path, f)) for f in os.listdir(lib.path)}
+    try:
+        jf2, rep = lib.live(i, classes={})
+        err = ''
+    except Exception as e:                       # noqa: BLE001
+        jf2, rep, err = 'raised', None, '%s: %s' % (type(e).__name__, e)
+    check('L1d no fit, no exception', jf2 is None and rep is not None, err)
+    if rep is not None:
+        text = ' '.join([str(r) for _p, r in rep.skipped] + list(rep.notes))
+        check('L1d the reason names the class', 'Line' in text and
+              any('cannot be reopened' in n for n in rep.notes), repr(rep))
+    check('L1d library untouched', [s.to_json() for s in lib.list()] == before and
+          {f: os.path.getmtime(os.path.join(lib.path, f))
+           for f in os.listdir(lib.path)} == files)
+    jf3, rep3 = lib.live(j, classes=CLASSES)
+    check('L1d the other entry still reopens', _restored(jf3, j), repr(rep3))
+
+    class Broken(Line):
+        def __init__(self, *a, **kw):
+            raise RuntimeError('cannot construct')
+    jf4, rep4 = lib.live(i, classes={'Line': Broken})
+    check('L1d failing constructor: no fit, reason given', jf4 is None and
+          any('Line' in r and 'constructor' in r for _p, r in rep4.skipped), repr(rep4))
+
+
+def test_l3_mcmc_after_reopen():                # T-L3
+    import shutil
+    import joint_fit_library as jlib
+    base = _lfolder('L3')
+    data = _lfolder(os.path.join('L3', 'data'))
+    lib = jlib.FitLibrary(os.path.join(base, 'm.jfits'))
+    # 3 datasets: 4 free parameters, so 8 walkers are enough for emcee's moves
+    jf, paths = files_jf(3, cov=shared_cov, folder=data)
+    fit(jf, covariance_mode='model')
+    L_fit = np.array(jf._L, float)
+    i = lib.add(jf, 'm')
+    jf2, rep = lib.live(i, classes=CLASSES)
+    check('L3 reopened with a result', _restored(jf2, i), repr(rep))
+    if jf2 is None:
+        return
+    emcee(jf2)
+    check('L3 no fallback', not any('needs a prior' in str(w) for w in jf2.warnings),
+          repr([str(w) for w in jf2.warnings]))
+    check('L3 C frozen at the model', jf2.cov_info.get('mcmc_frozen') == 'model')
+    check('L3 frozen L', np.allclose(L_used_by_emcee(jf2), L_fit, rtol=1e-12))
+    # the same L as an MCMC run straight after the original fit freezes
+    emcee(jf)
+    check('L3 frozen L as after a fresh fit',
+          np.allclose(L_used_by_emcee(jf2), L_used_by_emcee(jf), rtol=1e-12, atol=0))
+    # one data file gone and not resolved: live, no result, the fallback as today
+    gone = _lfolder(os.path.join('L3', 'gone'))
+    lib2 = jlib.FitLibrary(os.path.join(base, 'g.jfits'))
+    jfg, pg = files_jf(4, cov=shared_cov, folder=gone)          # 3 left after one goes
+    fit(jfg, covariance_mode='model')
+    k = lib2.add(jfg, 'g')
+    os.remove(pg[3])
+    look = counting(lambda p: None)
+    jf3, rep3 = lib2.live(k, classes=CLASSES, resolve=look)
+    check('L3 missing file: resolve asked once, with its path', len(look.calls) == 1 and
+          os.path.normcase(look.calls[0]) == os.path.normcase(pg[3]), repr(look.calls))
+    check('L3 missing file: live on 3 datasets, no result', jf3 is not None and
+          len(jf3.objectives) == 3 and jf3.result is None, repr(rep3))
+    if jf3 is None:
+        return
+    check('L3 missing file: refit before MCMC', any('refit before MCMC' in n
+                                                    for n in rep3.notes), repr(rep3.notes))
+    check('L3 missing file: not_found names it', [os.path.normcase(p) for p in rep3.not_found]
+          == [os.path.normcase(pg[3])], repr(rep3.not_found))
+    try:
+        emcee(jf3)
+        err = ''
+    except Exception as e:                       # noqa: BLE001
+        err = '%s: %s' % (type(e).__name__, e)
+    check('L3 missing file: emcee runs with the needs-a-prior-fit fallback', not err and
+          any('needs a prior fit' in str(w) for w in jf3.warnings), err)
+    # a rescaled fit: the factors come back
+    jfr, _ = files_jf(3, cov=private_cov, folder=_lfolder(os.path.join('L3', 'resc')),
+                      seed=5)
+    jfr.rescale_errors = 'per_dataset'
+    fit(jfr)
+    kr = lib.add(jfr, 'rescaled')
+    jf4, rep4 = lib.live(kr, classes=CLASSES)
+    check('L3 rescaled: restored', _restored(jf4, kr), repr(rep4))
+    if jf4 is not None:
+        check('L3 rescaled: rescale_s', jf4.rescale_s == jfr.rescale_s and
+              jf4.rescale_s is not None and jf4.rescale_info == jfr.rescale_info,
+              '%r %r' % (jf4.rescale_s, jfr.rescale_s))
+        check('L3 rescaled: residual', rel_err(quiet_rows(jf4), jfr.last_snapshot.z_fit)
+              <= 1e-10)
+
+
+def _fileline_lib(name, nds=3, cls=None):
+    """A file-backed FileLine (or ``cls``) fit whose template file is
+    <name>/pdb/model.pdb, and a library <name>/f.jfits (nothing stored yet)."""
+    cls = cls or FileLine
+    import joint_fit_library as jlib
+    base = _lfolder(name)
+    data = _lfolder(os.path.join(name, 'data'))
+    pdb = _lfolder(os.path.join(name, 'pdb'))
+    tmpl = os.path.join(pdb, 'model.pdb')
+    with open(tmpl, 'w') as fh:
+        fh.write('2.0\n')
+    jf, paths = files_jf(nds, cov=private_cov, folder=data,
+                         make_model=lambda i: cls(fname=tmpl))
+    fit(jf)
+    lib = jlib.FitLibrary(os.path.join(base, 'f.jfits'))
+    return lib, jf, paths, tmpl, data, pdb
+
+
+def test_st2_moved_and_zipped():                # T-St2
+    import shutil
+    import joint_fit_library as jlib
+    # --- the data folder moves: one resolve, every entry relocated
+    base = _lfolder('St2')
+    data = _lfolder(os.path.join('St2', 'data'))
+    lib = jlib.FitLibrary(os.path.join(base, 's.jfits'))
+    jf, paths = files_jf(3, cov=private_cov, folder=data); fit(jf)
+    i = lib.add(jf, 'first')
+    jfb, _ = files_jf(2, cov=private_cov, folder=data); fit(jfb)
+    j = lib.add(jfb, 'second')
+    other = _lfolder(os.path.join('St2', 'elsewhere'))
+    jfo, _ = files_jf(2, folder=other, seed=9); fit(jfo)
+    o = lib.add(jfo, 'unrelated')
+    rec_o = lib.get(o)
+    moved = os.path.join(base, 'moved')
+    os.rename(data, moved)
+    look = counting(lambda p: os.path.join(moved, os.path.basename(p)))
+    jf2, rep = lib.live(i, classes=CLASSES, resolve=look)
+    check('St2 moved: resolve called once', len(look.calls) == 1, repr(look.calls))
+    check('St2 moved: restored', _restored(jf2, i), repr(rep))
+    if jf2 is not None:
+        check('St2 moved: datasets from the new folder',
+              [os.path.normcase(abspath_of(o_['name'])) for o_ in jf2.objectives] ==
+              [os.path.normcase(os.path.join(moved, 'D%d.txt' % n)) for n in range(3)])
+        check('St2 moved: covariance from the new folder',
+              all(os.path.normcase(os.path.dirname(o_['cov'].source)) ==
+                  os.path.normcase(moved) for o_ in jf2.objectives))
+    rel = getattr(rep, 'relocations', None)
+    check('St2 moved: relocation offered and applied',
+          rel is not None and len(rel) == 1 and
+          os.path.normcase(rel[0][0]) == os.path.normcase(data) and
+          os.path.normcase(rel[0][1]) == os.path.normcase(moved) and rel[0][2] is True
+          and any('relocate' in n for n in rep.notes), repr(rel))
+    for k in (i, j):
+        rec = lib.get(k)
+        check('St2 moved: %s record paths' % rec.name,
+              all(d.path.startswith('../moved/') for d in rec.datasets) and rec.portable,
+              repr([d.path for d in rec.datasets]))
+        txt = lib._jpar(k)
+        check('St2 moved: %s .jpar paths' % rec.name,
+              '../data/' not in txt and '#Dataset: ../moved/D0.txt' in txt and
+              '#Cov: ../moved/D0.cov.json' in txt)
+    check('St2 moved: unrelated entry untouched', lib.get(o).to_json() == rec_o.to_json())
+    look2 = counting(lambda p: None)
+    jf3, rep3 = lib.live(j, classes=CLASSES, resolve=look2)
+    check('St2 moved: the second entry needs no resolve', not look2.calls and
+          _restored(jf3, j), repr(rep3))
+    lib_re = jlib.FitLibrary(lib.path)
+    check('St2 moved: persisted', lib_re.get(i).datasets[0].path == '../moved/D0.txt')
+    # relocate directly: returns the ids changed; nothing matches -> []
+    check('St2 relocate returns the changed ids',
+          sorted(lib.relocate(moved, data)) == sorted([i, j]) and
+          lib.relocate(os.path.join(base, 'nowhere'), moved) == [])
+    lib.relocate(data, moved)
+    # relocate_all=False: offered, applied to this load only; a mapping resolves
+    moved2 = os.path.join(base, 'moved2')
+    os.rename(moved, moved2)
+    m = {jio._norm(os.path.join(moved, 'D%d.txt' % n)): os.path.join(moved2, 'D%d.txt' % n)
+         for n in range(3)}
+    jf4, rep4 = lib.live(i, classes=CLASSES, resolve=m, relocate_all=False)
+    rel4 = getattr(rep4, 'relocations', None)
+    check('St2 relocate_all=False: this load relocated, offer not applied',
+          _restored(jf4, i) and rel4 is not None and len(rel4) == 1 and rel4[0][2] is False
+          and lib.get(i).datasets[0].path == '../moved/D0.txt'
+          and lib.get(j).datasets[0].path == '../moved/D0.txt', repr(rep4))
+    jf5, rep5 = lib.live(i, classes=CLASSES)
+    check('St2 no resolve, files gone: no result, not_found', jf5 is None or
+          (jf5.result is None and len(rep5.not_found) == 3), repr(rep5))
+    check('St2 no resolve, files gone: not_found names all three',
+          len(rep5.not_found) == 3, repr(rep5))
+    os.rename(moved2, moved)
+
+    # --- library and data copied together: no resolve needed
+    copy = os.path.join(TMP, 'St2copy')
+    shutil.copytree(base, copy)
+    libc = jlib.FitLibrary(os.path.join(copy, 's.jfits'))
+    look3 = counting(lambda p: None)
+    jf6, rep6 = libc.live(i, classes=CLASSES, resolve=look3)
+    check('St2 copied: no resolve, restored', not look3.calls and _restored(jf6, i),
+          repr(rep6))
+    if jf6 is not None:
+        check('St2 copied: reads the copy',
+              all(os.path.normcase(abspath_of(o_['name'])).startswith(os.path.normcase(copy))
+                  for o_ in jf6.objectives))
+
+    # --- the PDB-like template file moves
+    lib7, jf7, p7, tmpl, d7, pdb = _fileline_lib('St2pdb')
+    k7 = lib7.add(jf7, 'pdb')
+    rec7 = lib7.get(k7)
+    txt7 = lib7._jpar(k7)
+    check('St2 pdb: fname stored relative, entry portable',
+          'fname\t../pdb/model.pdb' in txt7 and rec7.portable and
+          rec7.datasets[0].model_files == {'fname': '../pdb/model.pdb'}, txt7[:600])
+    jf8, rep8 = lib7.live(k7, classes=CLASSES_F)
+    check('St2 pdb: reopens in place', _restored(jf8, k7), repr(rep8))
+    pdb2 = os.path.join(os.path.dirname(pdb), 'templates')
+    os.rename(pdb, pdb2)
+    look4 = counting(lambda p: os.path.join(pdb2, os.path.basename(p)))
+    jf9, rep9 = lib7.live(k7, classes=CLASSES_F, resolve=look4)
+    check('St2 pdb moved: one resolve for the template', len(look4.calls) == 1 and
+          os.path.basename(look4.calls[0]) == 'model.pdb', repr(look4.calls))
+    check('St2 pdb moved: restored', _restored(jf9, k7), repr(rep9))
+    if jf9 is not None:
+        check('St2 pdb moved: models built on the moved file',
+              all(os.path.normcase(o_['func'].fname) ==
+                  os.path.normcase(os.path.join(pdb2, 'model.pdb')) for o_ in jf9.objectives))
+    rec9 = lib7.get(k7)
+    check('St2 pdb moved: .jpar and model_files relocated',
+          'fname\t../templates/model.pdb' in lib7._jpar(k7) and
+          all(d.model_files == {'fname': '../templates/model.pdb'} for d in rec9.datasets))
+    os.rename(pdb2, pdb)
+    jf10, rep10 = lib7.live(k7, classes=CLASSES_F)
+    check('St2 pdb missing, no resolve: no result, reason names the file',
+          (jf10 is None or jf10.result is None) and
+          any('model.pdb' in n for n in rep10.notes), repr(rep10))
+
+    class LaxFileLine(Line):                    # builds without its file
+        def __init__(self, x=0, fname=None, **kw):
+            self.fname = fname
+            Line.__init__(self, x=x, **kw)
+    jf12, rep12 = lib7.live(k7, classes={'FileLine': LaxFileLine})
+    check('St2 template not located, model built anyway: reproduces, still no result',
+          jf12 is not None and jf12.result is None and
+          not any('reproduction' in n for n in rep12.notes) and
+          any('model file model.pdb not found' in n for n in rep12.notes) and
+          any('refit before MCMC' in n and 'located' in n for n in rep12.notes),
+          repr(rep12.notes))
+    # an absolute template path on another drive keeps the entry not portable
+    real = os.path.relpath
+
+    def other_drive(path, *a, **k):            # only the template is on another drive
+        if os.path.basename(path) == 'model.pdb':
+            raise ValueError('path is on mount C:, start on mount D:')
+        return real(path, *a, **k)
+    class BareFileLine(FileLine):               # names no filepaths: only fname counts
+        def __init__(self, *a, **kw):
+            FileLine.__init__(self, *a, **kw)
+            self.filepaths = {}
+    lib11, jf11, _p, _t, _d, _pp = _fileline_lib('St2far', nds=2, cls=BareFileLine)
+    os.path.relpath = other_drive
+    try:
+        k11 = lib11.add(jf11, 'far')
+    finally:
+        os.path.relpath = real
+    rec11 = lib11.get(k11)
+    check('St2 pdb on another drive: data relative, template absolute, not portable',
+          rec11.datasets[0].path == '../data/D0.txt' and not rec11.portable and
+          rec11.datasets[0].model_files == {}, repr(rec11.datasets[0]))
+    # in memory every path is absolute: a moved template is relocated there too
+    mem = jlib.FitLibrary()
+    km = mem.add(jf7, 'mem')
+    jm = mem.add(jf7, 'mem2')
+    check('St2 pdb in memory: fname absolute',
+          ('fname	' + tmpl) in mem._jpar(km), mem._jpar(km)[:400])
+    pdb3 = os.path.join(os.path.dirname(pdb), 'pdb3')
+    os.rename(pdb, pdb3)
+    look5 = counting(lambda p: os.path.join(pdb3, os.path.basename(p)))
+    jf13, rep13 = mem.live(km, classes=CLASSES_F, resolve=look5)
+    new_t = os.path.join(pdb3, 'model.pdb')
+    check('St2 pdb in memory moved: one resolve, restored, both entries relocated',
+          len(look5.calls) == 1 and _restored(jf13, km) and
+          all(('fname	' + new_t) in mem._jpar(e) and tmpl not in mem._jpar(e)
+              for e in (km, jm)) and
+          mem.get(jm).datasets[0].model_files == {'fname': new_t}, repr(rep13))
+    os.rename(pdb3, pdb)
+
 
 def main():
     app = QApplication.instance() or QApplication([])
@@ -1906,7 +2364,8 @@ def main():
               test_s1_roundtrip, test_s2_renderers_identical, test_l2_store_reopen_library,
               test_l2b_half_written, test_l2c_update_remove_promote_export,
               test_l2d_other_drive, test_a1b_cap, test_e1_embedded,
-              test_l2e_failures_degrade):
+              test_l2e_failures_degrade, test_l1_live_reproduces, test_l1d_model_missing,
+              test_l3_mcmc_after_reopen, test_st2_moved_and_zipped):
         t()
     return finish()
 

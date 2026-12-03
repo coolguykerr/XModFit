@@ -137,6 +137,42 @@ def chisqr_on(func, x, y, yerr, idx, masked_x=False, imin=None, imax=None):
     return float(np.sum(((y[idx] - f) / e) ** 2)), int(len(idx))
 
 
+def _library_result(jf, record):
+    """The stand-in result of a fit reopened from a library entry (WS3 spec 6.4 step 5):
+    an ``lmfit.minimizer.MinimizerResult`` filled from the record, its attributes set
+    through lmfit's public API only. This is the one place that builds one, so a future
+    lmfit change is one edit here. ``params`` is a copy of ``jf.master_params`` with the
+    stored standard errors."""
+    from lmfit.minimizer import MinimizerResult
+    res = record.result or {}
+    params = jf.master_params.copy()
+    for k, p in params.items():
+        se = (record.params.get(k) or {}).get('stderr')
+        p.stderr = None if se is None else float(se)
+    r = MinimizerResult()
+    r.params = params
+    r.chisqr = float(res['chisqr'])
+    r.redchi = None if res.get('redchi') is None else float(res['redchi'])
+    r.ndata = int(res['ndata'])
+    r.nvarys = int(res['nvarys'])
+    r.nfree = r.ndata - r.nvarys
+    r.nfev = None if res.get('nfev') is None else int(res['nfev'])
+    r.method = str(res.get('method') or '')
+    r.success = bool(res.get('success'))
+    r.message = str(res.get('message') or '')
+    r.var_names = list(record.var_names or ())
+    r.covar = None if record.covar is None else np.array(record.covar, float)
+    r.errorbars = r.covar is not None
+    r.aborted = False
+    if r.ndata > 0 and r.chisqr > 0:                 # as lmfit's own statistics
+        n2ll = r.ndata * np.log(r.chisqr / r.ndata)
+        r.aic = float(n2ll + 2 * r.nvarys)
+        r.bic = float(n2ll + np.log(r.ndata) * r.nvarys)
+    r._cov_stamp = jf._cov_data_stamp()
+    r._from_library = record.id
+    return r
+
+
 class JointFit(QObject):
     # same signature as Fit.functionCalled so the GUI callbacks are reusable
     functionCalled = pyqtSignal(dict, int, np.ndarray, str)
@@ -193,6 +229,12 @@ class JointFit(QObject):
         # makes _set_ranges take those indices instead of x values
         self._fit_args = None
         self._window_override = None
+        # WS3 library (joint_fit_library.FitLibrary): the attached library (Task 9's
+        # autosave hook), the id of the entry this fit was reopened from (lineage), and
+        # that entry's FitRecord (set by restore_from_record)
+        self.library = None
+        self.library_parent = None
+        self.library_record = None
 
     # ----------------------------------------------------------------- #
     #  dataset registration
@@ -692,7 +734,12 @@ class JointFit(QObject):
                     'covariance fit (%s): points excluded (non-finite, sigma <= 0%s): %s'
                     % (scale, ' or y <= 0' if scale == 'Log' else '', ', '.join(dropped)))
 
-        masked = self._mask_blocks(blocks, m)
+        self._factor_blocks(self._mask_blocks(blocks, m), fit_scale)
+
+    def _factor_blocks(self, masked, fit_scale):
+        """Assemble C from the masked blocks and cache its Cholesky factor (the tail of
+        ``_build_chol``; ``restore_from_record`` calls it with stored intensities)."""
+        scale = 'Log' if fit_scale == 'Log' else 'Linear'
         self._last_blocks = masked
         C, awarn = cc.assemble(masked, scale)
         self._L, fwarn = cc.factorize(C)
@@ -1317,7 +1364,10 @@ class JointFit(QObject):
         (so theta/phi wrap -- else phi random-walks unbounded). That path is SERIAL.
         Otherwise the generic sampler path is used; the no-covariance branch may run
         parallel via a picklable JointLogProb."""
-        self.emcee_params = self.result.params.copy()
+        # no prior fit (e.g. a reopened fit whose data were not all found): sample from
+        # the current values; perform_fit has already said C is the data-based one
+        self.emcee_params = (self.result.params if self.result is not None
+                             else self.master_params).copy()
         if 'w/o' in fit_scale:
             self.emcee_params.add('__lnsigma', value=-1.0, vary=True,
                                   min=np.log(0.001), max=np.log(2.0))
@@ -1673,6 +1723,154 @@ class JointFit(QObject):
             self.last_snapshot = joint_fit_stats.snapshot(self)
         except Exception as e:                       # noqa: BLE001 -- degrade, report
             self._add_run_warning('diagnostics unavailable: snapshot failed: %s' % e)
+
+    def restore_from_record(self, record, snapshot, complete):
+        """WS3 spec 6.4 steps 2-6 for a fit compiled from a library entry (step 1 is
+        ``FitLibrary.live``): push the stored values, restore the fit-time state
+        (scale, method, ``_fit_args``, covariance mode and factor, error rescaling),
+        check that the residual reproduces the stored ``z_fit`` to 1e-10 relative, and,
+        when ``complete`` (every dataset, covariance and model file located) and the
+        check passes, attach a stand-in ``MinimizerResult`` (``_library_result``), so
+        MCMC and the WS2 functions work as after a fresh fit. Otherwise ``result`` stays
+        None and a warning says why. ``last_snapshot`` and ``library_record`` are always
+        set. Returns the warnings (also added to ``warnings`` as run warnings); never
+        raises (error policy: degrade and report)."""
+        self.result = None
+        reasons, out = [], []
+        try:
+            if not self._restore_state(record, snapshot):
+                reasons.append('the stored parameters do not match this fit')
+            bad = self._reproduction_check(snapshot)
+            if bad:
+                reasons.append(bad)
+        except Exception as e:                       # noqa: BLE001 -- degrade, report
+            reasons.append('restoring the fit state failed (%s: %s)' % (type(e).__name__, e))
+        if not complete:
+            reasons.insert(0, 'not every dataset, covariance or model file of the entry '
+                              'was located')
+        if not reasons:
+            try:
+                self.result = _library_result(self, record)
+            except Exception as e:                   # noqa: BLE001 -- degrade, report
+                self.result = None
+                reasons.append('the stand-in result could not be built (%s: %s)'
+                               % (type(e).__name__, e))
+        if reasons:
+            out.append('restored without a fit result (%s); refit before MCMC'
+                       % '; '.join(reasons))
+        self.last_snapshot = snapshot
+        self.last_diagnostics = None
+        self.library_record = record
+        for w in out:
+            self._add_run_warning(w)
+        return out
+
+    def _restore_state(self, record, snapshot):
+        """Steps 2-3 of ``restore_from_record``. Returns False when the stored values
+        could not be pushed (the datasets or master parameters differ)."""
+        res = record.result or {}
+        scale = res.get('scale') or snapshot.fit_scale
+        method = res.get('method') or snapshot.method
+        st = record.settings
+        mode = snapshot.cov_mode if snapshot.cov_in_use else getattr(st, 'cov_mode', None)
+        if mode in ('model', 'data'):
+            self.covariance_mode = mode
+        mode = self.covariance_mode
+        # step 2: the stored values, exact
+        rp = record.params or {}
+        pushed = (len(self.objectives) == len(record.datasets)
+                  and set(rp) == set(self.master_params.keys()))
+        if pushed:
+            for k, d in rp.items():
+                p = self.master_params[k]
+                if p.expr:
+                    continue
+                p.set(vary=bool(d.get('vary')),
+                      min=-np.inf if d.get('min') is None else float(d['min']),
+                      max=np.inf if d.get('max') is None else float(d['max']))
+                p.set(value=float(d['value']))
+            self.push_params(self.master_params)
+        # step 3: the fit-time state the fit ended with
+        self._fit_scale, self._fit_method = scale, method
+        rs = snapshot.rescale
+        if rs:
+            self.rescale_errors = rs.get('mode') or self.rescale_errors
+            self.rescale_inflate_only = bool(rs.get('inflate_only'))
+            self.rescale_s = [float(v) for v in rs['s']]
+            self.rescale_info = {'rounds': int(rs.get('rounds', 0)),
+                                 'converged': bool(rs.get('converged', False)),
+                                 'nu': [float(v) for v in rs.get('nu', ())]}
+        else:
+            self.rescale_s, self.rescale_info = None, {}
+        from joint_fit_io import parse_fitrange
+        xmin, xmax = parse_fitrange(getattr(st, 'fit_range', '') or '')
+        it = str(getattr(st, 'fit_iterations', '') or '').strip()
+        self._fit_args = {'xmin': xmin, 'xmax': xmax, 'fit_scale': scale,
+                          'fit_method': method, 'maxiter': int(it) if it.isdigit() else 1000,
+                          'covariance_mode': mode, 'fit_kws': {},
+                          'windows': {o["name"]: (int(o["imin"]), int(o["imax"]))
+                                      for o in self.objectives}}
+        self._L, self._last_blocks, self._cov_mask = None, None, None
+        self._cov_ready, self._cov_warnings, self._cov_info_notes = False, [], []
+        self.cov_info = {}
+        cov_on = bool(self._use_cov and scale in ('Linear', 'Log'))
+        if cov_on != bool(snapshot.cov_in_use):
+            raise RuntimeError('the stored fit %s a covariance, this one %s'
+                               % ('used' if snapshot.cov_in_use else 'did not use',
+                                  'does' if cov_on else 'does not'))
+        if cov_on:
+            self._build_chol(scale)                  # data-based; freezes the mask
+            if mode == 'model':
+                self._build_chol(scale, model=True)  # at the stored point
+                self._refactor_as_fitted(snapshot, scale)
+            self.cov_info = {'mode': mode, 'scale': scale, 'rounds': 0, 'converged': True,
+                             'factor_warnings': list(self._cov_factor_warnings),
+                             'jitter': float(self._jitter), 'restored': record.id}
+        return pushed
+
+    def _refactor_as_fitted(self, snapshot, scale):
+        """Model mode: a fit ends with C from its previous outer round (the stored
+        ``fit_intensity``), not C at the stored point. Rebuild that one, so the residual
+        is the one the fit minimised (the stored ``z_fit``). Without stored intensities
+        of the right length, C at the stored point is kept."""
+        blocks = self._last_blocks
+        if not cc.needs_intensity(blocks, 'Log' if scale == 'Log' else 'Linear'):
+            return
+        stored = [d.fit_intensity for d in snapshot.datasets]
+        if len(stored) != len(blocks) or any(
+                s is None or len(s) != len(b.y) for s, b in zip(stored, blocks)):
+            return
+        self._factor_blocks([cc.Block(b.cov, b.y, b.yerr, np.asarray(s, float), name=b.name)
+                             for b, s in zip(blocks, stored)], scale)
+
+    def _reproduction_check(self, snapshot):
+        """Step 4: '' when the data rows of the residual at ``master_params`` equal the
+        stored ``z_fit`` to 1e-10 relative, else the reason (naming the dataset with the
+        largest discrepancy)."""
+        p = self.master_params
+        with self.quiet():
+            self.push_params(p)
+            full = np.asarray(self._assemble_residual(p, self._fit_scale, self.evaluate()),
+                              float)
+        z = full[:len(full) - len(self.prior_rows(p))]
+        ref = np.asarray(snapshot.z_fit, float)
+        if z.shape != ref.shape:
+            return ('reproduction check failed: the residual has %d rows, the stored fit %d'
+                    % (len(z), len(ref)))
+        if not ref.size:
+            return ''
+        top = float(np.max(np.abs(ref)))
+        err = float(np.max(np.abs(z - ref)))
+        if err <= 1e-10 * top:
+            return ''
+        worst, wname = -1.0, '?'
+        for k, (a, b) in enumerate(self.row_ranges()):
+            if b > a:
+                e = float(np.max(np.abs(z[a:b] - ref[a:b])))
+                if e > worst:
+                    worst, wname = e, self.objectives[k]["name"]
+        return ('reproduction check failed: the residual differs from the stored fit by '
+                '%.3g relative, most in %s' % (err / top if top else err, wname))
 
     def _finish_cov(self, mode, fit_scale, rounds, converged, mcmc_frozen=None, aborted=False,
                     notes=True):
