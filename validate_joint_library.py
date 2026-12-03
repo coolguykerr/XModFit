@@ -2119,7 +2119,8 @@ def test_l3_mcmc_after_reopen():                # T-L3
     check('L3 no fallback', not any('needs a prior' in str(w) for w in jf2.warnings),
           repr([str(w) for w in jf2.warnings]))
     check('L3 C frozen at the model', jf2.cov_info.get('mcmc_frozen') == 'model')
-    check('L3 frozen L', np.allclose(L_used_by_emcee(jf2), L_fit, rtol=1e-12))
+    # atol=0: allclose's default atol (1e-8) would pass any L whose entries are ~1e-6
+    check('L3 frozen L', np.allclose(L_used_by_emcee(jf2), L_fit, rtol=1e-12, atol=0))
     # the same L as an MCMC run straight after the original fit freezes
     emcee(jf)
     check('L3 frozen L as after a fresh fit',
@@ -2352,6 +2353,96 @@ def test_st2_moved_and_zipped():                # T-St2
     os.rename(pdb3, pdb)
 
 
+def test_st2b_partial_move():                   # Task 7 fix round 1
+    import json
+    import shutil
+    import joint_fit_library as jlib
+    import Joint_Fit_Routines as JFR
+    # --- item 1: only D1 moved from X to Y; D0 stays in X
+    base = _lfolder('St2b')
+    xdir = _lfolder(os.path.join('St2b', 'X'))
+    ydir = _lfolder(os.path.join('St2b', 'Y'))
+    lib = jlib.FitLibrary(os.path.join(base, 'p.jfits'))
+    jf, paths = files_jf(2, folder=xdir); fit(jf)
+    i = lib.add(jf, 'first')
+    j = lib.add(jf, 'second')                   # also uses D0 (and D1)
+    shutil.move(paths[1], os.path.join(ydir, 'D1.txt'))
+    look = counting(lambda p: os.path.join(ydir, os.path.basename(p)))
+    jf2, rep = lib.live(i, classes=CLASSES, resolve=look)
+    check('St2b partial: one resolve, for D1 only', len(look.calls) == 1 and
+          os.path.basename(look.calls[0]) == 'D1.txt', repr(look.calls))
+    check('St2b partial: restored', _restored(jf2, i), repr(rep))
+    for k in (i, j):
+        rec = lib.get(k)
+        check('St2b partial: %s keeps D0 in X, D1 now in Y' % rec.name,
+              [d.path for d in rec.datasets] == ['../X/D0.txt', '../Y/D1.txt'] and
+              '#Dataset: ../X/D0.txt' in lib._jpar(k) and
+              '#Dataset: ../Y/D1.txt' in lib._jpar(k), repr([d.path for d in rec.datasets]))
+    note = [n for n in rep.notes if 'relocate(' in n]
+    check('St2b partial: the note counts rewritten and left paths', len(note) == 1 and
+          '1 path rewritten, 1 left (still at the old place)' in note[0], repr(note))
+    look2 = counting(lambda p: None)
+    jf3, rep3 = lib.live(j, classes=CLASSES, resolve=look2)
+    check('St2b partial: the second entry reopens with no prompt',
+          not look2.calls and _restored(jf3, j), repr(rep3))
+    # relocate() itself stays purely textual
+    check('St2b relocate() is textual', sorted(lib.relocate(xdir, ydir)) == sorted([i, j])
+          and lib.get(i).datasets[0].path == '../Y/D0.txt')
+    lib.relocate(os.path.join(ydir, 'D0.txt'), os.path.join(xdir, 'D0.txt'))
+
+    # --- item 2: a failed reopen changes nothing on disk, even after a resolved move
+    zdir = os.path.join(base, 'Z')
+    os.rename(ydir, zdir)
+    before = {f: open(os.path.join(lib.path, f), 'rb').read() for f in os.listdir(lib.path)}
+    look3 = counting(lambda p: os.path.join(zdir, os.path.basename(p)))
+    jf4, rep4 = lib.live(i, classes={}, resolve=look3)
+    after = {f: open(os.path.join(lib.path, f), 'rb').read() for f in os.listdir(lib.path)}
+    rel4 = getattr(rep4, 'relocations', None)
+    check('St2b failed reopen after a resolved move: no fit, library bytes unchanged',
+          jf4 is None and len(look3.calls) == 1 and before == after and
+          rel4 is not None and len(rel4) == 1 and rel4[0][2] is False and
+          any('not applied (the entry could not be reopened)' in n for n in rep4.notes),
+          repr(rep4.notes))
+    jf5, rep5 = lib.live(i, classes=CLASSES, resolve=look3)
+    check('St2b then a good reopen applies it', _restored(jf5, i) and
+          lib.get(i).datasets[1].path == '../Z/D1.txt', repr(rep5.notes))
+
+    # --- item 3: NaN in a stored record is not "changed" on every relocate
+    rpath = os.path.join(lib.path, i + '.result.json')
+    with open(rpath, encoding='utf-8') as fh:
+        doc = json.load(fh)
+    rec = doc['record']
+    cov = rec['covar']['__ndarray__']
+    cov[0][0] = float('nan')
+    first = next(iter(rec['params']))
+    rec['params'][first]['stderr'] = float('nan')
+    with open(rpath, 'w', encoding='utf-8') as fh:
+        json.dump(doc, fh)
+    lib_n = jlib.FitLibrary(lib.path)
+    check('St2b NaN record: relocate with no match changes nothing',
+          lib_n.relocate(os.path.join(base, 'nowhere'), zdir) == [] and
+          np.isnan(lib_n.get(i).covar[0, 0]))
+
+    # --- item 4: the stand-in always has aic/bic, fit_report never fails
+    import dataclasses
+    import lmfit
+    rec0 = lib.get(j)
+    for chi in (0.0, -1.0):
+        rz = dataclasses.replace(rec0, result=dict(rec0.result, chisqr=chi))
+        try:
+            r = JFR._library_result(jf3, rz)
+            txt = lmfit.fit_report(r)
+            ok = np.isfinite(r.aic) and np.isfinite(r.bic) and '[[Fit Statistics]]' in txt
+            err = ''
+        except Exception as e:                   # noqa: BLE001
+            ok, err = False, '%s: %s' % (type(e).__name__, e)
+        check('St2b stand-in with chisqr=%g: aic/bic set, fit_report works' % chi, ok, err)
+    rz = dataclasses.replace(rec0, result=dict(rec0.result, ndata=0, nvarys=0))
+    r = JFR._library_result(jf3, rz)
+    check('St2b stand-in with ndata=0: aic/bic NaN, not unset',
+          np.isnan(r.aic) and np.isnan(r.bic))
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -2365,7 +2456,8 @@ def main():
               test_l2b_half_written, test_l2c_update_remove_promote_export,
               test_l2d_other_drive, test_a1b_cap, test_e1_embedded,
               test_l2e_failures_degrade, test_l1_live_reproduces, test_l1d_model_missing,
-              test_l3_mcmc_after_reopen, test_st2_moved_and_zipped):
+              test_l3_mcmc_after_reopen, test_st2_moved_and_zipped,
+              test_st2b_partial_move):
         t()
     return finish()
 

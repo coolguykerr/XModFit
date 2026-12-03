@@ -164,10 +164,12 @@ def _library_result(jf, record):
     r.covar = None if record.covar is None else np.array(record.covar, float)
     r.errorbars = r.covar is not None
     r.aborted = False
-    if r.ndata > 0 and r.chisqr > 0:                 # as lmfit's own statistics
-        n2ll = r.ndata * np.log(r.chisqr / r.ndata)
+    if r.ndata > 0:                     # as lmfit's own statistics (its chisqr floor)
+        n2ll = r.ndata * np.log(max(r.chisqr, 1.e-250 * r.ndata) / r.ndata)
         r.aic = float(n2ll + 2 * r.nvarys)
         r.bic = float(n2ll + np.log(r.ndata) * r.nvarys)
+    else:                               # never unset: fit_report reads them
+        r.aic = r.bic = float('nan')
     r._cov_stamp = jf._cov_data_stamp()
     r._from_library = record.id
     return r

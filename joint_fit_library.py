@@ -525,10 +525,15 @@ def _jpar_files(text, base):
     return out
 
 
-def _prefix_fn(old_prefix, new_prefix, base):
+def _prefix_fn(old_prefix, new_prefix, base, guard=False, counts=None):
     """label -> label: a stored path (relative to ``base``) under ``old_prefix`` moved
     to the same place under ``new_prefix``, re-expressed relative to ``base`` when
-    possible; any other label unchanged (its text kept exactly)."""
+    possible; any other label unchanged (its text kept exactly).
+
+    ``guard`` (the moves ``live`` finds): a path is moved only when its file is not at
+    the old place and is at the new one, so a partial move never breaks the files that
+    stayed. ``counts`` ({'moved': set, 'kept': set}) collects the absolute paths moved
+    and those left because they still exist at the old place."""
     import joint_fit_io as jio
     old = jio._norm(old_prefix).rstrip('\\/')
     new = jio._norm(new_prefix).rstrip('\\/')
@@ -545,8 +550,22 @@ def _prefix_fn(old_prefix, new_prefix, base):
             rest = a[len(old):]
         else:
             return p
+        if guard:
+            if os.path.exists(a):
+                if counts is not None:
+                    counts['kept'].add(ac)
+                return p
+            if not os.path.exists(new + rest):
+                return p
+        if counts is not None:
+            counts['moved'].add(ac)
         return jio._portable(new + rest, base)
     return fn
+
+
+def _move_note(counts):
+    return '%d path%s rewritten, %d left (still at the old place)' % (
+        len(counts['moved']), '' if len(counts['moved']) == 1 else 's', len(counts['kept']))
 
 
 def dataset_file_hash(path, columns=None):
@@ -844,6 +863,7 @@ class FitLibrary:
         stored values. Missing files are located as in ``live``."""
         spec, settings, data_out, report, _missing = self._load_spec(
             eid, data, resolve, classes, relocate_all)
+        self._apply_moves(report, relocate_all)
         spec.library_parent = eid
         return spec, settings, data_out, report
 
@@ -859,7 +879,8 @@ class FitLibrary:
         a stand-in result (ready for MCMC) only when everything was located and the
         residual reproduces; else ``result`` is None and the report says why. When the
         entry cannot be compiled at all (a model class gone, fewer than 2 datasets) the
-        fit is None, the report names the reason, and the library is untouched."""
+        fit is None, the report names the reason, and the library is untouched (a move
+        found on the way is applied only once the entry compiles)."""
         import joint_fit_io as jio
         rec = self.get(eid)
         spec, settings, data_out, report, missing = self._load_spec(
@@ -875,7 +896,9 @@ class FitLibrary:
             report.notes.append('the entry cannot be reopened as a live fit (%s: %s)%s'
                                 % (type(e).__name__, e,
                                    ('; ' + '; '.join(why)) if why else ''))
+            self._apply_moves(report, False, why='the entry could not be reopened')
             return None, report
+        self._apply_moves(report, relocate_all)
         lost = [n for n in report.notes if 'fitted without it' in n]
         cov_lost = [w for o in jf.objectives for w in (o.get('cov_notes') or [])]
         complete = (not missing and not report.not_found and not report.skipped
@@ -889,10 +912,11 @@ class FitLibrary:
         """``spec_from_jpar`` on the entry after locating its files: every stored path
         that does not exist (and is not a loaded host dataset) is passed to ``resolve``
         once; a found file gives a ``(old, new)`` folder pair (the file pair when it was
-        renamed) applied to the rest of this entry and, with ``relocate_all``, to every
-        entry (``relocate``). Returns ``(spec, settings, data, report, missing)``;
-        ``missing`` are the paths still not found (``report.relocations`` lists
-        ``(old, new, applied)``)."""
+        renamed), applied (guarded: see ``_prefix_fn``) to this load's text only. The
+        caller persists the pairs with ``_apply_moves``. Returns ``(spec, settings,
+        data, report, missing)``; ``missing`` are the paths still not found;
+        ``report.relocations`` lists ``(old, new, applied)`` (applied False until
+        ``_apply_moves``)."""
         import joint_fit_io as jio
         look = resolve
         if isinstance(resolve, dict):
@@ -901,7 +925,7 @@ class FitLibrary:
             def look(p):
                 return table.get(os.path.normcase(jio._norm(p)))
         jtext = self._jpar(eid)
-        notes, relocs, asked = [], [], set()
+        notes, relocs, asked, pending = [], [], set(), []
 
         def gone(text):
             return [(what, q) for what, q in _jpar_files(text, self.path)
@@ -921,23 +945,18 @@ class FitLibrary:
             if not new or not os.path.exists(new):
                 continue
             new = jio._norm(new)
-            same_name = os.path.normcase(os.path.basename(new)) ==                 os.path.normcase(os.path.basename(q))
+            same_name = (os.path.normcase(os.path.basename(new))
+                         == os.path.normcase(os.path.basename(q)))
             if same_name:                        # the folder moved
                 old_p, new_p = os.path.dirname(q), os.path.dirname(new)
             else:
                 old_p, new_p = q, new
-            if relocate_all:
-                ids = self.relocate(old_p, new_p)
-                jtext = self._jpar(eid)
-                notes.append('%s %s not found at %s; found in %s: relocate(%r, %r) applied '
-                             'to %d entr%s' % (what, os.path.basename(q), q, new_p, old_p, new_p,
-                                               len(ids), 'y' if len(ids) == 1 else 'ies'))
-            else:
-                jtext, _ = _rewrite_jpar(jtext, _prefix_fn(old_p, new_p, self.path))
-                notes.append('%s %s not found at %s; found in %s: relocate(%r, %r) offered, '
-                             'not applied (relocate_all=False)'
-                             % (what, os.path.basename(q), q, new_p, old_p, new_p))
-            relocs.append((old_p, new_p, bool(relocate_all)))
+            counts = {'moved': set(), 'kept': set()}
+            jtext, _ = _rewrite_jpar(jtext, _prefix_fn(old_p, new_p, self.path,
+                                                       guard=True, counts=counts))
+            relocs.append((old_p, new_p, False))
+            pending.append({'what': what, 'q': q, 'old': old_p, 'new': new_p,
+                            'counts': counts})
         missing = gone(jtext)
         spec, settings, data_out, report = jio.spec_from_jpar(
             jtext, self.path, data=data, resolve=None, classes=classes,
@@ -947,22 +966,51 @@ class FitLibrary:
                 notes.append('%s %s not found (%s)' % (what, os.path.basename(q), q))
         report.notes[:0] = notes
         report.relocations = relocs
+        report._pending_moves = pending
         return spec, settings, data_out, report, [q for _w, q in missing]
+
+    def _apply_moves(self, report, relocate_all, why='relocate_all=False'):
+        """Persist the moves ``_load_spec`` found (guarded ``relocate`` over every
+        entry) when ``relocate_all``; else only report them as offered. Notes say how
+        many paths were rewritten and how many were left at the old place."""
+        pending = getattr(report, '_pending_moves', None) or []
+        report._pending_moves = []
+        for k, mv in enumerate(pending):
+            head = '%s %s not found at %s; found in %s: ' % (
+                mv['what'], os.path.basename(mv['q']), mv['q'], mv['new'])
+            if relocate_all:
+                ids, counts = self._relocate(mv['old'], mv['new'], guard=True)
+                report.notes.append(head + 'relocate(%r, %r) applied to %d entr%s, %s'
+                                    % (mv['old'], mv['new'], len(ids),
+                                       'y' if len(ids) == 1 else 'ies', _move_note(counts)))
+                report.relocations[k] = (mv['old'], mv['new'], True)
+            else:
+                report.notes.append(head + 'relocate(%r, %r) offered, not applied (%s); in '
+                                    'this load %s' % (mv['old'], mv['new'], why,
+                                                      _move_note(mv['counts'])))
 
     def relocate(self, old_prefix, new_prefix):
         """Moved files (spec 5.3): in every entry's ``.jpar`` and record, rewrite each
         stored path under ``old_prefix`` (a folder, or one file) to the same place under
         ``new_prefix`` -- data, covariance and raw files, embedded labels, the
         ``fname`` template and the records' model files -- stored relative to the
-        library when possible. Returns the ids changed."""
-        fn = _prefix_fn(old_prefix, new_prefix, self.path)
+        library when possible. Returns the ids changed. Purely textual: whether the
+        files exist is not checked (``live`` applies the moves it finds guarded)."""
+        return self._relocate(old_prefix, new_prefix)[0]
+
+    def _relocate(self, old_prefix, new_prefix, guard=False):
+        """``relocate``; ``(ids changed, {'moved', 'kept'} path sets)``. With ``guard`` a
+        path moves only when its file is gone from the old place and is at the new."""
+        counts = {'moved': set(), 'kept': set()}
+        fn = _prefix_fn(old_prefix, new_prefix, self.path, guard=guard, counts=counts)
         same = lambda p: p                      # noqa: E731
         changed = []
         for s in self.list():
             jtext, doc = self._jpar(s.id), self._doc(s.id)
             j0, d0 = _rewrite_entry(jtext, doc, same, self.path)
             j2, d2 = _rewrite_entry(jtext, doc, fn, self.path)
-            if j2 == j0 and d2 == d0:
+            # JSON text, not ==: a NaN (stderr, covar) never equals itself
+            if j2 == j0 and json.dumps(d2, sort_keys=True) == json.dumps(d0, sort_keys=True):
                 continue
             if self.path is None:
                 _, d, arrays = self._mem[s.id]
@@ -971,7 +1019,7 @@ class FitLibrary:
                 _atomic_text(self._file(s.id, _EXT_JPAR), j2)
             self._write_doc(s.id, d2)
             changed.append(s.id)
-        return changed
+        return changed, counts
 
     def export(self, eid, path, with_results=True):
         """Write the entry as a standalone ``.jpar`` at ``path``, paths relative to its
