@@ -79,6 +79,10 @@ class DatasetEntry:
     cov_mode   : the host's single-fit covariance mode for an inherited covariance
                  ('model' | 'data'), or None; compile warns when it differs from the
                  joint fit's one mode (final review M3).
+    cov_optional : the optional-terms policy ``cov_path`` is loaded with ('applied' |
+                 'all' | 'none' | tuple of names; spec 27 3.3), the '#CovOptional:' line
+                 (written only when not 'applied'). An inherited covariance carries its
+                 own (``inherit_covariances`` copies it here).
     fit_xmin   : optional per-dataset lower fit bound (q). ``None`` -> fall back
                  to the joint fit's scalar Xrange. Independent of ``model.x``
                  (the model's evaluation grid); this is the [imin,imax] window.
@@ -112,6 +116,7 @@ class DatasetEntry:
     cov: Optional[object] = None
     cov_inherited: bool = False
     cov_mode: Optional[str] = None
+    cov_optional: object = 'applied'
     columns: Optional[Dict[str, Optional[str]]] = None
     embedded: bool = False
     embedded_cov: bool = False
@@ -189,8 +194,12 @@ class JointFitSpec:
     # ---- dataset selection / add / remove --------------------------------- #
     def add_dataset(self, name, model_class=None, model=None,
                     cov_path=None, raw_path=None, fit_xmin=None, fit_xmax=None,
-                    limits=None):
-        """Add a dataset (idempotent on name: re-adding UPDATES the entry)."""
+                    limits=None, cov_optional=None):
+        """Add a dataset (idempotent on name: re-adding UPDATES the entry).
+        ``cov_optional`` None keeps the entry's policy ('applied' for a new entry, and
+        for an entry given another ``cov_path``)."""
+        if cov_optional is not None:
+            cov_optional = cc.normalize_optional(cov_optional)
         for e in self.datasets:
             if e.name == name:
                 if model_class is not None: e.model_class = model_class
@@ -198,6 +207,8 @@ class JointFitSpec:
                 if cov_path is not None:    # explicit: wins over an inherited one
                     if e.cov_inherited and raw_path is None:
                         e.raw_path = None
+                    if cov_path != e.cov_path:
+                        e.cov_optional = 'applied'
                     e.cov_path, e.cov, e.cov_inherited, e.cov_mode = cov_path, None, False, None
                 if raw_path is not None:
                     e.raw_path = raw_path
@@ -205,11 +216,13 @@ class JointFitSpec:
                 if fit_xmin is not None:    e.fit_xmin = fit_xmin
                 if fit_xmax is not None:    e.fit_xmax = fit_xmax
                 if limits is not None:      e.limits = limits
+                if cov_optional is not None: e.cov_optional = cov_optional
                 return e
         e = DatasetEntry(name=name,
                          model_class=model_class or self.default_model_class,
                          model=model, cov_path=cov_path, raw_path=raw_path,
-                         fit_xmin=fit_xmin, fit_xmax=fit_xmax, limits=limits)
+                         fit_xmin=fit_xmin, fit_xmax=fit_xmax, limits=limits,
+                         cov_optional='applied' if cov_optional is None else cov_optional)
         self.datasets.append(e)
         return e
 
@@ -299,10 +312,12 @@ class JointFitSpec:
                 if e.cov_inherited:
                     e.cov_path = e.raw_path = e.cov = e.cov_mode = None
                     e.cov_inherited = False
+                    e.cov_optional = 'applied'
                 continue
             e.cov, e.cov_path, e.raw_path = got
             e.cov_inherited = True
             e.cov_mode = modes.get(e.name)
+            e.cov_optional = getattr(e.cov, 'optional_policy', 'applied')
 
     @property
     def dataset_names(self) -> List[str]:
@@ -423,7 +438,8 @@ class JointFitSpec:
                 multi_curve.append((e.name, n_curves, next(iter(data[e.name]))))
             cov, note = e.cov, None
             if cov is None and e.cov_path:
-                cov, note = load_or_note(e.name, e.cov_path, e.raw_path)
+                cov, note = load_or_note(e.name, e.cov_path, e.raw_path,
+                                         optional=e.cov_optional)
             if e.model is not None:
                 obj = jf.add_dataset(e.name, func=e.model, x=x, y=y, yerr=yerr, cov=cov,
                                      mask=(masks or {}).get(e.name))
@@ -536,12 +552,14 @@ def _apply_shared_expr(jf, key, expr):
     return None
 
 
-def load_or_note(name, path, raw_path=None):
+def load_or_note(name, path, raw_path=None, optional='applied'):
     """``(DatasetCovariance, None)``, or ``(None, downgrade)`` when the sidecar
     cannot be loaded at compile/launch time (spec 17 6.5, fit-time row: the
-    dataset is fitted without it, and the warning names dataset, file and reason)."""
+    dataset is fitted without it, and the warning names dataset, file and reason).
+    ``optional`` is the optional-terms policy (spec 27 3.3); a name the file lacks is
+    such a load failure."""
     try:
-        return cc.load_covariance(path, raw_path=raw_path), None
+        return cc.load_covariance(path, raw_path=raw_path, optional=optional), None
     except (cc.CovarianceError, OSError) as ex:
         return None, _Downgrade("%s: covariance %s could not be loaded (%s); fitted "
                                 "without it" % (name, path, ex))
@@ -572,10 +590,14 @@ def _arrays_equal(a, b):
 
 
 def _cov_equal(a, b):
-    """Same arrays and terms, exactly (a reloaded sidecar vs the attached object)."""
+    """Same arrays and terms, exactly (a reloaded sidecar vs the attached object), and
+    the same optional terms offered (spec 27 3.3: a sidecar edited to drop its
+    ``optional_terms`` no longer holds a covariance that left them out)."""
     if not (_arrays_equal(a.x, b.x) and _arrays_equal(a.sigma_meas, b.sigma_meas)
             and _arrays_equal(a.y, b.y) and _arrays_equal(a.replaces_y, b.replaces_y)
-            and len(a.terms) == len(b.terms)):
+            and len(a.terms) == len(b.terms)
+            and (getattr(a, 'optional_offered', None) or [])
+            == (getattr(b, 'optional_offered', None) or [])):
         return False
     return all(s.name == t.name and s.kind == t.kind and s.scope == t.scope
                and _arrays_equal(s.cov, t.cov) and _arrays_equal(s.weights, t.weights)
@@ -591,7 +613,8 @@ def _norm_path(path):
 def _cov_file(cov, data_path):
     """``(cov_path, raw_path, None)`` when ``cov`` reloads, equal, from its ``source``
     file (a ``*_c_factors.txt`` takes ``cov.data_file``, else the dataset's own file,
-    as raw); else ``(None, None, reason)``, the reason None for an in-memory one."""
+    as raw); else ``(None, None, reason)``, the reason None for an in-memory one. The
+    file is reloaded with ``cov``'s own optional-terms policy (spec 27 3.3)."""
     import os
     src = getattr(cov, 'source', '') or ''
     if not src or src.startswith('<'):
@@ -602,7 +625,8 @@ def _cov_file(cov, data_path):
     if src.lower().endswith('_c_factors.txt'):
         raw = cov.data_file or data_path
     try:
-        got = cc.load_covariance(src, raw_path=raw)
+        got = cc.load_covariance(src, raw_path=raw,
+                                 optional=getattr(cov, 'optional_policy', 'applied'))
     except (cc.CovarianceError, OSError) as ex:
         return None, None, 'covariance file %s could not be loaded (%s)' % (src, ex)
     if not _cov_equal(got, cov):
@@ -822,7 +846,9 @@ def spec_from_jointfit(jf, sources=None, settings=None):
         model.x = x
         if xrange_expr:
             model._xmod_xexpr = str(xrange_expr)     # on the copy only (jpar_text's #Xrange=)
-        e = spec.add_dataset(ename, model=model, cov_path=cov_path, raw_path=raw_path)
+        e = spec.add_dataset(ename, model=model, cov_path=cov_path, raw_path=raw_path,
+                             cov_optional=(getattr(cov, 'optional_policy', 'applied')
+                                           if cov_path is not None else None))
         e.model_class = type(model)
         if path is not None and columns:
             e.columns = columns

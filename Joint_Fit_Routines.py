@@ -1516,6 +1516,10 @@ class JointFit(QObject):
         for obj in self.objectives:         # add_dataset downgrades, every fit
             for w in obj.get("cov_notes") or []:
                 self.warnings.append(_Downgrade(w))
+            # an applied optional term the user left out: a warning, not a downgrade
+            # (spec 27 3.2), and not a cov_note, which would mark a library entry lost
+            for w in cc.optional_excluded_warnings(obj.get("cov"), obj["name"]):
+                self.warnings.append(_RunWarning(w))
         for w in getattr(self, 'pending_warnings', None) or []:   # e.g. a host's MCMC note
             self.warnings.append(w if isinstance(w, _RunWarning) else _RunWarning(w))
         self.pending_warnings = []

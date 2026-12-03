@@ -65,7 +65,8 @@ def _primary_curve(dataset, warn=True, name=None):
 
 def build_jointfit_from_selection(data, fnames, funcClass,
                                   cov_paths=None, raw_paths=None,
-                                  shared=None, funcs=None, covariance_mode=None):
+                                  shared=None, funcs=None, covariance_mode=None,
+                                  cov_optional=None):
     """Assemble a ``JointFit`` from a GUI multi-selection.
 
     Parameters
@@ -87,9 +88,12 @@ def build_jointfit_from_selection(data, fnames, funcClass,
     funcs     : dict|None    {fname: pre-built model instance} to override funcClass.
     covariance_mode : 'model' | 'data' | None   the JointFit's covariance mode
                              (None keeps the JointFit default, 'model').
+    cov_optional : dict|None {fname: optional-terms policy} for its sidecar ('applied',
+                             the default, | 'all' | 'none' | tuple of names; spec 27).
     """
     cov_paths = cov_paths or {}
     raw_paths = raw_paths or {}
+    cov_optional = cov_optional or {}
     funcs = funcs or {}
 
     jf = JointFit()
@@ -103,7 +107,8 @@ def build_jointfit_from_selection(data, fnames, funcClass,
         cov, note = None, None
         cp = cov_paths.get(fname)
         if cp:
-            cov, note = load_or_note(fname, cp, raw_paths.get(fname))
+            cov, note = load_or_note(fname, cp, raw_paths.get(fname),
+                                     optional=cov_optional.get(fname, 'applied'))
         f = funcs.get(fname)
         if f is not None:
             obj = jf.add_dataset(fname, func=f, x=x, y=y, yerr=yerr, cov=cov)

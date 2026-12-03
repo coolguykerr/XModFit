@@ -27,6 +27,9 @@ validate_covariance_gui.py -- the single-fit GUI entry point for a covariance
     J3  .jpar '#CovMode:' round trip; '#Cov:' without '#CovMode:' reloads in data mode
         with a report note; a legacy bundle-format fit reproduces an independent GLS to
         1e-12 (data mode, legacy dict route and legacy sidecars named in a pre-mode .jpar)
+    G7  optional covariance terms (spec 27): status line, '#Covariance Optional=' written
+        only off the default and reloaded, the 3.2 warning on every fit, the one-time
+        3.4 note for an .xpar without the line on an applied sidecar
 
     QT_QPA_PLATFORM=offscreen python validate_covariance_gui.py
 """
@@ -796,6 +799,89 @@ def section_j3_legacy(tmp):
           and (m2, n2) == ('model', None), '%r %r' % (m2, n2))
 
 
+def section_g7(w, tmp):
+    """Optional covariance terms in the single-fit GUI (spec 27 3.2-3.4, 5.7): the
+    status line, the .xpar 'Covariance Optional=' line, the 3.2 warning on every fit,
+    and the one-time 3.4 note for an .xpar saved before the line existed."""
+    import json
+    from validate_covariance import ON_REF, C10_WARN, C10_NOTE, _c10_data
+    names = lambda d: [t.name for t in d.terms]
+    sub = os.path.join(tmp, 'opt')
+    os.makedirs(sub)
+    # two files: addData opens a modal Data_Dialog for a single one
+    p = _c10_data(sub, names=('on_ref', 'on_ref_spare'))[3][0]
+    w.addData(fnames=[p, os.path.join(sub, 'on_ref_spare.txt')])
+    kO = next(w.dataListWidget.item(i).text() for i in range(w.dataListWidget.count())
+              if w.dataListWidget.item(i).text().endswith(os.sep + 'on_ref.txt')
+              or w.dataListWidget.item(i).text().endswith('/on_ref.txt'))
+    _select(w, kO)
+    MSGS.clear()
+    ok = w.attach_covariance_to(kO, ON_REF)
+    lab = w.covStatusLabel.text()
+    check('G7 default attach: both terms, policy applied, no message',
+          ok is True and names(w.covariances[kO]) == ['stitch', 'between_scan']
+          and w.covariance_optional.get(kO) == 'applied' and not MSGS, str(MSGS))
+    check('G7 status line names the promoted term',
+          'between_scan' in lab and 'Optional term' in lab, lab)
+    xp0 = os.path.join(tmp, 'opt_default.xpar')
+    w.saveParameters(fname=xp0)
+    check('G7 default policy: no Covariance Optional line',
+          'Covariance Optional' not in open(xp0).read() and '#Covariance=' in open(xp0).read())
+    ok = w.attach_covariance_to(kO, ON_REF, optional='none')
+    lab = w.covStatusLabel.text()
+    check('G7 attach with none: [stitch], policy none, status names no promoted term',
+          ok is True and names(w.covariances[kO]) == ['stitch']
+          and w.covariance_optional.get(kO) == 'none' and 'Optional term' not in lab, lab)
+    xpn = os.path.join(tmp, 'opt_none.xpar')
+    w.saveParameters(fname=xpn)
+    txt = open(xpn).read()
+    check('G7 policy none: one #Covariance Optional=none line',
+          txt.count('#Covariance Optional=none\n') == 1,
+          [l for l in txt.splitlines() if 'Covariance' in l])
+    w.remove_covariance_from(kO)
+    check('G7 remove forgets the policy', kO not in w.covariance_optional)
+    _select(w, kO)
+    w.loadParameters(fname=xpn)
+    check('G7 reload of the none .xpar: [stitch], policy none',
+          kO in w.covariances and names(w.covariances[kO]) == ['stitch']
+          and w.covariance_optional.get(kO) == 'none')
+    want = C10_WARN % os.path.basename(p)
+    _fit(w, kO)
+    rep = w.fit_report
+    check('G7 the next fit carries the 3.2 warning, once', rep.count(want) == 1
+          and C10_NOTE not in rep, ascii(rep[-700:]))
+    _fit(w, kO)
+    check('G7 ... and so does every fit after it', w.fit_report.count(want) == 1)
+    # 3.4: the same .xpar without the line, as saved before this change
+    xpo = _strip(xpn, os.path.join(tmp, 'opt_old.xpar'), '#Covariance Optional=')
+    w.remove_covariance_from(kO)
+    _select(w, kO)
+    w.loadParameters(fname=xpo)
+    check('G7 old .xpar on an applied sidecar: reloads with both terms',
+          kO in w.covariances and names(w.covariances[kO]) == ['stitch', 'between_scan']
+          and w.covariance_optional.get(kO) == 'applied')
+    _fit(w, kO)
+    rep = w.fit_report
+    check('G7 old .xpar: the next fit reports the 3.4 note once, and no 3.2 warning',
+          rep.count(C10_NOTE) == 1 and want not in rep, ascii(rep[-700:]))
+    _fit(w, kO)
+    check('G7 old .xpar: the note is consumed by that fit', C10_NOTE not in w.fit_report)
+    # an .xpar with the line on an applied sidecar: no note
+    w.remove_covariance_from(kO)
+    _select(w, kO)
+    w.attach_covariance_to(kO, ON_REF, optional='all')
+    xpa = os.path.join(tmp, 'opt_all.xpar')
+    w.saveParameters(fname=xpa)
+    w.remove_covariance_from(kO)
+    _select(w, kO)
+    w.loadParameters(fname=xpa)
+    _fit(w, kO)
+    check('G7 policy all: line written, reloaded, no note',
+          '#Covariance Optional=all\n' in open(xpa).read()
+          and w.covariance_optional.get(kO) == 'all' and C10_NOTE not in w.fit_report)
+    w.remove_covariance_from(kO)
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     tmp = tempfile.mkdtemp(prefix='covgui_')
@@ -808,7 +894,7 @@ def main():
                           (section_j1, (tmp,)),
                           (section_j2, (w, kA, kB, tmp)), (section_j4, (w, kA, kB)),
                           (section_j3, (w, kA, kB, tmp)),
-                          (section_j3_legacy, (tmp,))):
+                          (section_j3_legacy, (tmp,)), (section_g7, (w, tmp))):
             try:
                 sec(*args)
             except Exception as e:

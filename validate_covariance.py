@@ -11,6 +11,10 @@ validate_covariance.py -- general covariance fitting: data model and loaders (Qt
     C8  legacy loaders (npz, c_factors + raw, bundle) and from_legacy_meta
     C9  optional covariance terms (spec 27): policy, promotion, refusals, report lines,
         pass-through, two-argument loaders, library round trip
+    C10 optional terms at fit time and saved with fits (spec 27 3.2-3.4, 5.7-5.8): policy
+        text, .jpar line and reload, the 3.2 warning on every joint fit, the 3.4 note for a
+        .jpar without the line, _cov_file with the attached policy, spec_from_jointfit,
+        build_jointfit_from_selection, chi2 == a hand-built two-term covariance
     J1  mixed joint fit (one dataset with a covariance, one without), Linear and Log
     J2  JointFit downgrades: Log y <= 0 point, w/o error scale, v1 mismatch, Sigma_logc conflict
     S1  single-dataset Fit == one-dataset JointFit with the same covariance (Linear, Log)
@@ -1718,6 +1722,248 @@ def section_c9(cc):
               ok, msg)
 
 
+C10_WARN = ('dataset %s: optional covariance term between_scan was applied by the producer '
+            '(LSS_Reader2) and is left out of this fit at your request')
+C10_NOTE = ('optional term between_scan now included (applied by the producer; earlier '
+            'XModFit versions ignored it)')
+
+
+def _c10_data(tmp, names=('D0', 'D1')):
+    """The on_ref data at full precision, one file per name: ``(x, y, yerr, paths)``."""
+    with open(ON_REF) as f:
+        doc = json.load(f)
+    x, y, s = (np.asarray(doc[k], float) for k in ('x', 'y', 'sigma_meas'))
+    paths = []
+    for nm in names:
+        p = os.path.join(tmp, nm + '.txt')
+        with open(p, 'w') as fh:
+            for row in zip(x, y, s):
+                fh.write('\t'.join(repr(float(v)) for v in row) + '\n')
+        paths.append(p)
+    return x, y, s, paths
+
+
+def _c10_line(x):
+    from validate_joint_gls import Line
+    f = Line(x=x, a=1e-3, b=1e-3)
+    for nm in ('a', 'b'):
+        f.params[nm].vary = True
+    return f
+
+
+def _c10_hand(cc, x, s, y):
+    """A hand-built DatasetCovariance holding stitch + between_scan from on_ref's JSON."""
+    with open(ON_REF) as f:
+        doc = json.load(f)
+    terms = []
+    for raw in (doc['terms'][0], doc['optional_terms'][0]):
+        terms.append(cc.CovTerm(raw['name'], raw['kind'], np.asarray(raw['cov'], float),
+                                np.asarray(raw['weights'], float), list(raw['labels']),
+                                raw['scope']))
+    return cc.DatasetCovariance(np.array(x), np.array(s), terms, np.array(y),
+                                source='<hand>', loader='hand')
+
+
+def _c10_spec(paths, policies):
+    from joint_fit_spec import JointFitSpec
+    from validate_joint_gls import Line
+    spec = JointFitSpec(default_model_class=Line)
+    x = np.loadtxt(paths[0])[:, 0]
+    for p, pol in zip(paths, policies):
+        e = spec.add_dataset(p, model=_c10_line(x), cov_path=ON_REF,
+                             **({} if pol is None else {'cov_optional': pol}))
+    return spec
+
+
+def section_c10(cc):
+    """Optional covariance terms at fit time, persisted, reloaded (spec 27 3.2-3.4, 5.7-8)."""
+    import joint_fit_io as jio
+    import joint_fit_spec as jfs
+    from Fit_Routines import Fit
+    from Joint_Fit_Routines import JointFit
+    from validate_joint_gls import Line, rel
+    names = lambda d: [t.name for t in d.terms]
+    tmp = tempfile.mkdtemp(prefix='c10_')
+    try:
+        x, y, s, paths = _c10_data(tmp)
+        data = {p: {'c': {'x': x, 'y': y, 'yerr': s}} for p in paths}
+
+        # C10.1 the policy text of .xpar/.jpar lines
+        for pol, txt in (('all', 'all'), ('none', 'none'), (('between_scan',), 'between_scan'),
+                         (('a', 'b'), 'a,b'), ((), '')):
+            try:
+                ok = cc.format_optional(pol) == txt and cc.parse_optional(txt) == pol
+                msg = '%r %r' % (cc.format_optional(pol), cc.parse_optional(txt))
+            except Exception as e:
+                ok, msg = False, repr(e)
+            check('C10.1 policy %r <-> %r' % (pol, txt), ok, msg)
+
+        # C10.2 (P2) .jpar: default writes no line; 'none' and a tuple write it and reload
+        try:
+            st = jio.JointSettings(fit_range='', fit_scale='Linear', fit_method='leastsq')
+            txt0 = jio.jpar_text(_c10_spec(paths, (None, None)), st, base_dir=None)
+            check('C10.2 .jpar default policy: no #CovOptional line',
+                  '#CovOptional' not in txt0 and '#Cov: ' in txt0)
+            spec = _c10_spec(paths, ('none', None))
+            txt = jio.jpar_text(spec, st, base_dir=None)
+            check('C10.2 .jpar policy none: one #CovOptional: none line',
+                  txt.count('#CovOptional: none\n') == 1 and txt.count('#CovOptional') == 1,
+                  [l for l in txt.splitlines() if 'Cov' in l])
+            blocks = jio.parse_jpar(txt)['blocks']
+            check('C10.2 parse_jpar block cov_optional', [b.get('cov_optional') for b in blocks]
+                  == ['none', None], str([b.get('cov_optional') for b in blocks]))
+            sp2, _st, d2, _rep = jio.spec_from_jpar(txt, tmp, data=data,
+                                                    classes={'Line': Line})
+            check('C10.2 spec_from_jpar restores cov_optional',
+                  [e.cov_optional for e in sp2.datasets] == ['none', 'applied'],
+                  str([e.cov_optional for e in sp2.datasets]))
+            jf = sp2.compile(d2)
+            check('C10.2 compile loads with the policy: [stitch] and [stitch, between_scan]',
+                  [names(o['cov']) for o in jf.objectives]
+                  == [['stitch'], ['stitch', 'between_scan']],
+                  str([names(o['cov']) for o in jf.objectives]))
+            rep, _ = jf.perform_fit(x[0], x[-1], fit_scale='Linear', fit_method='leastsq')
+            w0 = C10_WARN % jf.objectives[0]['name']
+            check('C10.2 joint fit: the 3.2 warning is on jf.warnings and in the report, '
+                  'once, not a downgrade',
+                  [str(w) for w in jf.warnings].count(w0) == 1 and rep.count(w0) == 1
+                  and not rep.startswith('DEGRADED'), ascii(rep[-700:]))
+            check('C10.2 ... only for the excluding dataset', not any(
+                jf.objectives[1]['name'] in str(w) and 'left out' in str(w)
+                for w in jf.warnings), str(jf.warnings))
+            rep2, _ = jf.perform_fit(x[0], x[-1], fit_scale='Linear', fit_method='leastsq')
+            check('C10.2 the 3.2 warning is repeated on every fit (not a one-time note)',
+                  rep2.count(w0) == 1 and [str(w) for w in jf.warnings].count(w0) == 1)
+            import joint_fit_stats as jfst
+            snap = jf.last_snapshot or jfst.snapshot(jf)
+            check('C10.2 the 3.2 warning reaches the WS2 snapshot', w0 in snap.warnings)
+            sp3 = _c10_spec(paths, (('between_scan',), 'all'))
+            txt3 = jio.jpar_text(sp3, st, base_dir=None)
+            sp4, _st, _d, _r = jio.spec_from_jpar(txt3, tmp, data=data, classes={'Line': Line})
+            check('C10.2 a tuple and all round trip', '#CovOptional: between_scan\n' in txt3
+                  and '#CovOptional: all\n' in txt3 and [e.cov_optional for e in sp4.datasets]
+                  == [('between_scan',), 'all'] and not sp4.covariance_notes,
+                  str([e.cov_optional for e in sp4.datasets]))
+            # 3.4: a .jpar without the line (saved before the change) on an applied sidecar
+            old = ''.join(l + '\n' for l in txt.splitlines() if not l.startswith('#CovOptional'))
+            sp5, _st, d5, _r = jio.spec_from_jpar(old, tmp, data=data, classes={'Line': Line})
+            notes = [n for n in sp5.covariance_notes if C10_NOTE in n]
+            check('C10.2 old .jpar: both entries applied, one 3.4 note per dataset',
+                  [e.cov_optional for e in sp5.datasets] == ['applied', 'applied']
+                  and len(notes) == 2 and all(p in ' '.join(notes) for p in paths),
+                  str(sp5.covariance_notes))
+            jf5 = sp5.compile(d5)
+            rep5, _ = jf5.perform_fit(x[0], x[-1], fit_scale='Linear', fit_method='leastsq')
+            check('C10.2 old .jpar: the joint fit includes the term and reports the note',
+                  all(names(o['cov']) == ['stitch', 'between_scan'] for o in jf5.objectives)
+                  and rep5.count(C10_NOTE) == 2, ascii(rep5[-700:]))
+            sp6, _st, _d, _r = jio.spec_from_jpar(txt, tmp, data=data, classes={'Line': Line})
+            check('C10.2 a .jpar with the line on one dataset: the note only for the other',
+                  len([n for n in sp6.covariance_notes if C10_NOTE in n]) == 1
+                  and paths[1] in ' '.join(sp6.covariance_notes), str(sp6.covariance_notes))
+        except Exception as e:
+            import traceback
+            check('C10.2 .jpar persistence runs', False, traceback.format_exc()[-800:])
+
+        # C10.3 (P3, Review Focus 2) _cov_file reloads with the attached policy
+        cp = os.path.join(tmp, 'copy.cov.json')
+        for pol in ('applied', 'none', ('between_scan',)):
+            shutil.copy(ON_REF, cp)
+            att = cc.load_covariance(cp, optional=pol)
+            got = jfs._cov_file(att, paths[0])
+            check('C10.3 _cov_file: a %r covariance reloads equal' % (pol,),
+                  got == (cp, None, None), str(got))
+            with open(ON_REF) as f:
+                doc = json.load(f)
+            doc.pop('optional_terms')
+            with open(cp, 'w') as f:
+                json.dump(doc, f)
+            got = jfs._cov_file(att, paths[0])
+            check('C10.3 _cov_file: %r, sidecar rewritten without optional_terms -> changed'
+                  % (pol,), got[0] is None and got[2] is not None
+                  and ('no longer holds' in got[2] or 'could not be loaded' in got[2]), str(got))
+
+        # C10.4 spec_from_jointfit keeps the policy of a file-backed covariance
+        try:
+            jf = JointFit()
+            for p, pol in zip(paths, ('none', 'applied')):
+                jf.add_dataset('%d<>%s' % (paths.index(p), p), func=_c10_line(x), x=x, y=y,
+                               yerr=s, cov=cc.load_covariance(ON_REF, optional=pol))
+            jf.build_master_params()
+            jf.perform_fit(x[0], x[-1], fit_scale='Linear', fit_method='leastsq')
+            sp = jfs.spec_from_jointfit(jf)[0]
+            check('C10.4 spec_from_jointfit: file-backed, cov_optional from the covariance',
+                  [e.cov_path for e in sp.datasets] == [os.path.abspath(ON_REF)] * 2
+                  and [e.cov_optional for e in sp.datasets] == ['none', 'applied'],
+                  str([(e.cov_path, e.cov_optional) for e in sp.datasets]))
+        except Exception as e:
+            import traceback
+            check('C10.4 spec_from_jointfit runs', False, traceback.format_exc()[-800:])
+
+        # C10.5 build_jointfit_from_selection passes the policy
+        try:
+            import joint_fit_orchestration as JO
+            jf = JO.build_jointfit_from_selection(
+                data, paths, Line, cov_paths={p: ON_REF for p in paths},
+                cov_optional={paths[0]: 'none'})
+            check('C10.5 build_jointfit_from_selection: per-dataset policy',
+                  [names(o['cov']) for o in jf.objectives]
+                  == [['stitch'], ['stitch', 'between_scan']])
+        except Exception as e:
+            check('C10.5 build_jointfit_from_selection runs', False, repr(e))
+
+        # C10.6 (F1, 5.8) the loaded on file fits as a hand-built two-term covariance
+        on = cc.load_covariance(ON_REF)
+        hand = _c10_hand(cc, x, s, y)
+        # Linear only: a line goes negative on these data, which Log refuses (NaN)
+        for sc in ('model', 'data'):
+            try:
+                fits = []
+                for cov in (on, hand):
+                    f = Fit(lambda: Line(a=1e-3, b=1e-3), x, y=y, yerr=s)
+                    for nm in ('a', 'b'):
+                        f.fit_params[nm].vary = True
+                    f.attach_covariance(cov)
+                    f.perform_fit(x[0], x[-1], fit_scale='Linear', fit_method='leastsq',
+                                  maxiter=2000, covariance_mode=sc)
+                    fits.append(f.result.chisqr)
+                d = rel(fits[0], fits[1])
+                check('C10.6 single fit (Linear, %s mode): loaded on == hand-built to 1e-10' % sc,
+                      d <= 1e-10, '%r %r rel=%.2e' % (fits[0], fits[1], d))
+                chis = []
+                for cov in (on, hand):
+                    jf = JointFit()
+                    for p in paths:
+                        jf.add_dataset(p, func=_c10_line(x), x=x, y=y, yerr=s, cov=cov)
+                    jf.build_master_params()
+                    jf.perform_fit(x[0], x[-1], fit_scale='Linear', fit_method='leastsq',
+                                   maxiter=2000, covariance_mode=sc)
+                    chis.append(jf.result.chisqr)
+                d = rel(chis[0], chis[1])
+                check('C10.6 2-dataset joint fit (Linear, %s mode): loaded on == hand-built to 1e-10'
+                      % sc,
+                      d <= 1e-10, '%r %r rel=%.2e' % (chis[0], chis[1], d))
+            except Exception as e:
+                import traceback
+                check('C10.6 fit-level (%s) runs' % sc, False, traceback.format_exc()[-800:])
+
+        # C10.7 the helpers: no warning or note without optional terms
+        g = cc.load_covariance(GOOD)
+        check('C10.7 GOOD: no 3.2 warning, no 3.4 note',
+              cc.optional_excluded_warnings(g, 'g') == [] and cc.optional_reload_notes(g) == [])
+        check('C10.7 on default: no 3.2 warning; the 3.4 note text',
+              cc.optional_excluded_warnings(on, 'A') == []
+              and cc.optional_reload_notes(on) == [C10_NOTE], str(cc.optional_reload_notes(on)))
+        off = cc.load_covariance(OFF_REF)
+        check('C10.7 off default (offered, not applied): neither',
+              cc.optional_excluded_warnings(off, 'A') == [] and cc.optional_reload_notes(off) == [])
+        check('C10.7 on none: the 3.2 warning text',
+              cc.optional_excluded_warnings(cc.load_covariance(ON_REF, optional='none'), 'A')
+              == [C10_WARN % 'A'])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     try:
         import covariance_core as cc
@@ -1735,6 +1981,10 @@ def main():
     os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
     from PyQt5.QtWidgets import QApplication
     app = QApplication.instance() or QApplication(sys.argv)
+    try:
+        section_c10(cc)
+    except Exception as e:
+        check('section_c10 runs', False, repr(e))
     for sec in (section_j1, section_j2, section_s6, section_s1, section_s2, section_s3,
                 section_s4, section_s5, section_s7, section_f1, section_f2, section_f3,
                 section_f4, section_f5, section_f6, section_f7, section_f8):

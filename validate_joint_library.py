@@ -3876,6 +3876,65 @@ def test_f3_host_columns():                     # final review C1 (headless half
           None if jf2 is None else rep2.notes)
 
 
+def test_o1_optional_terms():                   # spec 27 3.3, Review Focus 3 (doc 28 T2)
+    """A 2-dataset joint fit on on_ref (between_scan applied, so promoted), stored in a
+    FitLibrary file-backed and with the covariance embedded, and file-backed with the
+    'none' policy: each reopens live with a passing reproduction check; the embedded
+    record keeps optional_offered and optional_policy."""
+    import dataclasses
+    import joint_fit_library as jlib
+    from Joint_Fit_Routines import JointFit
+    from validate_covariance import ON_REF, _c10_data, _c10_line
+    names = lambda d: [t.name for t in d.terms]
+    for label, pol, embed in (('file-backed', 'applied', False), ('embedded', 'applied', True),
+                              ('file-backed none', 'none', False)):
+        base = _lfolder(os.path.join('O1', label.replace(' ', '_')))
+        x, y, s, paths = _c10_data(base)
+        jf = JointFit()
+        for i, p in enumerate(paths):
+            c = cc.load_covariance(ON_REF, optional=pol)
+            if embed:
+                c = dataclasses.replace(c, source='')
+            jf.add_dataset('%d<>%s' % (i, p), func=_c10_line(x), x=x, y=y, yerr=s, cov=c)
+        jf.build_master_params()
+        for k in jf.master_params:
+            jf.master_params[k].vary = True
+        jf.perform_fit(x[0], x[-1], fit_scale='Linear', fit_method='leastsq')
+        lib = jlib.FitLibrary(os.path.join(base, 'o.jfits'))
+        i = lib.add(jf, 'x')
+        jt = lib._jpar(i)
+        check('O1 %s: .jpar #Cov / #EmbeddedCov / #CovOptional lines' % label,
+              (jt.count('#EmbeddedCov:') == 2 and '#Cov: ' not in jt) if embed
+              else (jt.count('#Cov: ') == 2 and '#EmbeddedCov' not in jt
+                    and jt.count('#CovOptional') == (2 if pol != 'applied' else 0)),
+              [l for l in jt.splitlines() if 'Cov' in l])
+        if embed:
+            emb = lib.embedded(i)
+            got = [v.get('cov') for v in emb.values()]
+            check('O1 embedded record keeps optional_offered, optional_policy, both terms',
+                  len(got) == 2 and all(
+                      g is not None and g.optional_policy == 'applied'
+                      and g.optional_offered == jf.objectives[0]['cov'].optional_offered
+                      and names(g) == ['stitch', 'between_scan'] for g in got),
+                  str([(getattr(g, 'optional_policy', None), getattr(g, 'optional_offered', None))
+                       for g in got]))
+        jf2, rep = lib.live(i, classes=CLASSES)
+        check('O1 %s: live returns a fit' % label, jf2 is not None, repr(rep))
+        if jf2 is None:
+            continue
+        check('O1 %s: reproduction check passes (stand-in result restored)' % label,
+              _restored(jf2, i), repr(rep.notes))
+        check('O1 %s: reopened covariances hold the fitted terms and policy' % label,
+              [names(o['cov']) for o in jf2.objectives]
+              == [names(o['cov']) for o in jf.objectives]
+              and [o['cov'].optional_policy for o in jf2.objectives] == [pol, pol])
+        check('O1 %s: residual reproduces to 1e-10' % label,
+              rel_err(quiet_rows(jf2), jf.last_snapshot.z_fit) <= 1e-10,
+              '%.3g' % rel_err(quiet_rows(jf2), jf.last_snapshot.z_fit))
+        ok, where = jlib.snapshots_equal(jf2.last_snapshot, lib.snapshot(i))
+        check('O1 %s: snapshots_equal' % label, ok, where)
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -3895,7 +3954,7 @@ def main():
               test_d1_history, test_d1b_same_file_twice, test_c3_fix_round1,
               test_v1_values_only, test_v2_with_settings, test_v3_individual,
               test_v4_edge_cases, test_v5_fix_round1, test_f1_cov_moved_comparable,
-              test_f2_add_unrefitted_reopen, test_f3_host_columns):
+              test_f2_add_unrefitted_reopen, test_f3_host_columns, test_o1_optional_terms):
         t()
     return finish()
 

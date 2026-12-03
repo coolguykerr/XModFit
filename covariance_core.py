@@ -152,6 +152,65 @@ def normalize_optional(policy):
                     "got %s" % type(policy).__name__)
 
 
+def format_optional(policy):
+    """The text of a policy in an .xpar 'Covariance Optional=' / .jpar '#CovOptional:'
+    line (spec 27 section 3.3): the policy word, or the names comma-separated."""
+    policy = normalize_optional(policy)
+    return policy if isinstance(policy, str) else ','.join(policy)
+
+
+def parse_optional(text):
+    """Inverse of ``format_optional``: a policy word, else a tuple of the comma-separated
+    names (blank -> ``()``). An unknown name is left for ``load_covariance`` to refuse."""
+    text = (text or '').strip()
+    if text in OPTIONAL_POLICIES:
+        return text
+    return tuple(nm.strip() for nm in text.split(',') if nm.strip())
+
+
+def optional_producer(cov):
+    """The producer named in a ``producer`` provenance key of ``cov``'s terms, else
+    'LSS_Reader2' (the only producer of optional terms so far; spec 27 section 2)."""
+    for t in getattr(cov, 'terms', None) or []:
+        p = (t.provenance or {}).get('producer')
+        if isinstance(p, dict):
+            p = p.get('name')
+        if isinstance(p, str) and p:
+            return p
+    return 'LSS_Reader2'
+
+
+def optional_excluded_warnings(cov, name):
+    """Fit warnings (spec 27 section 3.2) for the optional terms the producer applied
+    but the policy left out: one per such entry of ``cov.optional_offered``."""
+    out = []
+    for o in getattr(cov, 'optional_offered', None) or []:
+        if o.get('applied_by_producer') and not o.get('included'):
+            out.append('dataset %s: optional covariance term %s was applied by the producer '
+                       '(%s) and is left out of this fit at your request'
+                       % (name, o['name'], optional_producer(cov)))
+    return out
+
+
+def optional_reload_notes(cov, name=None):
+    """The one-time notes (spec 27 section 3.4) for a fit reloaded from a file without a
+    policy line: one per entry the producer applied and the default now includes.
+    ``name`` prefixes each with 'dataset <name>: ' (joint fits)."""
+    out = []
+    for o in getattr(cov, 'optional_offered', None) or []:
+        if o.get('applied_by_producer') and o.get('included'):
+            out.append('%soptional term %s now included (applied by the producer; earlier '
+                       'XModFit versions ignored it)'
+                       % ('' if name is None else 'dataset %s: ' % name, o['name']))
+    return out
+
+
+def optional_included(cov):
+    """Names of ``cov``'s promoted optional terms, in file order."""
+    return [o['name'] for o in getattr(cov, 'optional_offered', None) or []
+            if o.get('included')]
+
+
 def _takes_optional(load):
     """True when the loader accepts an optional= keyword; cached per loader."""
     try:

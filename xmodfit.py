@@ -551,6 +551,7 @@ class XModFit(QWidget, FitLibraryGuiMixin):
         self.covariances={}
         self.covariance_paths={}
         self.covariance_modes={}
+        self.covariance_optional={}    # its optional-terms policy (spec 27; default 'applied')
         self._cov_pending_notes={}
         self._template_fit=None        # model shown with no dataset selected; seeds new datasets
         self._switching_dataset=False  # re-entrancy guard for the select->tables->plot path
@@ -2199,8 +2200,9 @@ class XModFit(QWidget, FitLibraryGuiMixin):
             # and its report says why
             fit.set_x(x, **kw)
             fit.cov = cov
-        if consume_notes:
-            fit.pending_warnings = list(self._cov_pending_notes.pop(data_key, []))
+        if consume_notes:      # + an applied optional term left out, every fit (spec 27 3.2)
+            fit.pending_warnings = (list(self._cov_pending_notes.pop(data_key, [])) +
+                cc.optional_excluded_warnings(cov, os.path.basename(data_key.split('<>', 1)[-1])))
 
     def disconnect_fit_function(self):
         try:
@@ -4376,11 +4378,12 @@ class XModFit(QWidget, FitLibraryGuiMixin):
             lab.setText(msg)
             lab.setVisible(bool(msg))
 
-    def attach_covariance_to(self, data_key, path, raw_path=None):
+    def attach_covariance_to(self, data_key, path, raw_path=None, optional='applied'):
         """Load the covariance at ``path`` (``raw_path``: a legacy *_c_factors.txt's raw
         data file) and attach it to dataset ``data_key``. Refuses, with a message, a
         multi-curve dataset, an unreadable file and any x/y mismatch; warns when the
-        file was made for a differently named data file. Returns True if attached."""
+        file was made for a differently named data file. ``optional``: the policy for
+        the file's optional terms (spec 27). Returns True if attached."""
         import covariance_core as cc
         name = os.path.basename(data_key.split('<>', 1)[-1])
         if data_key not in self.data:
@@ -4395,7 +4398,7 @@ class XModFit(QWidget, FitLibraryGuiMixin):
         path = os.path.abspath(path)
         raw_path = os.path.abspath(raw_path) if raw_path else None
         try:
-            cov = cc.load_covariance(path, raw_path=raw_path)
+            cov = cc.load_covariance(path, raw_path=raw_path, optional=optional)
         except (cc.CovarianceError, OSError) as e:     # e.g. a legacy loader's missing raw file
             self._cov_refusal = str(e)
             QMessageBox.warning(self, 'Covariance', 'Covariance not attached to %s:\n%s' % (name, e),
@@ -4421,14 +4424,18 @@ class XModFit(QWidget, FitLibraryGuiMixin):
         self.covariances[data_key] = cov
         self.covariance_paths[data_key] = (path, raw_path)
         self.covariance_modes.setdefault(data_key, 'model')
+        self.covariance_optional[data_key] = cov.optional_policy
+        inc = cc.optional_included(cov)          # spec 27 3.2: name the promoted terms
+        opt = (' Optional term%s included: %s.' % ('s' if len(inc) > 1 else '', ', '.join(inc))
+               if inc else '')
         if cov.data_file and os.path.basename(cov.data_file) != name:
             msg = ('Covariance %s was made for data file %s but is attached to %s (x and y '
                    'match within rtol 1e-4).' % (os.path.basename(path),
                                                  os.path.basename(cov.data_file), name))
-            self._cov_status(msg)
+            self._cov_status(msg + opt)
             QMessageBox.warning(self, 'Covariance', msg, QMessageBox.Ok)
         else:
-            self._cov_status('Covariance %s attached to %s.' % (os.path.basename(path), name))
+            self._cov_status('Covariance %s attached to %s.%s' % (os.path.basename(path), name, opt))
         self._refresh_data_labels()
         self._cov_sync_mode_combo()
         self._cov_sync_joint_panel()
@@ -4481,7 +4488,7 @@ class XModFit(QWidget, FitLibraryGuiMixin):
 
     def _cov_forget(self, data_key):
         for d in (self.covariances, self.covariance_paths, self.covariance_modes,
-                  self._cov_pending_notes):
+                  self.covariance_optional, self._cov_pending_notes):
             d.pop(data_key, None)
 
     def _load_covariance_dialog(self):
@@ -5240,6 +5247,10 @@ class XModFit(QWidget, FitLibraryGuiMixin):
         if raw:
             out.append('Covariance Raw=%s' % raw)
         out.append('Covariance Mode=%s' % self.covariance_modes.get(data_key, 'model'))
+        pol = self.covariance_optional.get(data_key, cov.optional_policy)
+        if pol != 'applied':                   # spec 27 3.3: default files stay identical
+            import covariance_core as cc
+            out.append('Covariance Optional=%s' % cc.format_optional(pol))
         return out
 
     def _apply_loaded_covariance(self, info):
@@ -5280,17 +5291,24 @@ class XModFit(QWidget, FitLibraryGuiMixin):
             _note('raw data file %s not found' % raw)
             return
         self._cov_refusal = None
-        if not self.attach_covariance_to(key, path, raw_path=raw):
+        import covariance_core as cc
+        opt = info.get('optional')             # no line: the default (spec 27 3.3)
+        if not self.attach_covariance_to(key, path, raw_path=raw,
+                                         optional='applied' if opt is None else cc.parse_optional(opt)):
             _note(getattr(self, '_cov_refusal', None) or 'refused')
             return
         mode = info.get('mode')
+        notes = []
         if mode in ('model', 'data'):
             self.covariance_modes[key] = mode
         else:
             self.covariance_modes[key] = 'data'
-            self._cov_pending_notes[key] = [
-                'saved before covariance modes existed; reloaded in data mode' if mode is None
-                else 'unknown covariance mode %r in the parameter file; reloaded in data mode' % mode]
+            notes = ['saved before covariance modes existed; reloaded in data mode' if mode is None
+                     else 'unknown covariance mode %r in the parameter file; reloaded in data mode' % mode]
+        if opt is None:                        # spec 27 3.4: an applied term now included
+            notes += cc.optional_reload_notes(self.covariances[key])
+        if notes:
+            self._cov_pending_notes[key] = notes
         self._cov_sync_mode_combo()
 
     def loadParameters(self,fname=None):
@@ -5344,6 +5362,9 @@ class XModFit(QWidget, FitLibraryGuiMixin):
                             fline=lnum+1
                         elif '#Covariance Mode=' in line:
                             _cov_lines['mode']=line.strip().split('=',1)[1]
+                            fline=lnum+1
+                        elif '#Covariance Optional=' in line:
+                            _cov_lines['optional']=line.strip().split('=',1)[1]
                             fline=lnum+1
                         elif '#Fit Method=' in line:
                             self.fitMethodComboBox.setCurrentText(line.strip().split('=')[1])

@@ -235,6 +235,8 @@ def format_jpar(settings, blocks, shares, priors=None, shared_exprs=None):
         'embedded' / 'embedded_cov' / 'embedded_mask' (the entry name, or falsy),
         and 'window_index' ((imin, imax) -> '#WindowIndex=<imin>:<imax>', the fit
         window by point index, for x that is unsorted or has duplicates).
+        'cov_optional' (optional): the optional-terms policy text of 'cov' (spec 27
+        3.3) -> '#CovOptional: <policy>'; None (the 'applied' default) writes no line.
     shares   : list of dicts {'bare':bool,'name':str|None,
                               'endpoints':[(path, local_key), ...]}
     priors   : optional {master_key: (mu, sigma)} -> a '#Priors:' section
@@ -263,6 +265,8 @@ def format_jpar(settings, blocks, shares, priors=None, shared_exprs=None):
             out.append('#Cov: %s' % b['cov'])
         if b.get('raw'):
             out.append('#Raw: %s' % b['raw'])
+        if b.get('cov_optional') is not None:
+            out.append('#CovOptional: %s' % b['cov_optional'])
         if b.get('columns'):
             out.append('#Columns=%s' % format_columns(b['columns']))
         if b.get('window_index') is not None:
@@ -312,7 +316,9 @@ def parse_jpar(text):
     WS3: each block also has 'columns' (dict or None), 'embedded', 'embedded_cov',
     'embedded_mask' (bool) and 'embedded_name' (the label on those lines, or None;
     written equal to the block's 'path', which is the .npz key), and 'window_index'
-    ((imin, imax) from '#WindowIndex=', or None);
+    ((imin, imax) from '#WindowIndex=', or None), and 'cov_optional' (the policy of
+    '#CovOptional:', as ``covariance_core.parse_optional`` gives it, or None without the
+    line);
     the result also has 'priors' {master: (mu, sigma)} and 'shared_exprs'
     {master: expr}. ``splitlines`` makes CRLF and LF files parse identically."""
     lines = text.splitlines()
@@ -360,6 +366,7 @@ def parse_jpar(text):
                    'cov': None, 'raw': None,
                    'columns': None, 'embedded': False, 'embedded_cov': False,
                    'embedded_mask': False, 'embedded_name': None, 'window_index': None,
+                   'cov_optional': None,
                    'fixed': [], 'sfit': [], 'mfit': []}
             blocks.append(cur); section = None; in_shares = False; tail = None
             continue
@@ -405,6 +412,11 @@ def parse_jpar(text):
             continue
         if line.startswith('#Raw:'):
             if cur is not None: cur['raw'] = line.split(':', 1)[1].strip()
+            continue
+        if line.startswith('#CovOptional:'):    # spec 27 3.3; old parsers skip it
+            if cur is not None:
+                import covariance_core as cc
+                cur['cov_optional'] = cc.parse_optional(line.split(':', 1)[1])
             continue
         if line.startswith('#Fixed Parameters:'):
             section = 'fixed'; continue
@@ -755,6 +767,7 @@ def jpar_text(spec, settings, base_dir=None, embedded_names=()):
              'fit_iterations': st.fit_iterations,
              'cov_mode': st.cov_mode or getattr(spec, 'covariance_mode', None),
              'rescale_errors': rescale}
+    import covariance_core as cc
     embedded_names = set(embedded_names or ())
     label = {}                                   # entry name -> '#Dataset:' string
     blocks = []
@@ -764,6 +777,10 @@ def jpar_text(spec, settings, base_dir=None, embedded_names=()):
         if e.model is None:
             continue
         fixed, sfit, mfit = dump_model(e.model)
+        # an attached covariance carries its policy; else the entry's own (spec 27 3.3)
+        pol = getattr(e, 'cov_optional', 'applied')
+        if getattr(e, 'cov', None) is not None:
+            pol = getattr(e.cov, 'optional_policy', pol)
         blocks.append({
             'path': label[e.name], 'category': _category_of_model(e.model),
             'func': type(e.model).__name__, 'xrange': _xrange_of(e.model),
@@ -771,6 +788,8 @@ def jpar_text(spec, settings, base_dir=None, embedded_names=()):
             'collimits': format_column_limits(e.limits) if e.limits else '',
             'cov': _portable(e.cov_path, base_dir) if e.cov_path else None,
             'raw': _portable(e.raw_path, base_dir) if e.raw_path else None,
+            'cov_optional': (cc.format_optional(pol)
+                             if e.cov_path and pol != 'applied' else None),
             'columns': getattr(e, 'columns', None),
             'window_index': (getattr(spec, 'window_override', None) or {}).get(e.name),
             'embedded': label[e.name] if emb else None,
@@ -858,6 +877,21 @@ def _next_number(data):
     return (max(nums) + 1) if nums else 0
 
 
+def _optional_reload_notes(name, cov_path, raw_path):
+    """The one-time notes of spec 27 3.4 for a '#Cov:' block without '#CovOptional:'
+    (a file saved before the policy existed, or with the default): one per optional
+    term its producer applied, which this load now includes. A sidecar that cannot be
+    loaded gives none here (``compile`` reports it)."""
+    import covariance_core as cc
+    if not os.path.isfile(cov_path):
+        return []
+    try:
+        cov = cc.load_covariance(cov_path, raw_path=raw_path)
+    except Exception:                        # noqa: BLE001 -- compile notes the failure
+        return []
+    return cc.optional_reload_notes(cov, name)
+
+
 def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedded=None,
                    read_unmatched=True, host_columns=None):
     """Rebuild a ``JointFitSpec`` from ``.jpar`` text, without the GUI (what
@@ -904,6 +938,7 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
     data_out = {}
     nxt = _next_number(data)
     label_to_name = {}
+    opt_notes = []          # spec 27 3.4: blocks without '#CovOptional:' (next fit, once)
 
     def _find(path, what):
         """A resolved path that exists, via ``resolve`` when needed, else None."""
@@ -991,7 +1026,10 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
         if raw_path and not os.path.exists(raw_path):
             raw_path = _find(raw_path, 'raw file') or raw_path
         e = spec.add_dataset(name, model=model, cov_path=cov_path, raw_path=raw_path,
-                             fit_xmin=lo, fit_xmax=hi, limits=limits)
+                             fit_xmin=lo, fit_xmax=hi, limits=limits,
+                             cov_optional=b.get('cov_optional') if cov_path else None)
+        if cov_path and b.get('cov_optional') is None:
+            opt_notes.extend(_optional_reload_notes(name, cov_path, raw_path))
         e.columns = b.get('columns')
         if b.get('window_index') is not None:
             spec.window_override[name] = tuple(b['window_index'])
@@ -1028,7 +1066,7 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
                                       master_name=g.get('name'))
     mode, note = jpar_cov_mode(parsed)
     spec.covariance_mode = mode
-    spec.covariance_notes = [note] if note else []
+    spec.covariance_notes = ([note] if note else []) + opt_notes
     spec.rescale_errors, spec.rescale_inflate_only = jpar_rescale(parsed)
     spec.priors = dict(parsed.get('priors', {}))
     spec.shared_exprs = dict(parsed.get('shared_exprs', {}))
