@@ -393,8 +393,8 @@ The full suite was not run for this work.
 The whole-branch review (after `e83ab34`) found one Important and five Minors. The
 reviewer's probes were a library entry fitted with `'none'` and stored without its
 `#CovOptional:` lines (a real pre-change entry: XModFit then ignored the term), and a GUI
-session loading an old `.xpar` and then a new one. Code and tests: `40432b0`; this record
-and the doc 23 wording: the docs commit that adds this subsection.
+session loading an old `.xpar` and then a new one. Code and tests: `40432b0`; this record:
+`df8abe1`; the doc 23 wording: `b2355ad`.
 
 | # | Finding | Change | Test (RED before, GREEN after) |
 |---|---|---|---|
