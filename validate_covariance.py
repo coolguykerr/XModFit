@@ -1577,6 +1577,9 @@ def section_c9(cc):
             ('not_list', 'optional_terms', lambda d: d.__setitem__('optional_terms',
                                                                     ent(d))),
             ('not_object', 'optional_terms', lambda d: d.__setitem__('optional_terms', [3])),
+            ('empty_dict', 'optional_terms', lambda d: d.__setitem__('optional_terms', {})),
+            ('empty_str', 'optional_terms', lambda d: d.__setitem__('optional_terms', '')),
+            ('zero', 'optional_terms', lambda d: d.__setitem__('optional_terms', 0)),
             ('named_stitch', 'duplicate', lambda d: ent(d).__setitem__('name', 'stitch')),
             ('twice', 'duplicate', lambda d: d['optional_terms'].append(
                 copy.deepcopy(ent(d)))),
@@ -1591,6 +1594,22 @@ def section_c9(cc):
                                            on_doc))
         ok, msg = _c9_raises(lambda: cc.load_covariance(p), cc.CovarianceError, ('duplicate',))
         check('C9.5 applied entry named stitch refused as duplicate', ok, msg)
+        # fix round 1: an explicit null optional_terms is treated as absent
+        p = write('null', mutate(lambda d: d.__setitem__('optional_terms', None), on_doc))
+        try:
+            dn = cc.load_covariance(p)
+            ok, msg = names(dn) == ['stitch'] and dn.optional_offered == [], str(names(dn))
+        except Exception as e:
+            ok, msg = False, repr(e)
+        check('C9.5 optional_terms null loads as absent: [stitch], optional_offered []',
+              ok, msg)
+        # fix round 1: a file term carrying provenance['optional'] is not labelled optional
+        p = write('prov_opt', mutate(lambda d: d['terms'][0].setdefault('provenance', {})
+                                     .__setitem__('optional', {'applied_by_producer': True})))
+        rp = cc.report_block([('p', cc.load_covariance(p))], {}, [], None)
+        check('C9.5 a file term with provenance["optional"] is not labelled optional',
+              not any('term stitch' in ln and 'optional' in ln for ln in rp.splitlines())
+              and 'optional term between_scan is available' in rp, ascii(rp))
 
         # C9.7 (Review Focus 1): an entry whose weights differ from stitch's uses its own W
         d2 = mutate(lambda d: ent(d).__setitem__(
@@ -1645,8 +1664,11 @@ def section_c9(cc):
           and np.array_equal(s.terms[1].cov, on.terms[1].cov)
           and s.terms[1].provenance.get('optional') == on.terms[1].provenance['optional'])
     s.optional_offered[0]['included'] = None
-    check('C9.6 subset copies optional_offered (no aliasing)',
-          on.optional_offered[0]['included'] is True)
+    s.terms[1].provenance['optional']['included_by'] = 'changed'
+    check('C9.6 subset copies optional_offered and provenance["optional"] (no aliasing)',
+          on.optional_offered[0]['included'] is True
+          and on.terms[1].provenance['optional']['included_by'] == 'applied',
+          str(on.terms[1].provenance.get('optional')))
     s2 = pick.subset(idx)
     check('C9.6 subset keeps a tuple policy', s2.optional_policy == ('between_scan',))
     wt = on_none.without_terms()

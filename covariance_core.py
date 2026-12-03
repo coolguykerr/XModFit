@@ -82,7 +82,8 @@ class DatasetCovariance:
             w = None if t.weights is None else np.array(t.weights)[index]
             terms.append(CovTerm(t.name, t.kind, cov, w,
                                  None if t.labels is None else list(t.labels),
-                                 t.scope, dict(t.provenance)))
+                                 t.scope, {k: dict(v) if isinstance(v, dict) else v
+                                           for k, v in t.provenance.items()}))
         pick = lambda a: None if a is None else np.array(a)[index]
         return DatasetCovariance(np.array(self.x)[index], np.array(self.sigma_meas)[index],
                                  terms, pick(self.y), pick(self.replaces_y),
@@ -317,7 +318,9 @@ def _refuse_duplicate_names(terms):
 def _v1_optional(doc, n):
     """Every optional_terms entry as (CovTerm, applied), in file order.  Each entry is
     validated whatever the policy (spec 27 sections 3.1.4, 3.1.6)."""
-    raw = doc.get('optional_terms', [])
+    raw = doc.get('optional_terms')
+    if raw is None:                    # absent or JSON null; {} "" 0 are still refused below
+        raw = []
     if not isinstance(raw, list):
         raise CovarianceError('optional_terms must be a list of term objects, got %s'
                               % type(raw).__name__)
@@ -590,9 +593,12 @@ def report_block(covs, info, warnings, result):
                                              cov.loader or '?'))
         if not cov.terms:
             out.append('    no terms (measurement errors only)')
+        # a term is labelled optional only when optional_offered says it was included
+        promoted = {o.get('name'): o for o in getattr(cov, 'optional_offered', None) or []
+                    if o.get('included')}
         for t in cov.terms:
-            opt = (t.provenance or {}).get('optional')
-            note = '' if not isinstance(opt, dict) else \
+            opt = promoted.get(t.name)
+            note = '' if opt is None else \
                 (' (optional, applied by the producer)' if opt.get('applied_by_producer')
                  else ' (optional, included at your request)')
             out.append('    term %s: kind=%s scope=%s K=%s%s' % (t.name, t.kind, t.scope,
