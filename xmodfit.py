@@ -1398,37 +1398,14 @@ class XModFit(QWidget):
     # if/elif chain of substring tests) and a newer XModFit reading an older file
     # simply finds no extra limits. Backward compatible in both directions.
     def _format_column_limits(self, data_key=None):
+        import joint_fit_io as jio
         key = data_key or (self.sfnames[-1] if self.sfnames else None)
-        lim = (self.limits.get(key, {}) or {}) if key else {}
-        recs = []
-        for c in sorted(k for k in lim if k != 'x'):
-            lo, hi = lim[c]
-            recs.append('%s:%s:%s' % (c, '' if lo is None else repr(float(lo)),
-                                      '' if hi is None else repr(float(hi))))
-        return ';'.join(recs)
+        return jio.format_column_limits((self.limits.get(key, {}) or {}) if key else {})
 
     @staticmethod
     def _parse_column_limits(text):
-        out = {}
-        for rec in str(text).strip().split(';'):
-            if not rec.strip():
-                continue
-            parts = rec.split(':')
-            if len(parts) < 3:
-                continue
-            name = parts[0].strip()
-            def _f(t):
-                t = t.strip()
-                if t == '':
-                    return None
-                try:
-                    return float(t)
-                except ValueError:
-                    return None
-            lo, hi = _f(parts[1]), _f(parts[2])
-            if name and name != 'x' and not (lo is None and hi is None):
-                out[name] = (lo, hi)
-        return out
+        import joint_fit_io as jio
+        return jio.parse_column_limits(text)
 
     def _apply_column_limits(self, text, data_key=None):
         d = self._parse_column_limits(text)
@@ -7630,94 +7607,67 @@ class XModFit(QWidget):
         self.showConfIntervalButton.setEnabled(True)
 
     # ---- joint-fit save / load (.jpar) + .par-into-joint ------------------- #
+    # the .jpar helpers live in joint_fit_io (shared with the library, WS3 T12)
     def _category_of_func(self, funcname):
-        """Find which Functions/<category>/ folder defines <funcname>.py."""
-        base = os.path.join(os.curdir, 'Functions')
-        try:
-            for cat in os.listdir(base):
-                d = os.path.join(base, cat)
-                if os.path.isdir(d) and os.path.exists(os.path.join(d, funcname + '.py')):
-                    return cat
-        except Exception:
-            pass
-        return None
+        import joint_fit_io as jio
+        return jio.category_of_func(funcname)
 
     @staticmethod
     def _parse_fitrange(text):
-        """Parse a per-dataset '#FitRange=<xmin>:<xmax>' value into (xmin, xmax).
-
-        Either side may be blank (-> None -> global-Xrange fallback). Returns
-        (None, None) for a missing/blank/malformed value."""
-        if not text or ':' not in text:
-            return None, None
-        lo, _, hi = text.partition(':')
-        def _f(s):
-            s = s.strip()
-            if s == '':
-                return None
-            try:
-                return float(s)
-            except ValueError:
-                return None
-        return _f(lo), _f(hi)
+        import joint_fit_io as jio
+        return jio.parse_fitrange(text)
 
     def _build_joint_model(self, block):
-        """Build a fresh model INSTANCE from a parsed .jpar dataset block and apply
-        its saved parameter values. Returns None if the model class can't be built."""
+        """A model instance from a parsed .jpar block (``joint_fit_io.build_model``),
+        or None (traceback printed) when it cannot be built."""
         import joint_fit_io as jio
-        category = block.get('category') or self.curr_category
-        func = block.get('func')
-        module = 'Functions.%s.%s' % (category, func)
+        notes = []
         try:
-            if module not in self.curr_funcClass:
-                self.curr_funcClass[module] = import_module(module)
-            cls = getattr(self.curr_funcClass[module], func)
-        except Exception:
+            m = jio.build_model(block, notes=notes)
+        except jio.ModelBuildError:
             traceback.print_exc()
             return None
-        # a PDB model must construct against a real file: pull fname from the block
-        fname = None
-        for line in block.get('fixed', []):
-            k, _, v = line.partition('\t')
-            if k == 'fname':
-                fname = v
-        try:
-            m = cls(fname=fname) if fname else cls()
-        except Exception:
-            try:
-                m = cls()
-            except Exception:
-                traceback.print_exc()
-                return None
-        try:
-            m.x = eval(block.get('xrange') or 'np.linspace(0.0,1.0,100)')
-        except Exception:
-            pass
-        if getattr(m, 'params', None) is None:
-            m.init_params()
-        try:
-            jio.apply_block(m, block.get('fixed', []), block.get('sfit', []), block.get('mfit', []))
-        except Exception:
-            traceback.print_exc()
+        for n in notes:
+            print(n)
         return m
 
     def _loaded_key_for_path(self, path):
-        """Map a stored file PATH to a currently-loaded dataset key ("<num><>path"),
-        matching on the path portion (the <num> prefix is volatile). Full-path match
-        first, then a unique-basename fallback; None if not loaded."""
-        target = os.path.normcase(os.path.abspath(path))
-        for k in self.data.keys():
-            p = k.split('<>', 1)[1] if '<>' in k else k
-            if os.path.normcase(os.path.abspath(p)) == target:
-                return k
-        base = os.path.basename(path)
-        cand = [k for k in self.data.keys()
-                if os.path.basename(k.split('<>', 1)[1] if '<>' in k else k) == base]
-        return cand[0] if len(cand) == 1 else None
+        import joint_fit_io as jio
+        return jio.loaded_key_for_path(self.data, path)
+
+    def _joint_settings(self):
+        """The global fit settings of a joint fit, from the widgets, as a
+        ``joint_fit_io.JointSettings`` (plus the spec's covariance mode and rescaling)."""
+        import joint_fit_io as jio
+        spec = getattr(self.jointFitPanel, 'spec', None)
+        rescale = None
+        if spec is not None and getattr(spec, 'rescale_errors', None):
+            rescale = spec.rescale_errors + (' inflate_only'
+                                             if getattr(spec, 'rescale_inflate_only', False)
+                                             else '')
+        return jio.JointSettings(fit_range=self.xminmaxLineEdit.text(),
+                                 column_limits=self._format_column_limits(),
+                                 fit_method=self.fitMethodComboBox.currentText(),
+                                 fit_scale=self.fitScaleComboBox.currentText(),
+                                 fit_iterations=self.fitIterationLineEdit.text(),
+                                 cov_mode=getattr(spec, 'covariance_mode', None),
+                                 rescale_errors=rescale)
+
+    def _joint_columns_of(self, name):
+        """{'x','y','yerr'} column names a loaded dataset is plotted from, or None.
+
+        ``plotColIndex[name][curve]`` holds the combo indices [x, y, yerr]; the yerr
+        combo starts with 'None', so its index k means column k-1 (0 = no yerr)."""
+        try:
+            cols = list(self.dlg_data[name]['data'].columns)
+            xi, yi, ei = list(self.plotColIndex[name].values())[0][:3]
+            return {'x': str(cols[xi]), 'y': str(cols[yi]),
+                    'yerr': None if ei == 0 else str(cols[ei - 1])}
+        except Exception:
+            return None
 
     def saveJointFit(self, fname=None):
-        """Write the current joint-fit spec to a .jpar (datasets by path + per-dataset
-        model/params + sharing + covariance + fit settings)."""
+        """Write the current joint-fit spec to a .jpar (``joint_fit_io.jpar_text``)."""
         import joint_fit_io as jio
         spec = getattr(self.jointFitPanel, 'spec', None)
         if spec is None or len(spec.datasets) < 1:
@@ -7730,52 +7680,45 @@ class XModFit(QWidget):
                 return
         if os.path.splitext(fname)[1] == '':
             fname += '.jpar'
-        settings = {'fit_range': self.xminmaxLineEdit.text(),
-                    'column_limits': self._format_column_limits(),
-                    'fit_method': self.fitMethodComboBox.currentText(),
-                    'fit_scale': self.fitScaleComboBox.currentText(),
-                    'fit_iterations': self.fitIterationLineEdit.text(),
-                    'cov_mode': spec.covariance_mode}
-        blocks = []
+        main_limits = {}            # main-window limits stand in for unset per-dataset ones
         for e in spec.datasets:
             if e.model is None:
                 continue
-            path = e.name.split('<>', 1)[1] if '<>' in e.name else e.name
-            func = type(e.model).__name__
-            category = self._category_of_func(func) or self.curr_category
             src = self.dataset_fits.get(e.name)
-            xexpr = getattr(src, '_xmod_xexpr', None) or self.xLineEdit.text()
-            fixed, sfit, mfit = jio.dump_model(e.model)
-            fitrange = ''
-            if e.fit_xmin is not None or e.fit_xmax is not None:
-                fitrange = '%s:%s' % ('' if e.fit_xmin is None else ('%g' % e.fit_xmin),
-                                      '' if e.fit_xmax is None else ('%g' % e.fit_xmax))
-            blocks.append({'path': path, 'category': category, 'func': func,
-                           'xrange': xexpr, 'fitrange': fitrange,
-                           'collimits': self._format_column_limits(e.name)
-                                        if not getattr(e, 'limits', None)
-                                        else ';'.join(
-                               '%s:%s:%s' % (c, '' if v[0] is None else repr(float(v[0])),
-                                             '' if v[1] is None else repr(float(v[1])))
-                               for c, v in sorted(e.limits.items()) if c != 'x'),
-                           'cov': e.cov_path, 'raw': e.raw_path,
-                           'fixed': fixed, 'sfit': sfit, 'mfit': mfit})
-        shares = []
-        for g in spec.groups:
-            eps = [((nm.split('<>', 1)[1] if '<>' in nm else nm), lk)
-                   for (nm, lk) in g.endpoints]
-            shares.append({'bare': g.bare, 'name': g.name, 'endpoints': eps})
+            e.model._xmod_xexpr = getattr(src, '_xmod_xexpr', None) or self.xLineEdit.text()
+            cols = self._joint_columns_of(e.name)
+            if cols is not None:
+                e.columns = cols
+            if not getattr(e, 'limits', None):
+                lim = {c: v for c, v in (self.limits.get(e.name, {}) or {}).items() if c != 'x'}
+                if lim:
+                    main_limits[e.name] = e.limits
+                    e.limits = lim
         try:
+            text = jio.jpar_text(spec, self._joint_settings(),
+                                 base_dir=os.path.dirname(os.path.abspath(fname)))
             with open(fname, 'w') as fh:
-                fh.write(jio.format_jpar(settings, blocks, shares))
+                fh.write(text)
         except Exception:
             QMessageBox.warning(self, 'Joint fit', 'Could not save:\n' + traceback.format_exc())
             return
+        finally:
+            for e in spec.datasets:
+                if e.name in main_limits:
+                    e.limits = main_limits[e.name]
         QMessageBox.information(self, 'Joint fit', 'Saved joint fit to\n%s' % fname)
 
+    def _ask_moved_file(self, path):
+        """Ask where a file named in a .jpar now is; the new path, or None."""
+        f = QFileDialog.getOpenFileName(
+            self, 'Locate %s (not found at %s)' % (os.path.basename(path), path),
+            self.curDir, 'All files (*)')[0]
+        return f or None
+
     def loadJointFit(self, fname=None):
-        """Load a .jpar: associate datasets already in the Data list (warn+skip any
-        that are not loaded), restore per-dataset models/params + sharing, and compile
+        """Load a .jpar (``joint_fit_io.spec_from_jpar``): offer to load the datasets
+        not in the Data list from their stored paths (asking for moved ones), skip the
+        rest with a warning, restore models/params, sharing and settings, and compile
         a viewable JointFit."""
         import joint_fit_io as jio
         if fname is None:
@@ -7785,111 +7728,143 @@ class XModFit(QWidget):
                 return
         try:
             with open(fname) as fh:
-                parsed = jio.parse_jpar(fh.read())
+                text = fh.read()
+            parsed = jio.parse_jpar(text)
         except Exception:
             QMessageBox.warning(self, 'Joint fit', 'Could not read joint fit:\n'
                                 + traceback.format_exc())
             return
-        spec = self.jointFitPanel.spec
-        for nm in list(spec.dataset_names):      # start fresh from the file
-            spec.remove_dataset(nm)
-        # resolve each referenced path to a currently-loaded dataset key
-        resolved = {b['path']: self._loaded_key_for_path(b['path']) for b in parsed['blocks']}
-        unloaded = [p for p, k in resolved.items() if k is None]
-        not_found, loaded_from_disk = [], []
+        base = os.path.dirname(os.path.abspath(fname))
+        paths = [os.path.normpath(os.path.join(base, b['path']))
+                 for b in parsed['blocks'] if not b.get('embedded')]
+        unloaded = [p for p in paths if self._loaded_key_for_path(p) is None]
+        moved, not_found, loaded_from_disk, declined = {}, [], [], False
         if unloaded:
             ans = QMessageBox.question(
                 self, 'Joint fit',
                 '%d dataset(s) referenced by this joint fit are not loaded:\n%s\n\n'
                 'Load them from their stored paths?'
                 % (len(unloaded), '\n'.join('  ' + os.path.basename(p) for p in unloaded)),
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
-            if ans == QMessageBox.Yes:
-                to_load = [p for p in unloaded if os.path.exists(p)]
-                not_found = [p for p in unloaded if not os.path.exists(p)]
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes)
+            if ans == QMessageBox.StandardButton.Yes:
+                to_load = []
+                for p in unloaded:
+                    q = p if os.path.exists(p) else self._ask_moved_file(p)
+                    if q and os.path.exists(q):
+                        to_load.append(q)
+                        if q != p:
+                            moved[p] = q
+                    else:
+                        not_found.append(p)
                 if to_load:
                     try:
                         self.addData(fnames=to_load)
                     except Exception:
                         traceback.print_exc()
-                    for p in to_load:
-                        resolved[p] = self._loaded_key_for_path(p)
-                        if resolved[p] is not None:
-                            loaded_from_disk.append(p)
-        path_to_name, skipped = {}, []
-        for b in parsed['blocks']:
-            dkey = resolved.get(b['path'])
-            if dkey is None:
-                if b['path'] not in not_found:
-                    skipped.append(b['path'])
-                continue
-            model = self._build_joint_model(b)
-            if model is None:
-                skipped.append(b['path'] + '  (model build failed)')
-                continue
-            fit_xmin, fit_xmax = self._parse_fitrange(b.get('fitrange'))
-            _cl = self._parse_column_limits(b.get('collimits') or '')
-            spec.add_dataset(dkey, model=model,
-                             cov_path=b.get('cov') or None, raw_path=b.get('raw') or None,
-                             fit_xmin=fit_xmin, fit_xmax=fit_xmax,
-                             limits=(_cl or None))
-            if _cl:
-                self.limits.setdefault(dkey, {}).update(_cl)
-            path_to_name[b['path']] = dkey
-        for g in parsed['shares']:
-            eps = [(path_to_name[p], lk) for (p, lk) in g['endpoints'] if p in path_to_name]
-            if len(eps) >= 2:
-                spec.set_shared_endpoints(eps, bare=g.get('bare', False), master_name=g.get('name'))
-        _mode, _note = jio.jpar_cov_mode(parsed)    # no #CovMode with a #Cov -> data + note
-        spec.covariance_mode = _mode
-        spec.covariance_notes = [_note] if _note else []
-        s = parsed.get('settings', {})
-        if s.get('fit_range'):
-            self.xminmaxLineEdit.setText(s['fit_range'])
-        if s.get('column_limits'):
-            self._apply_column_limits(s['column_limits'])
-        if s.get('fit_method'):
-            self.fitMethodComboBox.setCurrentText(s['fit_method'])
-        if s.get('fit_scale'):
-            self.fitScaleComboBox.setCurrentText(s['fit_scale'])
-        if s.get('fit_iterations'):
-            self.fitIterationLineEdit.setText(s['fit_iterations'])
-        incomplete = bool(skipped or not_found)
-        refused = False
+                    loaded_from_disk = [q for q in to_load
+                                        if self._loaded_key_for_path(q) is not None]
+            else:
+                declined = True
+
+        def _resolve(p):            # data files were settled above; sidecars are asked for
+            if p in moved:
+                return moved[p]
+            if declined or p in not_found or p in unloaded:
+                return None
+            return self._ask_moved_file(p)
+        try:
+            spec, settings, _data, report = jio.spec_from_jpar(
+                text, base, data=self.data, resolve=_resolve)
+        except Exception:
+            QMessageBox.warning(self, 'Joint fit', 'Could not load joint fit:\n'
+                                + traceback.format_exc())
+            return
+        # only datasets in the Data list join the fit (spec_from_jpar would read the
+        # others from disk; the user declined that or the load failed)
+        skipped = [(p, 'not loaded in the Data list') for p in report.not_found
+                   if p not in not_found]
+        for e in list(spec.datasets):
+            if e.name not in self.data:
+                skipped.append((e.name.split('<>', 1)[-1], 'not loaded in the Data list'))
+                spec.remove_dataset(e.name)
+        for path, reason in report.skipped:
+            skipped.append((path, ('model build failed: ' + reason)
+                            if 'could not be built' in reason else reason))
+        for e in spec.datasets:
+            if getattr(e, 'limits', None):
+                self.limits.setdefault(e.name, {}).update(e.limits)
+        if settings.fit_range:
+            self.xminmaxLineEdit.setText(settings.fit_range)
+        if settings.column_limits:
+            self._apply_column_limits(settings.column_limits)
+        if settings.fit_method:
+            self.fitMethodComboBox.setCurrentText(settings.fit_method)
+        if settings.fit_scale:
+            self.fitScaleComboBox.setCurrentText(settings.fit_scale)
+        if settings.fit_iterations:
+            self.fitIterationLineEdit.setText(settings.fit_iterations)
+        report.skipped = skipped
+        jf, refused = None, False
         try:
             if len(spec.datasets) >= 2:
-                _jf = self._compile_joint_guarded(spec)
-                if _jf is None:
-                    raise _JointCompileRefused()
-                self.jointFit = self._apply_joint_ranges(_jf, spec)
+                jf = self._compile_joint_guarded(spec)
+                refused = jf is None        # already shown by _compile_joint_guarded
+        except Exception:
+            traceback.print_exc()
+        self._install_loaded_joint(spec, jf, report)
+        msg = 'Loaded joint fit from\n%s\n\n%d dataset(s) associated.' % (
+            fname, len(spec.datasets))
+        if loaded_from_disk:
+            msg += '\n\nLoaded from disk:\n' + '\n'.join(
+                '  ' + os.path.basename(p) for p in loaded_from_disk)
+        if not_found:
+            msg += ('\n\nCould NOT be found on disk (skipped):\n'
+                    + '\n'.join('  ' + p for p in not_found))
+        unl = [p for p, r in skipped if r == 'not loaded in the Data list']
+        other = [(p, r) for p, r in skipped if r != 'not loaded in the Data list']
+        if unl:
+            msg += ('\n\nSkipped (not loaded in the Data list):\n'
+                    + '\n'.join('  ' + os.path.basename(p) for p in unl))
+        if other:
+            msg += ('\n\nSkipped:\n' + '\n'.join(
+                '  %s  (%s)' % (os.path.basename(p) if p else p, r) for p, r in other))
+        if report.notes:
+            msg += '\n\nNotes:\n' + '\n'.join('  ' + n for n in report.notes)
+        if not refused:
+            QMessageBox.information(self, 'Joint fit', msg)
+
+    def _install_loaded_joint(self, spec, jf, report):
+        """Make a loaded joint fit the current one: ``spec``'s contents go into the
+        Joint Fit panel's spec (the panel keeps its object), the compiled ``jf`` (or
+        None) becomes ``self.jointFit`` / ``self.fit`` with its windows frozen, and the
+        panel is resynchronised. ``report`` (a ``joint_fit_io.LoadReport`` or None)
+        decides whether the fit counts as fitted: an incomplete load is flagged so the
+        Model Comparison asks for a re-run."""
+        panel_spec = self.jointFitPanel.spec
+        if spec is not panel_spec:
+            for k, v in vars(spec).items():
+                if k not in ('default_model_class', 'constrain_model'):
+                    setattr(panel_spec, k, v)
+        incomplete = bool(report is not None and (report.skipped or report.not_found))
+        if jf is not None:
+            try:
+                self.jointFit = self._apply_joint_ranges(jf, panel_spec)
                 self.fit = self.jointFit
                 if getattr(self.fit, 'objectives', None):
                     self._sync_joint_fixed_params(self.fit.objectives[0]['func'])
-                # a complete .jpar load counts as a fitted joint; an incomplete one is
-                # flagged so the Model Comparison tells the user to re-run the joint fit.
+                # a complete load counts as a fitted joint; an incomplete one is
+                # flagged so the Model Comparison tells the user to re-run the joint fit
                 self.jointFit._is_fitted = not incomplete
                 self.jointFit._jpar_incomplete = incomplete
-        except _JointCompileRefused:
-            refused = True                  # already shown by _compile_joint_guarded
-        except Exception:
-            traceback.print_exc()
+            except Exception:
+                traceback.print_exc()
         self.jointFitEnabled = True
         try:
             self.jointFitPanel.enableCheck.setChecked(True)
             self.jointFitPanel._resync_all()
         except Exception:
             traceback.print_exc()
-        msg = 'Loaded joint fit from\n%s\n\n%d dataset(s) associated.' % (fname, len(path_to_name))
-        if loaded_from_disk:
-            msg += '\n\nLoaded from disk:\n' + '\n'.join('  ' + os.path.basename(p) for p in loaded_from_disk)
-        if not_found:
-            msg += ('\n\nCould NOT be found on disk (skipped):\n'
-                    + '\n'.join('  ' + p for p in not_found))
-        if skipped:
-            msg += ('\n\nSkipped (not loaded in the Data list):\n'
-                    + '\n'.join('  ' + os.path.basename(s.split('  ')[0]) for s in skipped))
-        if not refused:
-            QMessageBox.information(self, 'Joint fit', msg)
 
     def loadParIntoJoint(self, fname=None):
         """Apply one stock .par's values to EVERY dataset in the joint fit (datasets

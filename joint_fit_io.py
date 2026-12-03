@@ -896,6 +896,9 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
                     report.not_found.append(path)
                     continue
                 path = found
+                # a file the host has already loaded from its new place keeps the
+                # host's key (the GUI loads a moved file before calling this)
+                host_key = loaded_key_for_path(data, path) if data else None
         try:
             model = build_model(b, classes=classes, base_dir=base_dir,
                                 notes=report.notes)

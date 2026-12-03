@@ -37,6 +37,7 @@ def main():
     import PyQt5.QtWidgets as _QtW
     class _MB:
         Ok = Yes = No = 0
+        StandardButton = types.SimpleNamespace(Ok=0, Yes=0, No=0)   # scoped enums
         warning = question = information = staticmethod(lambda *a, **k: 0)
     xmodfit.QMessageBox = _MB
     _QtW.QMessageBox = _MB      # also covers joint_fit_panel's local `from ... import QMessageBox`
@@ -50,6 +51,14 @@ def main():
         def exec_(self): return 0
         def show(self): pass
     xmodfit.FitResultDialog = _FRD
+    # a missing data file prompts for its new location (T12 resolve callback):
+    # neutralised as "cancelled" unless a test queues an answer in FILE_ANSWERS
+    class _FD:
+        @staticmethod
+        def getOpenFileName(*a, **k):
+            FILE_PROMPTS.append(a[1] if len(a) > 1 else '')
+            return (FILE_ANSWERS.pop(0) if FILE_ANSWERS else ''), ''
+    xmodfit.QFileDialog = _FD
 
     w = xmodfit.XModFit()
 
@@ -351,7 +360,190 @@ def main():
         pass
     check("fitCallback is JointFit-safe (progress works for joint fits)", _jc and len(w.fitData) == 1)
 
+    section_io5(xmodfit)
     return finish()
+
+
+FILE_PROMPTS, FILE_ANSWERS = [], []
+
+
+def section_io5(xmodfit):
+    """IO5 (WS3 T12): GUI Save/Load Joint Fit on the shared .jpar code."""
+    import shutil
+    import joint_fit_io as jio
+    calls = {'warning': [], 'information': [], 'question': []}
+
+    class _SB:
+        Ok, Yes, No = 0x400, 0x4000, 0x10000
+
+    class _MB(_SB):
+        StandardButton = _SB
+        answer = [_SB.Yes]
+        warning = staticmethod(lambda *a, **k: calls['warning'].append(a) or 0)
+        information = staticmethod(lambda *a, **k: calls['information'].append(a) or 0)
+        question = staticmethod(
+            lambda *a, **k: calls['question'].append(a) or _MB.answer[0])
+
+    def reset():
+        for v in calls.values():
+            del v[:]
+        del FILE_PROMPTS[:]
+        del FILE_ANSWERS[:]
+
+    def info_text():
+        return '\n'.join(str(a[2]) for a in calls['information'])
+
+    saved_mb = xmodfit.QMessageBox
+    xmodfit.QMessageBox = _MB
+    try:
+        tmp = os.path.join(os.environ.get("TEMP", ROOT), "jf_io5")
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(os.path.join(tmp, "moved"))
+        q = np.linspace(0.02, 0.30, 40)
+        pa, pb = os.path.join(tmp, "io5_a.txt"), os.path.join(tmp, "io5_b.txt")
+        for p, amp in ((pa, 1.0), (pb, 2.0)):
+            np.savetxt(p, np.c_[q, amp * np.exp(-((q - 0.1) ** 2) / 0.002) + 0.01,
+                                np.full_like(q, 0.02), np.arange(q.size)],
+                       header="q R dR extra")
+        w = xmodfit.XModFit()
+        w.addData(fnames=[pa, pb])
+        names = [w.dataListWidget.item(i).text() for i in range(w.dataListWidget.count())]
+        w.categoryListWidget.setCurrentItem(w.categoryListWidget.findItems("XRR", Qt.MatchExactly)[0])
+        w.funcListWidget.setCurrentItem(w.funcListWidget.findItems("XLayers", Qt.MatchExactly)[0])
+        w.dataListWidget.clearSelection()
+        for i in range(w.dataListWidget.count()):
+            w.dataListWidget.item(i).setSelected(True)
+        w.jointFitPanel.add_selected_datasets()
+        spec = w.jointFitPanel.spec
+        check("IO5 two datasets in the joint spec", len(spec.datasets) == 2)
+        for e in spec.datasets:
+            e.model.params['qoff'].set(vary=1)
+        spec.set_shared('qoff')
+        spec.datasets[0].fit_xmin, spec.datasets[0].fit_xmax = 0.0123456789, 0.2
+        spec.rescale_errors, spec.rescale_inflate_only = 'per_dataset', False
+        logx = 'np.logspace(-2, -0.5, 37)'
+        w.dataset_fits[names[1]]._xmod_xexpr = logx
+        cols = list(w.dlg_data[names[0]]['data'].columns)
+        p = os.path.join(tmp, "io5.jpar")
+        reset()
+        w.saveJointFit(fname=p)
+        txt = open(p).read()
+        check('IO5 same text as jpar_text',
+              txt == jio.jpar_text(w.jointFitPanel.spec, w._joint_settings(),
+                                   base_dir=os.path.dirname(p)))
+        check('IO5 full-precision window', '0.0123456789' in txt)
+        check('IO5 rescale written', '#RescaleErrors: per_dataset' in txt)
+        check('IO5 columns written', '#Columns=x:' in txt)
+        check('IO5 columns are names, yerr offset by the None entry',
+              '#Columns=x:%s;y:%s;yerr:%s' % (cols[0], cols[1], cols[2]) in txt,
+              (cols, [l for l in txt.splitlines() if l.startswith('#Columns')]))
+        check('IO5 the dataset x expression (logspace) is written',
+              ('#Xrange=%s' % logx) in txt)
+        check('IO5 relative dataset paths', '#Dataset: io5_a.txt' in txt
+              and '#Dataset: io5_b.txt' in txt and '<>' not in txt)
+        check('IO5 save shows the success box', len(calls['information']) == 1
+              and not calls['warning'], calls)
+
+        # a fresh window with no data: Yes -> both files are loaded into the Data list
+        w2 = xmodfit.XModFit()
+        reset()
+        w2.loadJointFit(fname=p)
+        s2 = w2.jointFitPanel.spec
+        dl = [w2.dataListWidget.item(i).text() for i in range(w2.dataListWidget.count())]
+        check('IO5 load asks once about the 2 unloaded files', len(calls['question']) == 1
+              and '2 dataset(s)' in str(calls['question'][0][2]), calls['question'])
+        check('IO5 both datasets loaded into the Data list and associated',
+              len(dl) == 2 and s2.dataset_names == dl, (dl, s2.dataset_names))
+        check('IO5 rescale applied to the spec',
+              s2.rescale_errors == 'per_dataset' and not s2.rescale_inflate_only)
+        jf2 = getattr(w2, 'jointFit', None)
+        check('IO5 compiled JointFit installed, rescale on it',
+              jf2 is not None and w2.fit is jf2 and len(jf2.objectives) == 2
+              and jf2.rescale_errors == 'per_dataset')
+        check('IO5 full-precision window reloaded',
+              s2.datasets[0].fit_xmin == 0.0123456789 and s2.datasets[0].fit_xmax == 0.2)
+        # (compile replaces model.x by the data x, so read the grid back headless)
+        _hs = jio.spec_from_jpar(txt, tmp)[0]
+        check('IO5 logspace model grid reloaded',
+              np.array_equal(np.asarray(_hs.datasets[1].model.x), np.logspace(-2, -0.5, 37)))
+        check('IO5 share group restored', len(s2.groups) == 1
+              and len(s2.groups[0].endpoints) == 2)
+        check('IO5 columns reloaded', getattr(s2.datasets[0], 'columns', None) ==
+              {'x': cols[0], 'y': cols[1], 'yerr': cols[2]},
+              getattr(s2.datasets[0], 'columns', None))
+        check('IO5 message lists both files as loaded from disk',
+              'Loaded from disk' in info_text() and 'io5_a.txt' in info_text()
+              and 'io5_b.txt' in info_text(), info_text())
+        check('IO5 no file prompt when every file exists', not FILE_PROMPTS)
+
+        # declined (No): only the loaded dataset is associated; nothing is read
+        # from disk behind the user's back
+        pc = os.path.join(tmp, "io5_other.txt")      # two files: addData shows no dialog
+        shutil.copy(pa, pc)
+        w3 = xmodfit.XModFit()
+        w3.addData(fnames=[pa, pc])
+        reset()
+        _MB.answer[0] = _SB.No
+        w3.loadJointFit(fname=p)
+        _MB.answer[0] = _SB.Yes
+        s3 = w3.jointFitPanel.spec
+        check('IO5 No: only the loaded dataset is associated',
+              len(s3.datasets) == 1 and s3.dataset_names[0] in w3.data
+              and 'io5_a.txt' in s3.dataset_names[0]
+              and w3.dataListWidget.count() == 2, s3.dataset_names)
+        check('IO5 No: the other is listed as skipped',
+              'Skipped' in info_text() and 'io5_b.txt' in info_text(), info_text())
+
+        # a moved AND renamed file: the prompt's answer is loaded and bound
+        moved = os.path.join(tmp, "moved", "io5_b_renamed.txt")
+        shutil.move(pb, moved)
+        w4 = xmodfit.XModFit()
+        reset()
+        FILE_ANSWERS.append(moved)
+        w4.loadJointFit(fname=p)
+        s4 = w4.jointFitPanel.spec
+        check('IO5 moved file: one prompt, naming the missing file',
+              len(FILE_PROMPTS) == 1 and 'io5_b.txt' in str(FILE_PROMPTS[0]), FILE_PROMPTS)
+        check('IO5 moved file: both associated, keys from the Data list',
+              len(s4.datasets) == 2 and all(n in w4.data for n in s4.dataset_names)
+              and any('io5_b_renamed' in n for n in s4.dataset_names), s4.dataset_names)
+        check('IO5 moved file: compiled', getattr(w4, 'jointFit', None) is not None
+              and len(w4.jointFit.objectives) == 2)
+        shutil.move(moved, pb)
+
+        # a model that cannot be built, and a saved value the model lacks
+        bad = os.path.join(tmp, "io5_bad.jpar")
+        lines = txt.splitlines()
+        i_b = lines.index('#Dataset: io5_b.txt')
+        lines[i_b + 2] = '#Function: NoSuchModel'
+        i_s = lines.index('#Single fitting parameters:')
+        lines.insert(i_s + 2, 'zz\t1\t0\t-inf\tinf\tNone\t0.1')
+        open(bad, 'w').write('\n'.join(lines) + '\n')
+        w5 = xmodfit.XModFit()
+        w5.addData(fnames=[pa, pb])
+        reset()
+        w5.loadJointFit(fname=bad)
+        check('IO5 build failure: dataset listed as (model build failed)',
+              '(model build failed' in info_text() and 'NoSuchModel' in info_text(),
+              info_text())
+        check('IO5 build notes surfaced (the unknown parameter zz)',
+              'zz' in info_text(), info_text())
+        check('IO5 build failure: the other dataset still associated',
+              len(w5.jointFitPanel.spec.datasets) == 1)
+
+        # the moved helpers are wrappers over joint_fit_io
+        check('IO5 _parse_fitrange delegates',
+              w._parse_fitrange('0.0123456789:') == jio.parse_fitrange('0.0123456789:'))
+        import io, contextlib
+        _err = io.StringIO()
+        with contextlib.redirect_stderr(_err):     # it prints the traceback, as before
+            _m = w._build_joint_model({'func': 'NoSuchModel', 'category': 'XRR'})
+        check('IO5 _build_joint_model: ModelBuildError -> None, traceback printed',
+              _m is None and 'ModelBuildError' in _err.getvalue())
+        check('IO5 _loaded_key_for_path uses the library rule',
+              w._loaded_key_for_path(pa) == jio.loaded_key_for_path(w.data, pa) == names[0])
+    finally:
+        xmodfit.QMessageBox = saved_mb
 
 
 if __name__ == "__main__":
