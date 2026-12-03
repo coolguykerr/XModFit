@@ -21,8 +21,9 @@ Every entry's .snapshot.npz, .jpar and .result.json sizes are printed in a table
 Data locations: Data/{i2,d6}_tim3_1000_test.txt (tracked), Data/n1_tim3_1500_raw_test.txt
 (optional), the PDB Data/hTIM3From7M3YTrial5.pdb (else the tracked Data/1ubq.pdb), and
 the bilayer bundle in BILAYER_BUNDLE (default: the user's "transmission column" folder).
-Exits 77 (SKIP) when the TIM3 files are absent; a missing bilayer bundle skips only its
-parts, with a note.
+Exits 77 (SKIP) when the TIM3 files are absent; a missing or partial bilayer bundle (not
+the 17 files, e.g. 16 footprint-corrected files and no air file) skips only its parts,
+with a note.
 
     QT_QPA_PLATFORM=offscreen python validate_joint_library_real.py
 """
@@ -253,9 +254,13 @@ def main():
 
     print('\n[1] IO3 on real files')
     io3(TIM3 + [p for p in TIM3_OPT if os.path.isfile(p)], 'TIM3')
-    if bfiles:
-        check('bundle has the 17 corrected files', len(bfiles) == 17, '%d' % len(bfiles))
+    if len(bfiles) == 17:
         io3(bfiles, 'bilayer')
+    elif bfiles:                # a partial bundle is not the dataset set measured here
+        print('  bilayer bundle incomplete (%d of the 17 corrected files; the air reference '
+              'is El_Cat_Si_1_Air_wtrans_corrected.rrf): its IO3 and joint fit are '
+              'skipped' % len(bfiles))
+        bfiles = []
     else:
         print('  bilayer bundle not found: its IO3 and joint fit are skipped')
 
