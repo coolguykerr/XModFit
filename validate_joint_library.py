@@ -18,6 +18,8 @@ readiness), moved and copied files, relocate, a PDB-like template file.
 Section C (Task 10): comparisons from stored snapshots (no model evaluation), the
 library table, the parameter diff, compatible_with / containing.
 Section D (Task 10): one dataset across many joint fits (dataset_history).
+Section V (Task 11): starting values from another fit (joint_fit_values: values
+only or with settings, onto a JointFit, a JointFitSpec or one model; export_par).
 
 Later tasks add test functions and list them in main().
 
@@ -3262,6 +3264,313 @@ def test_c3_fix_round1():                        # Task 10 fix round 1
           and 'a shared fixed (saved): Delta is not finite (nan)' in tail4, t4)
 
 
+# ---------------------------------------------------------------------- V --
+def local_values(jf, k):
+    """``{local: value}`` of dataset ``k`` of ``jf``, read through ``param_map`` (from
+    the fit result when there is one: perform_fit never updates master_params)."""
+    P = jf.result.params if getattr(jf, 'result', None) is not None else jf.master_params
+    return {lk: P[mk].value for mk, eps in jf.param_map.items()
+            for (i, lk) in eps if i == k}
+
+
+def local_values_of(state, jf, k):
+    """``local_values`` read off a ``master_state`` dict taken earlier."""
+    return {lk: state[mk][0] for mk, eps in jf.param_map.items() for (i, lk) in eps if i == k}
+
+
+def settings_of(state):
+    """``master_state`` without the values: ``{k: (vary, min, max, expr)}``."""
+    return {k: v[1:] for k, v in state.items()}
+
+
+def master_of(jf, k, lk):
+    return next(mk for mk, eps in jf.param_map.items() if (k, lk) in eps)
+
+
+def fix_b_on(jf, k):
+    """``vary=False`` on dataset ``k``'s ``b`` master."""
+    jf.master_params[master_of(jf, k, 'b')].vary = False
+
+
+def write_par(path, func, rows, category=''):
+    """A stock .par as xmodfit.saveParameters writes it; ``rows`` are
+    ``(name, value, fit, min, max, expr)``."""
+    with open(path, 'w') as fh:
+        fh.write('#File saved on Thu Dec  3 12:00:00 2026\n')
+        fh.write('#Category: %s\n#Function: %s\n' % (category, func))
+        fh.write('#Xrange=np.linspace(0.1, 2.0, 40)\n#Fit Range=0.1:2.0\n')
+        fh.write('#Fit Method=leastsq\n#Fit Scale=Linear\n#Fit Iterations=1000\n')
+        fh.write('#Fixed Parameters:\n#param\tvalue\n')
+        fh.write('#Single fitting parameters:\n#param\tvalue\tfit\tmin\tmax\texpr\tbrute_step\n')
+        for r in rows:
+            fh.write('%s\t%r\t%d\t%r\t%r\t%s\tNone\n' % (r[0], float(r[1]), r[2], float(r[3]),
+                                                       float(r[4]), r[5]))
+    return path
+
+
+def _v_lib(name, nds=3, share='a', fix=None, make_model=None):
+    """A library in TMP/<name> holding one fitted files_jf fit ('src')."""
+    import joint_fit_library as jlib
+    base = _lfolder(name)
+    data = _lfolder(os.path.join(name, 'data'))
+    lib = jlib.FitLibrary(os.path.join(base, 'v.jfits'))
+    src, paths = files_jf(nds, share=share, folder=data, make_model=make_model)
+    if fix:
+        fix(src)
+    fit(src)
+    return lib, lib.add(src, 'src'), src, paths, data
+
+
+def test_v1_values_only():                      # T-V1
+    import joint_fit_values as jval
+    lib, i, src, paths, data = _v_lib('V1')
+    tgt, tpaths = files_jf(4, share=None, folder=data)    # the same D0..D2 plus a new D3
+    check('V1 precondition: same files', tpaths[:3] == paths)
+    fix_b_on(tgt, 1)
+    before = master_state(tgt); groups_before = groups_of_jf(tgt)
+    tgt.result = object(); tgt.last_snapshot = object()   # as after a fit
+    vs = jval.values_from_entry(lib, i)
+    check('V1 source: one per dataset, a shared', len(vs.datasets) == 3
+          and set(vs.shared) == {'a'} and vs.datasets[1][1] == '1<>D1.txt'
+          and vs.datasets[1][2] == 'Line'
+          and vs.datasets[1][3]['b'].value == src.result.params['d1_b'].value
+          and vs.shared['a'].value == src.result.params['a'].value, repr(vs.datasets[1]))
+    r = jval.apply_values(vs, tgt)
+    check('V1 matched datasets copied', all(local_values(tgt, k) == local_values(src, k)
+                                            for k in range(3)),
+          repr([local_values(tgt, k) for k in range(3)]))
+    check('V1 new dataset untouched', local_values(tgt, 3) == local_values_of(before, tgt, 3))
+    check('V1 settings kept', settings_of(master_state(tgt)) == settings_of(before))
+    check('V1 b on dataset 1 still fixed, value copied',
+          tgt.master_params['d1_b'].vary is False
+          and tgt.master_params['d1_b'].value == src.result.params['d1_b'].value)
+    check('V1 sharing kept', groups_of_jf(tgt) == groups_before)
+    check('V1 unmatched listed', r.unmatched == [tgt.objectives[3]['name']], repr(r.unmatched))
+    check('V1 result cleared', tgt.result is None and tgt.last_snapshot is None)
+    check('V1 pushed to the models', all(
+        tgt.objectives[k]['func'].params['b'].value == tgt.master_params['d%d_b' % k].value
+        and tgt.objectives[k]['func'].b == tgt.master_params['d%d_b' % k].value
+        for k in range(4)))
+    check('V1 copied lists every written key', sorted((n, k) for (n, k, _o, _n) in r.copied)
+          == sorted((tgt.objectives[k]['name'], lk) for k in range(3) for lk in ('a', 'b'))
+          and not r.skipped and not r.clipped, repr(r))
+    old_new = {(n, k): (o, nw) for (n, k, o, nw) in r.copied}
+    check('V1 copied old and new', old_new.get((tgt.objectives[0]['name'], 'b'))
+          == (before['d0_b'][0], src.result.params['d0_b'].value), repr(old_new))
+    jval.apply_values(jval.values_from_entry(lib, i), tgt,
+                      dataset_map={tgt.objectives[3]['name']: 0})
+    check('V1 dataset_map', local_values(tgt, 3) == local_values(src, 0))
+    # an identity tuple names a source dataset too
+    r2 = jval.apply_values(vs, tgt, dataset_map={tgt.objectives[3]['name']: vs.datasets[2][0]})
+    check('V1 dataset_map by identity', local_values(tgt, 3) == local_values(src, 2)
+          and not r2.unmatched)
+    for bad in ({tgt.objectives[3]['name']: 7}, {'nope': 0}):
+        try:
+            jval.apply_values(vs, tgt, dataset_map=bad)
+            check('V1 bad dataset_map refused %r' % list(bad.values()), False)
+        except ValueError as e:
+            check('V1 bad dataset_map refused %r' % list(bad.values()),
+                  '1<>D1.txt' in str(e) or '3<>D3.txt' in str(e), str(e))
+    # a datasets in another folder are other datasets
+    tgt3, _p = files_jf(2, share=None, folder=_lfolder(os.path.join('V1', 'other')))
+    r3 = jval.apply_values(vs, tgt3)
+    check('V1 other folder: unmatched', r3.unmatched == [o['name'] for o in tgt3.objectives]
+          and not r3.copied, repr(r3.unmatched))
+    # a source read from the entry's .jpar
+    vj = jval.values_from_jpar(lib._file(i, '.jpar'))
+    check('V1 values_from_jpar = values_from_entry (identity, values, shared)',
+          [d[0] for d in vj.datasets] == [d[0] for d in vs.datasets]
+          and [d[1] for d in vj.datasets] == [d[1] for d in vs.datasets]
+          and [d[3]['b'].value for d in vj.datasets] == [d[3]['b'].value for d in vs.datasets]
+          and set(vj.shared) == {'a'} and vj.shared['a'].value == vs.shared['a'].value,
+          repr([d[:2] for d in vj.datasets]) + repr([d[:2] for d in vs.datasets]))
+    # a JointFitSpec target (before compile); an edited file is not the same dataset
+    tgt2, _p = files_jf(3, share=None, folder=data)
+    spec = spec_for(tgt2, paths)
+    _rewrite_y(paths[2], 0.25)
+    rs = jval.apply_values(vj, spec)
+    check('V1 spec target: models written', all(
+        spec.datasets[k].model.params['b'].value == src.result.params['d%d_b' % k].value
+        and spec.datasets[k].model.b == src.result.params['d%d_b' % k].value
+        for k in range(2)), repr(rs))
+    check('V1 spec target: the edited D2 is unmatched', rs.unmatched == [spec.datasets[2].name],
+          repr(rs.unmatched))
+
+
+def test_v2_with_settings():                    # T-V2
+    import joint_fit_values as jval
+
+    def fixb(jf):
+        jf.master_params['d0_b'].set(vary=False, min=-1.0, max=1.0)
+    lib, i, src, paths, data = _v_lib('V2', nds=2, fix=fixb)
+    vs = jval.values_from_entry(lib, i)
+    st = vs.datasets[0][3]['b']
+    check('V2 source state', (st.vary, st.min, st.max) == (False, -1.0, 1.0), repr(st))
+    t1, _p = files_jf(2, share='a', folder=data)
+    jval.apply_values(vs, t1)
+    p = t1.master_params['d0_b']
+    check('V2 values only: settings not copied', (p.vary, p.min, p.max) == (True, -np.inf, np.inf)
+          and p.value == src.result.params['d0_b'].value)
+    t2, _p = files_jf(2, share='a', folder=data)
+    r = jval.apply_values(vs, t2, settings=True)
+    p = t2.master_params['d0_b']
+    lp = t2.objectives[0]['func'].params['b']
+    check('V2 with settings: copied', (p.vary, p.min, p.max) == (False, -1.0, 1.0)
+          and p.value == src.result.params['d0_b'].value, repr(p))
+    check('V2 with settings: local bounds follow', (lp.min, lp.max) == (-1.0, 1.0))
+    check('V2 report says values plus settings', r.settings is True
+          and jval.format_apply_report(r).startswith('values plus settings:'),
+          jval.format_apply_report(r))
+    # a .par source with expressions, onto a model (an individual fit)
+    pp = write_par(os.path.join(data, 'e.par'), 'Line',
+                   [('a', 2.5, 1, -10, 10, 'None'), ('b', 0.7, 1, -5, 5, 'zz*2')])
+    vp = jval.values_from_par(pp)
+    check('V2 values_from_par: one dataset, no identity', len(vp.datasets) == 1
+          and vp.datasets[0][0] == (None, None) and vp.datasets[0][2] == 'Line'
+          and vp.datasets[0][3]['b'].expr == 'zz*2' and vp.datasets[0][3]['a'].min == -10.0
+          and vp.datasets[0][3]['a'].expr is None, repr(vp))
+    m = Line(x=X)
+    r = jval.apply_values(vp, m, settings=True)
+    sk = [s for s in r.skipped if s[1] == 'b']
+    check('V2 unknown expr skipped, naming zz', len(sk) == 1 and 'zz' in sk[0][2]
+          and m.params['b'].expr is None, repr(r.skipped))
+    check('V2 the rest of b and a copied', m.params['b'].value == 0.7 and m.b == 0.7
+          and (m.params['a'].value, m.params['a'].min, m.params['a'].max, m.params['a'].vary)
+          == (2.5, -10.0, 10.0, True) and m.a == 2.5)
+    pp2 = write_par(os.path.join(data, 'e2.par'), 'Line',
+                    [('a', 2.5, 1, -10, 10, 'None'), ('b', 0.7, 1, -5, 5, 'a*0.5')])
+    m = Line(x=X)
+    r = jval.apply_values(jval.values_from_par(pp2), m, settings=True)
+    check('V2 a known expr is copied', m.params['b'].expr == 'a*0.5'
+          and abs(m.params['b'].value - 1.25) < 1e-12 and not r.skipped, repr(r.skipped))
+    m = Line(x=X)
+    m.params['b'].set(expr='a*3')
+    r = jval.apply_values(jval.values_from_par(pp2), m)
+    check('V2 values only: the target expression is kept', m.params['b'].expr == 'a*3'
+          and any(s[1] == 'b' and 'expression' in s[2] for s in r.skipped), repr(r.skipped))
+    m = Line(x=X)
+    jval.apply_values(jval.values_from_par(pp2), m)
+    check('V2 values only: no expression or bound copied', m.params['b'].expr is None
+          and m.params['b'].value == 0.7 and m.params['a'].min == -np.inf)
+    # an expression between masters, on a JointFit
+    t3, _p = files_jf(2, share='a', folder=data)
+    t4, _p = files_jf(2, share='a', folder=data)
+    t3.master_params['d1_b'].set(expr='d0_b + 0.01')
+    fit(t3)
+    i3 = lib.add(t3, 'expr')
+    r = jval.apply_values(jval.values_from_entry(lib, i3), t4, settings=True)
+    check('V2 master expression copied with settings', t4.master_params['d1_b'].expr
+          == 'd0_b + 0.01' and not r.skipped, repr(r.skipped))
+
+
+def test_v3_individual():                       # T-V3
+    import joint_fit_values as jval
+    lib, i, src, paths, data = _v_lib('V3')
+    vs = jval.values_from_entry(lib, i)
+    m = Line(x=X)
+    jval.apply_values(vs, m, dataset_map=1)
+    check('V3 model target', m.params['b'].value == src.result.params['d1_b'].value
+          and m.params['a'].value == src.result.params['a'].value and m.b == m.params['b'].value)
+    try:
+        jval.apply_values(vs, Line(x=X))
+        check('V3 several source datasets need a choice', False)
+    except ValueError as e:
+        check('V3 several source datasets need a choice', '0<>D0.txt' in str(e)
+              and '2<>D2.txt' in str(e), str(e))
+    p = os.path.join(TMP, 'd1.par')
+    notes = jval.export_par(lib, i, paths[1], p, classes=CLASSES)
+    par = jio.parse_par(open(p).read())
+    m2 = Line(x=X)
+    jio.apply_block(m2, par['fixed'], par['sfit'], par['mfit'])
+    check('V3 same values both ways', m.params['b'].value == m2.params['b'].value
+          and m.params['a'].value == m2.params['a'].value and not notes, repr(notes))
+    with open(p) as fh:
+        lines = fh.readlines()
+    check('V3 header as loadParameters reads it', lines[0].startswith('#File saved on')
+          and lines[1].split(': ')[1].strip() == '' and lines[2].split(': ')[1].strip() == 'Line'
+          and '#Fixed Parameters:\n' in lines and '#Single fitting parameters:\n' in lines
+          and lines[lines.index('#Fixed Parameters:\n') + 1] == '#param\tvalue\n'
+          and lines[lines.index('#Single fitting parameters:\n') + 1]
+          == '#param\tvalue\tfit\tmin\tmax\texpr\tbrute_step\n'
+          and par['xrange'] == 'np.linspace(0.1, 2.0, 40)'
+          and par['settings'] == {'fit_range': '0.1:2.0', 'fit_method': 'leastsq',
+                                  'fit_scale': 'Linear', 'fit_iterations': '1000'},
+          ''.join(lines))
+    check('V3 seven fields per parameter line', len(par['sfit']) == 2
+          and all(len(ln.split('\t')) == 7 for ln in par['sfit']), repr(par['sfit']))
+    p2 = os.path.join(TMP, 'd1b.par')
+    notes2 = jval.export_par(lib, i, 1, p2)        # by position; Line is not under Functions
+    with open(p2) as fh:
+        t2 = fh.read().splitlines()[1:]
+    with open(p) as fh:
+        t1 = fh.read().splitlines()[1:]
+    check('V3 export degrades to the stored lines', t2 == t1 and len(notes2) == 1
+          and 'Line' in notes2[0], repr(notes2))
+    m3 = Line(x=X)
+    r = jval.apply_values(jval.values_from_par(p), m3)
+    check('V3 one-dataset source needs no choice', m3.params['b'].value == m.params['b'].value
+          and not r.unmatched)
+    try:
+        jval.export_par(lib, i, os.path.join(data, 'nothere.txt'), p2)
+        check('V3 export of a dataset not in the entry refused', False)
+    except ValueError as e:
+        check('V3 export of a dataset not in the entry refused', '0<>D0.txt' in str(e), str(e))
+
+
+def test_v4_edge_cases():                       # T-V4
+    import joint_fit_values as jval
+    lib, i, src, paths, data = _v_lib('V4', nds=2)
+    vs = jval.values_from_entry(lib, i)
+    b0, b1 = src.result.params['d0_b'].value, src.result.params['d1_b'].value
+    tgt, _p = files_jf(2, share='b', folder=data)
+    r = jval.apply_values(vs, tgt)
+    check('V4 shared b takes the first value', tgt.master_params['b'].value == b0
+          and all(o['func'].params['b'].value == b0 for o in tgt.objectives))
+    check('V4 notes list both values', any(jval._num(b0) in n and jval._num(b1) in n
+                                           for n in r.notes), repr(r.notes))
+    check('V4 shared copy reported once', [c for c in r.copied if c[1] == 'b']
+          == [('shared', 'b', 0.0, b0)], repr(r.copied))
+    t5, _p = files_jf(2, share=None, folder=data)
+    spec = spec_for(t5, paths)
+    spec.set_shared('b')
+    r = jval.apply_values(vs, spec)
+    check('V4 spec share group: every endpoint takes the first value',
+          [e.model.params['b'].value for e in spec.datasets] == [b0, b0]
+          and [e.model.b for e in spec.datasets] == [b0, b0]
+          and any(jval._num(b1) in n for n in r.notes), repr(r.notes))
+    tgt, _p = files_jf(2, share='a', folder=data)
+    tgt.master_params['d0_b'].set(min=-1.0, max=0.1)
+    r = jval.apply_values(vs, tgt)
+    check('V4 clipped named', len(r.clipped) == 1 and r.clipped[0][:2]
+          == (tgt.objectives[0]['name'], 'b') and r.clipped[0][2] == b0
+          and r.clipped[0][3] == 0.1 and tuple(r.clipped[0][4:]) == (-1.0, 0.1), repr(r.clipped))
+    check('V4 clipped value stored', tgt.master_params['d0_b'].value == 0.1)
+    tgt, _p = files_jf(2, share='a', folder=data, make_model=lambda k: Cubic(x=X))
+    r = jval.apply_values(vs, tgt)
+    sk = sorted((n, k) for (n, k, _w) in r.skipped)
+    check('V4 keys only in the target skipped', sk == sorted(
+        (o['name'], k) for o in tgt.objectives for k in ('c', 'd'))
+          and all('not in the source' in w for (_n, _k, w) in r.skipped), repr(r.skipped))
+    check('V4 classes differ noted', any('Line' in n and 'Cubic' in n for n in r.notes),
+          repr(r.notes))
+    lib2, ic, jc, _p2, _d2 = _v_lib('V4c', nds=2, make_model=lambda k: Cubic(x=X))
+    m = Line(x=X)
+    r = jval.apply_values(jval.values_from_entry(lib2, ic), m, dataset_map=0)
+    check('V4 source keys the target lacks skipped', sorted(k for (_n, k, _w) in r.skipped)
+          == ['c', 'd'] and all('not in the target' in w for (_n, _k, w) in r.skipped),
+          repr(r.skipped))
+    txt = jval.format_apply_report(r)
+    check('V4 report text', _ascii(txt) and txt.splitlines()[0].startswith('values only:')
+          and 'skipped:' in txt and 'not in the target' in txt, txt)
+    tgt, _p = files_jf(3, share='a', folder=data)
+    tgt.master_params['d1_b'].set(min=-1.0, max=0.1)
+    r = jval.apply_values(vs, tgt)
+    txt = jval.format_apply_report(r)
+    check('V4 report sections', _ascii(txt) and 'copied:' in txt and 'clipped:' in txt
+          and 'unmatched' in txt and '2<>D2.txt' in txt and '1<>D1.txt' in txt
+          and data not in txt, txt)
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -3278,7 +3587,9 @@ def main():
               test_l3_mcmc_after_reopen, test_st2_moved_and_zipped,
               test_st2b_partial_move, test_st1_stale, test_st1b_other_files,
               test_st1c_relocate_and_names, test_c1_compare_from_snapshots, test_c2_table,
-              test_d1_history, test_d1b_same_file_twice, test_c3_fix_round1):
+              test_d1_history, test_d1b_same_file_twice, test_c3_fix_round1,
+              test_v1_values_only, test_v2_with_settings, test_v3_individual,
+              test_v4_edge_cases):
         t()
     return finish()
 
