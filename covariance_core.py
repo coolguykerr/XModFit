@@ -11,6 +11,7 @@ This module holds the objects, the loader registry, and assembly / factorisation
 whitening / outer iteration (spec 4.2-4.5).  It imports joint_covariance (for
 cholesky_with_jitter); joint_covariance must never import this module (import cycle).
 """
+import inspect
 import json
 import os
 from dataclasses import dataclass, field
@@ -58,6 +59,11 @@ class DatasetCovariance:
     source: str = ''
     loader: str = ''
     data_file: Optional[str] = None
+    # optional terms of a v1 sidecar (spec 27 section 3.1.5): one dict per entry of the
+    # file's optional_terms, {'name', 'applied_by_producer', 'included'}, and the policy
+    # the file was loaded with ('applied' | 'all' | 'none' | tuple of names)
+    optional_offered: List[dict] = field(default_factory=list)
+    optional_policy: object = 'applied'
 
     @property
     def n(self):
@@ -80,7 +86,9 @@ class DatasetCovariance:
         pick = lambda a: None if a is None else np.array(a)[index]
         return DatasetCovariance(np.array(self.x)[index], np.array(self.sigma_meas)[index],
                                  terms, pick(self.y), pick(self.replaces_y),
-                                 self.source, self.loader, self.data_file)
+                                 self.source, self.loader, self.data_file,
+                                 [dict(o) for o in self.optional_offered],
+                                 self.optional_policy)
 
     def match_problems(self, x, y=None, rtol=1e-4):
         """Reasons this covariance does not belong to (x, y); [] means it matches.
@@ -109,22 +117,73 @@ class DatasetCovariance:
 
     def without_terms(self):
         return DatasetCovariance(self.x, self.sigma_meas, [], self.y, self.replaces_y,
-                                 self.source, self.loader, self.data_file)
+                                 self.source, self.loader, self.data_file,
+                                 [dict(o) for o in self.optional_offered],
+                                 self.optional_policy)
 
 
 # ----------------------------------------------------------------- registry --
 _LOADERS: Dict[str, tuple] = {}
+_TAKES_OPTIONAL: Dict[Callable, bool] = {}       # loader -> accepts an optional= keyword
+OPTIONAL_POLICIES = ('applied', 'all', 'none')
+
+
+def normalize_optional(policy):
+    """The canonical form of an optional-terms policy (spec 27 section 3.1.2):
+    'applied' | 'all' | 'none', or a tuple of term names (a list becomes a tuple).
+    A boolean or None raises TypeError (a boolean invites the wrong default); an unknown
+    string raises ValueError; anything else, or a name that is not a string, TypeError."""
+    if policy is None or isinstance(policy, (bool, np.bool_)):
+        raise TypeError("optional must be 'applied', 'all', 'none' or a list of term names, "
+                        "not %r (booleans and None are refused on purpose)" % (policy,))
+    if isinstance(policy, str):
+        if policy not in OPTIONAL_POLICIES:
+            raise ValueError("optional %r is not one of 'applied', 'all', 'none' (for one "
+                             "term by name, pass a list or tuple of names)" % (policy,))
+        return policy
+    if isinstance(policy, (list, tuple)):
+        for nm in policy:
+            if not isinstance(nm, str) or not nm:
+                raise TypeError('optional: every term name must be a non-empty string, got %r'
+                                % (nm,))
+        return tuple(policy)
+    raise TypeError("optional must be 'applied', 'all', 'none' or a list of term names, "
+                    "got %s" % type(policy).__name__)
+
+
+def _takes_optional(load):
+    """True when the loader accepts an optional= keyword; cached per loader."""
+    try:
+        return _TAKES_OPTIONAL[load]
+    except (KeyError, TypeError):
+        pass
+    try:
+        params = inspect.signature(load).parameters.values()
+        ok = any((p.name == 'optional' and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY))
+                 or p.kind == p.VAR_KEYWORD for p in params)
+    except (TypeError, ValueError):
+        ok = False
+    try:
+        _TAKES_OPTIONAL[load] = ok
+    except TypeError:                              # unhashable callable: just don't cache
+        pass
+    return ok
 
 
 def register_loader(name: str, accepts: Callable[[str], bool],
                     load: Callable[[str, Optional[str]], DatasetCovariance]):
     """Register a loader.  load_covariance tries them in registration order and uses the
-    first whose accepts(path) is True.  Re-registering a name replaces it in place."""
+    first whose accepts(path) is True.  Re-registering a name replaces it in place.
+    load(path, raw_path) is also passed optional=<policy> only when its signature accepts
+    that keyword; two-argument loaders are called as before."""
     _LOADERS[name] = (accepts, load)
 
 
-def load_covariance(path, raw_path=None):
-    """Load a covariance sidecar through the registry; CovarianceError if unrecognised."""
+def load_covariance(path, raw_path=None, optional='applied'):
+    """Load a covariance sidecar through the registry; CovarianceError if unrecognised.
+    optional: which optional terms of a v1 sidecar to include (see normalize_optional);
+    the other loaders ignore it."""
+    optional = normalize_optional(optional)
     path = str(path)
     if not os.path.isfile(path):
         raise CovarianceError('covariance file not found: %s' % path)
@@ -134,6 +193,8 @@ def load_covariance(path, raw_path=None):
         except Exception:
             ok = False
         if ok:
+            if _takes_optional(load):
+                return load(path, raw_path, optional=optional)
             return load(path, raw_path)
     raise CovarianceError('unrecognised covariance file format (no registered loader accepts it): %s'
                           % path)
@@ -253,7 +314,35 @@ def _refuse_duplicate_names(terms):
         seen.add(t.name)
 
 
-def _v1_load(path, raw_path=None):
+def _v1_optional(doc, n):
+    """Every optional_terms entry as (CovTerm, applied), in file order.  Each entry is
+    validated whatever the policy (spec 27 sections 3.1.4, 3.1.6)."""
+    raw = doc.get('optional_terms', [])
+    if not isinstance(raw, list):
+        raise CovarianceError('optional_terms must be a list of term objects, got %s'
+                              % type(raw).__name__)
+    out = []
+    for i, e in enumerate(raw):
+        where = 'optional_terms entry %d' % i
+        if not isinstance(e, dict):
+            raise CovarianceError('%s must be an object' % where)
+        name = e.get('name')
+        if not isinstance(name, str) or not name:
+            raise CovarianceError('%s: name is required' % where)
+        applied = e.get('applied')
+        if not isinstance(applied, bool):
+            raise CovarianceError('%s (%r): applied is required and must be true or false, '
+                                  'got %r' % (where, name, applied))
+        try:
+            t = _v1_term(e, n, i)
+        except CovarianceError as err:
+            raise CovarianceError('optional %s' % err)
+        out.append((t, applied))
+    return out
+
+
+def _v1_load(path, raw_path=None, optional='applied'):
+    policy = normalize_optional(optional)
     doc = _read_json(path)
     if not isinstance(doc, dict) or doc.get('format') != 'xmodfit-covariance':
         raise CovarianceError('format key is required and must be "xmodfit-covariance"')
@@ -273,8 +362,33 @@ def _v1_load(path, raw_path=None):
     y = _vec(doc, 'y', n) if doc.get('y') is not None else None
     terms = [_v1_term(t, n, i) for i, t in enumerate(doc.get('terms') or [])]
     _refuse_duplicate_names(terms)
+    entries = _v1_optional(doc, n)
+    # an entry clashing with a file term, or with another entry, is refused whether or not
+    # this policy promotes it, so a file never loads under one policy and fails under another
+    _refuse_duplicate_names(terms + [t for t, _ in entries])
+    if isinstance(policy, tuple):
+        have = [t.name for t, _ in entries]
+        missing = [nm for nm in policy if nm not in have]
+        if missing:
+            raise CovarianceError('optional term %r is not in %s; its optional terms are: %s'
+                                  % (missing[0], path, ', '.join(have) or 'none'))
+    offered = []
+    for t, applied in entries:
+        if policy == 'applied':
+            inc = applied
+        elif policy == 'all':
+            inc = True
+        elif policy == 'none':
+            inc = False
+        else:
+            inc = t.name in policy
+        offered.append({'name': t.name, 'applied_by_producer': applied, 'included': inc})
+        if inc:
+            t.provenance['optional'] = {'applied_by_producer': applied, 'included_by': policy}
+            terms.append(t)
+    _refuse_duplicate_names(terms)
     return DatasetCovariance(x, sigma, terms, y, None, str(path), 'xmodfit-covariance-v1',
-                             doc.get('data_file'))
+                             doc.get('data_file'), offered, policy)
 
 
 register_loader('xmodfit-covariance-v1', _v1_accepts, _v1_load)
@@ -477,8 +591,17 @@ def report_block(covs, info, warnings, result):
         if not cov.terms:
             out.append('    no terms (measurement errors only)')
         for t in cov.terms:
-            out.append('    term %s: kind=%s scope=%s K=%s' % (t.name, t.kind, t.scope,
-                                                              _term_k(t)))
+            opt = (t.provenance or {}).get('optional')
+            note = '' if not isinstance(opt, dict) else \
+                (' (optional, applied by the producer)' if opt.get('applied_by_producer')
+                 else ' (optional, included at your request)')
+            out.append('    term %s: kind=%s scope=%s K=%s%s' % (t.name, t.kind, t.scope,
+                                                                _term_k(t), note))
+        for o in getattr(cov, 'optional_offered', None) or []:
+            # an applied entry left out is a fit warning (spec 27 section 3.2), not this line
+            if not o.get('included') and not o.get('applied_by_producer'):
+                out.append('    optional term %s is available (not applied by the producer)'
+                           % o.get('name'))
     out.append('  mode: %s' % info.get('mode', '?'))
     out.append('  scale: %s' % info.get('scale', '?'))
     rounds = int(info.get('rounds', 0) or 0)
@@ -560,7 +683,7 @@ def from_legacy_meta(meta, x, source, loader):
                              wv[:, None], None, 'shared',
                              {'origin': 'legacy shared-beam footprint'}))
     return DatasetCovariance(np.asarray(x, float), sigma, terms, None, y_corr,
-                             str(source), loader)
+                             str(source), loader, None, [], 'applied')
 
 
 def _is_bundle(path):
@@ -576,7 +699,8 @@ def _npz_accepts(path):
     return path.lower().endswith('.npz')
 
 
-def _npz_load(path, raw_path=None):
+def _npz_load(path, raw_path=None, optional='applied'):
+    # optional is accepted and ignored: a legacy file carries no optional terms
     if _is_bundle(path):
         raise CovarianceError('%s is a multi-dataset bundle; use load_bundle(path)' % path)
     try:
@@ -590,7 +714,8 @@ def _cf_accepts(path):
     return path.lower().endswith('_c_factors.txt')
 
 
-def _cf_load(path, raw_path=None):
+def _cf_load(path, raw_path=None, optional='applied'):
+    # optional is accepted and ignored: a legacy file carries no optional terms
     if raw_path is None:
         raise CovarianceError('%s: a *_c_factors.txt sidecar needs raw_path, the raw 4-column '
                               'data file (x, y, err, sf), to recover y_corr / sigma_meas / '

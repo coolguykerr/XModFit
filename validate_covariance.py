@@ -9,6 +9,8 @@ validate_covariance.py -- general covariance fitting: data model and loaders (Qt
     C6  factorize: plain, jitter and eigenvalue-floor paths and their warnings
     C7  Log formulas for multiplicative and additive terms
     C8  legacy loaders (npz, c_factors + raw, bundle) and from_legacy_meta
+    C9  optional covariance terms (spec 27): policy, promotion, refusals, report lines,
+        pass-through, two-argument loaders, library round trip
     J1  mixed joint fit (one dataset with a covariance, one without), Linear and Log
     J2  JointFit downgrades: Log y <= 0 point, w/o error scale, v1 mismatch, Sigma_logc conflict
     S1  single-dataset Fit == one-dataset JointFit with the same covariance (Linear, Log)
@@ -1417,6 +1419,283 @@ def section_f8(cc):
               % (single, joint, 'names the joint mode' if want else 'absent'), ok, msg)
 
 
+REF375 = os.path.join(ROOT, 'handoff', '23-lss-reader2-audit', '375')
+ON_REF = os.path.join(REF375, 'on_ref.cov.json')
+OFF_REF = os.path.join(REF375, 'off_ref.cov.json')
+
+
+def _c9_raises(fn, exc, words=()):
+    """(ok, message): fn() raises exc and its message holds every word."""
+    try:
+        fn()
+    except exc as e:
+        return all(w in str(e) for w in words), '%s: %s' % (type(e).__name__, e)
+    except Exception as e:
+        return False, 'wrong exception %s: %s' % (type(e).__name__, e)
+    return False, 'no error raised'
+
+
+def section_c9(cc):
+    """Optional covariance terms (spec 27 sections 3.1, 3.2 report lines, 5.1-5.6)."""
+    from joint_fit_library import _enc, _dec
+    names = lambda d: [t.name for t in d.terms]
+    with open(ON_REF) as f:
+        on_doc = json.load(f)
+    with open(OFF_REF) as f:
+        off_doc = json.load(f)
+
+    # C9.1 default promotes an applied entry
+    on = cc.load_covariance(ON_REF)
+    off = cc.load_covariance(OFF_REF)
+    off_all = cc.load_covariance(OFF_REF, optional='all')
+    check('C9.1 on default: terms [stitch, between_scan]',
+          names(on) == ['stitch', 'between_scan'], str(names(on)))
+    raw = off_doc['optional_terms'][0]
+    bs = on.terms[1] if len(on.terms) > 1 else None
+    check('C9.1 on promoted between_scan == off offered entry exactly',
+          bs is not None and bs.kind == raw['kind'] and bs.scope == raw['scope']
+          and bs.labels == raw['labels']
+          and np.array_equal(bs.cov, np.asarray(raw['cov'], float))
+          and np.array_equal(bs.weights, np.asarray(raw['weights'], float)))
+    check('C9.1 on promoted pair == off file stitch + offered entry (loaded with all)',
+          len(off_all.terms) == 2 and bs is not None
+          and np.array_equal(on.terms[0].weights, off_all.terms[0].weights)
+          and np.array_equal(bs.cov, off_all.terms[1].cov)
+          and np.array_equal(bs.weights, off_all.terms[1].weights))
+    s_on, s_off = on.terms[0].cov, off.terms[0].cov
+    rel = float(np.max(np.abs(s_on - s_off)) / np.max(np.abs(s_off)))
+    check('C9.1 on stitch == off stitch within 1e-12 relative', rel <= 1e-12, '%.3g' % rel)
+    if bs is not None:
+        W = on.terms[0].weights
+        want = W @ (on.terms[0].cov + bs.cov) @ W.T
+        got = sum(t.weights @ t.cov @ t.weights.T for t in on.terms)
+        e1 = float(np.max(np.abs(got - want)) / np.max(np.abs(want)))
+        blk = cc.Block(on, on.y, on.sigma_meas, on.y, 'on')
+        C, _ = cc.assemble([blk], 'Log')
+        Cw = np.diag((on.sigma_meas / on.y) ** 2) + want
+        e2 = float(np.max(np.abs(C - Cw)) / np.max(np.abs(Cw)))
+        check('C9.1 sum_t W C_t W^T == W(stitch.cov + between_scan.cov)W^T (1e-12)',
+              e1 <= 1e-12, '%.3g' % e1)
+        check('C9.1 assemble (Log) == diag + W(stitch + between_scan)W^T (1e-12)',
+              e2 <= 1e-12, '%.3g' % e2)
+    else:
+        check('C9.1 assembled Sigma', False, 'between_scan not promoted')
+    prov = bs.provenance.get('optional') if bs is not None else None
+    check('C9.1 provenance optional = {applied_by_producer True, included_by applied}',
+          prov == {'applied_by_producer': True, 'included_by': 'applied'}, str(prov))
+    check('C9.1 file provenance kept beside optional',
+          bs is not None and bs.provenance.get('applied') is True and 'steps' in bs.provenance)
+    check('C9.1 on optional_offered / optional_policy',
+          getattr(on, 'optional_offered', None)
+          == [{'name': 'between_scan', 'applied_by_producer': True, 'included': True}]
+          and getattr(on, 'optional_policy', None) == 'applied',
+          str(getattr(on, 'optional_offered', None)))
+    rep = cc.report_block([('on', on)], {}, [], None)
+    check('C9.1 report: promoted term line says optional, applied by the producer',
+          any('term between_scan' in ln and 'optional, applied by the producer' in ln
+              for ln in rep.splitlines()), ascii(rep))
+
+    # C9.2 default does not promote an offered entry
+    check('C9.2 off default: terms [stitch]', names(off) == ['stitch'], str(names(off)))
+    check('C9.2 off optional_offered',
+          getattr(off, 'optional_offered', None)
+          == [{'name': 'between_scan', 'applied_by_producer': False, 'included': False}],
+          str(getattr(off, 'optional_offered', None)))
+    rep = cc.report_block([('off', off)], {}, [], None)
+    check('C9.2 report: one line "optional term between_scan is available (not applied by '
+          'the producer)"',
+          rep.count('optional term between_scan is available (not applied by the producer)')
+          == 1, ascii(rep))
+    rep = cc.report_block([('on', on)], {}, [], None)
+    check('C9.2 report on the on file has no "available" line', 'is available' not in rep)
+
+    # C9.3 'all' and 'none'
+    check("C9.3 'all' on off: two terms", names(off_all) == ['stitch', 'between_scan'],
+          str(names(off_all)))
+    check("C9.3 'all' provenance: not applied, included_by all",
+          len(off_all.terms) == 2 and off_all.terms[1].provenance.get('optional')
+          == {'applied_by_producer': False, 'included_by': 'all'})
+    rep = cc.report_block([('off', off_all)], {}, [], None)
+    check("C9.3 'all' report: optional, included at your request",
+          any('term between_scan' in ln and 'optional, included at your request' in ln
+              for ln in rep.splitlines()), ascii(rep))
+    on_none = cc.load_covariance(ON_REF, optional='none')
+    check("C9.3 'none' on on: [stitch]", names(on_none) == ['stitch'], str(names(on_none)))
+    check("C9.3 'none' records policy and the excluded applied entry",
+          getattr(on_none, 'optional_policy', None) == 'none'
+          and getattr(on_none, 'optional_offered', None)
+          == [{'name': 'between_scan', 'applied_by_producer': True, 'included': False}])
+    rep = cc.report_block([('on', on_none)], {}, [], None)
+    check("C9.3 'none' on an applied entry: no 'not applied' info line (warning is Task 2)",
+          'is available' not in rep, ascii(rep))
+    check("C9.3 'none' stitch equals the default's stitch",
+          np.array_equal(on_none.terms[0].cov, on.terms[0].cov))
+
+    # C9.4 names
+    pick = cc.load_covariance(OFF_REF, optional=('between_scan',))
+    check('C9.4 (between_scan,) promotes it', names(pick) == ['stitch', 'between_scan'],
+          str(names(pick)))
+    check('C9.4 policy stored as the tuple', pick.optional_policy == ('between_scan',)
+          and pick.terms[1].provenance['optional']['included_by'] == ('between_scan',))
+    lst = cc.load_covariance(OFF_REF, optional=['between_scan'])
+    check('C9.4 a list becomes a tuple', lst.optional_policy == ('between_scan',),
+          repr(lst.optional_policy))
+    emp = cc.load_covariance(ON_REF, optional=())
+    check('C9.4 () promotes nothing', names(emp) == ['stitch'] and emp.optional_policy == ())
+    ok, msg = _c9_raises(lambda: cc.load_covariance(OFF_REF, optional=('nonesuch',)),
+                         cc.CovarianceError, ('nonesuch', 'between_scan'))
+    check('C9.4 (nonesuch,) raises CovarianceError naming between_scan', ok, msg)
+    ok, msg = _c9_raises(lambda: cc.load_covariance(GOOD, optional=('between_scan',)),
+                         cc.CovarianceError, ('between_scan',))
+    check('C9.4 a name on a file without optional_terms raises CovarianceError', ok, msg)
+
+    # C9.5 refusals (every entry validated, promoted or not)
+    tmp = tempfile.mkdtemp()
+    try:
+        def write(name, doc):
+            p = os.path.join(tmp, name + '.cov.json')
+            with open(p, 'w') as f:
+                json.dump(doc, f)
+            return p
+
+        def mutate(fn, base=off_doc):
+            d = copy.deepcopy(base)
+            fn(d)
+            return d
+
+        def ent(d):
+            return d['optional_terms'][0]
+
+        cases = [
+            ('cov_shape', 'square', lambda d: ent(d).__setitem__(
+                'cov', [[1e-4, 0, 0], [0, 1e-4, 0]])),
+            ('not_psd', 'positive', lambda d: ent(d).__setitem__(
+                'cov', [[1, 2, 0], [2, 1, 0], [0, 0, 1]])),
+            ('no_applied', 'applied', lambda d: ent(d).pop('applied')),
+            ('applied_str', 'applied', lambda d: ent(d).__setitem__('applied', 'yes')),
+            ('no_name', 'name', lambda d: ent(d).pop('name')),
+            ('not_list', 'optional_terms', lambda d: d.__setitem__('optional_terms',
+                                                                    ent(d))),
+            ('not_object', 'optional_terms', lambda d: d.__setitem__('optional_terms', [3])),
+            ('named_stitch', 'duplicate', lambda d: ent(d).__setitem__('name', 'stitch')),
+            ('twice', 'duplicate', lambda d: d['optional_terms'].append(
+                copy.deepcopy(ent(d)))),
+            ('w_shape', 'weights', lambda d: ent(d).__setitem__(
+                'weights', [r[:-1] for r in ent(d)['weights']])),
+        ]
+        for name, word, fn in cases:
+            p = write(name, mutate(fn))
+            ok, msg = _c9_raises(lambda: cc.load_covariance(p), cc.CovarianceError, (word,))
+            check('C9.5 unpromoted entry %s refuses the file (names %s)' % (name, word), ok, msg)
+        p = write('stitch_applied', mutate(lambda d: ent(d).__setitem__('name', 'stitch'),
+                                           on_doc))
+        ok, msg = _c9_raises(lambda: cc.load_covariance(p), cc.CovarianceError, ('duplicate',))
+        check('C9.5 applied entry named stitch refused as duplicate', ok, msg)
+
+        # C9.7 (Review Focus 1): an entry whose weights differ from stitch's uses its own W
+        d2 = mutate(lambda d: ent(d).__setitem__(
+            'weights', (2.0 * np.asarray(ent(d)['weights'])).tolist()), on_doc)
+        p = write('w2', d2)
+        w2 = cc.load_covariance(p)
+        check('C9.7 entry with weights x2 is promoted with its own weights',
+              names(w2) == ['stitch', 'between_scan']
+              and np.array_equal(w2.terms[1].weights, 2.0 * on.terms[0].weights)
+              and np.array_equal(w2.terms[0].weights, on.terms[0].weights))
+        if len(w2.terms) == 2:
+            C2, _ = cc.assemble([cc.Block(w2, w2.y, w2.sigma_meas, w2.y, 'w2')], 'Log')
+            W = on.terms[0].weights
+            Cw = (np.diag((w2.sigma_meas / w2.y) ** 2) + W @ on.terms[0].cov @ W.T
+                  + 4.0 * W @ on.terms[1].cov @ W.T)
+            e = float(np.max(np.abs(C2 - Cw)) / np.max(np.abs(Cw)))
+            check('C9.7 assembled C uses 4 x the between_scan contribution (1e-12)',
+                  e <= 1e-12, '%.3g' % e)
+
+        # C9.9 a two-argument third-party loader still loads
+        p9 = os.path.join(tmp, 'third.c9two')
+        with open(p9, 'w') as f:
+            f.write('x\n')
+        seen = []
+
+        def two_arg(path, raw_path=None):
+            seen.append(path)
+            return cc.DatasetCovariance(np.arange(3.), np.ones(3), [], source=path,
+                                        loader='c9-two')
+
+        cc.register_loader('c9-two', lambda pth: pth.endswith('.c9two'), two_arg)
+        try:
+            a = cc.load_covariance(p9)
+            b = cc.load_covariance(p9, optional='none')
+            check('C9.9 two-argument loader loads (default and optional=none)',
+                  a.loader == 'c9-two' and b.loader == 'c9-two' and len(seen) == 2)
+        except Exception as e:
+            check('C9.9 two-argument loader loads (default and optional=none)', False, repr(e))
+        finally:
+            cc._LOADERS.pop('c9-two', None)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # C9.6 pass-through (Review Focus 5)
+    idx = np.array([0, 3, 10, 40, 74])
+    s = on.subset(idx)
+    check('C9.6 subset keeps optional_offered and optional_policy',
+          s.optional_offered == on.optional_offered and s.optional_policy == 'applied')
+    check('C9.6 subset restricts the promoted term rows',
+          names(s) == ['stitch', 'between_scan']
+          and np.array_equal(s.terms[1].weights, on.terms[1].weights[idx])
+          and np.array_equal(s.terms[1].cov, on.terms[1].cov)
+          and s.terms[1].provenance.get('optional') == on.terms[1].provenance['optional'])
+    s.optional_offered[0]['included'] = None
+    check('C9.6 subset copies optional_offered (no aliasing)',
+          on.optional_offered[0]['included'] is True)
+    s2 = pick.subset(idx)
+    check('C9.6 subset keeps a tuple policy', s2.optional_policy == ('between_scan',))
+    wt = on_none.without_terms()
+    check('C9.6 without_terms keeps optional_offered and optional_policy',
+          wt.terms == [] and wt.optional_policy == 'none'
+          and wt.optional_offered == on_none.optional_offered)
+
+    # C9.8 bad policies
+    for bad, exc in ((True, TypeError), (False, TypeError), (None, TypeError),
+                     ('yes', ValueError), (3, TypeError), (('between_scan', 4), TypeError)):
+        ok, msg = _c9_raises(lambda: cc.load_covariance(ON_REF, optional=bad), exc)
+        ok2, msg2 = _c9_raises(lambda: cc.normalize_optional(bad), exc) \
+            if hasattr(cc, 'normalize_optional') else (False, 'no normalize_optional')
+        check('C9.8 optional=%r raises %s (load_covariance and normalize_optional)'
+              % (bad, exc.__name__), ok and ok2, msg + ' | ' + msg2)
+    good = [('applied', 'applied'), ('all', 'all'), ('none', 'none'),
+            (['a', 'b'], ('a', 'b')), (('a',), ('a',))]
+    check('C9.8 normalize_optional canonicalises',
+          hasattr(cc, 'normalize_optional')
+          and all(cc.normalize_optional(v) == w for v, w in good))
+
+    # C9.10 no change elsewhere: GOOD has no optional_terms
+    g = cc.load_covariance(GOOD)
+    with open(GOOD) as f:
+        check('C9.10 GOOD fixture has no optional_terms', 'optional_terms' not in json.load(f))
+    check('C9.10 GOOD loads with defaults',
+          getattr(g, 'optional_offered', None) == [] and getattr(g, 'optional_policy', None)
+          == 'applied' and names(g) == ['stitch'])
+    rep = cc.report_block([('g', g)], {}, [], None)
+    check('C9.10 GOOD report has no optional wording', 'optional' not in rep, ascii(rep))
+
+    # C9.11 the WS3 library encoding round-trips the new fields and promoted terms
+    for label, d in (('on default', on), ('off (between_scan,)', pick)):
+        arrays = {}
+        try:
+            back = _dec(_enc(d, 'cov', arrays), arrays)
+            ok = (back.optional_offered == d.optional_offered
+                  and back.optional_policy == d.optional_policy
+                  and names(back) == names(d)
+                  and all(np.array_equal(a.cov, b.cov) and np.array_equal(a.weights, b.weights)
+                          and a.provenance == b.provenance
+                          for a, b in zip(back.terms, d.terms)))
+            msg = '%r %r' % (back.optional_policy, back.optional_offered)
+        except Exception as e:
+            ok, msg = False, repr(e)
+        check('C9.11 library _enc/_dec round trip (%s): fields and promoted terms' % label,
+              ok, msg)
+
+
 def main():
     try:
         import covariance_core as cc
@@ -1427,6 +1706,10 @@ def main():
     section_c2(cc)
     for sec in (section_c3, section_c4, section_c5, section_c6, section_c7, section_c8):
         sec(cc)
+    try:
+        section_c9(cc)
+    except Exception as e:
+        check('section_c9 runs', False, repr(e))
     os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
     from PyQt5.QtWidgets import QApplication
     app = QApplication.instance() or QApplication(sys.argv)
