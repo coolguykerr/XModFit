@@ -30,12 +30,12 @@ only what does not fit an issue: the verification record (§3), the XModJointFit
   question. So the steps are probably real spot-to-spot differences, which the overlap fit
   measures. The remaining risk is a change of curve shape between spots
   ([#375](https://github.com/Dave-J-W/LSS_Reader2/issues/375)).
-- **The Pilatus images are flat-field corrected, and that is a likely cause of the 1.12
-  counting scale.** The scale is constant across count bins, which fits a per-pixel gain
-  left out of the variance, but this is not yet tested. The fix is under way in
-  LSS_Reader2. Its follow-up is
-  [#380](https://github.com/Dave-J-W/LSS_Reader2/issues/380); come back to it when the
-  flat-field work lands.
+- **The 1.12 counting scale is not the flat field (refuted 2026-12-02).** The owner showed
+  on #380 that the flat field and the rate correction change the dispersion by ±1 %, not
+  +25 %. On repeated fixed-position frames from NX school 2025dec, each pixel is Poisson
+  (own variance/mean 0.87–1.02), but the box sum is not: neighbouring pixels co-fluctuate
+  (§3.2). The follow-up stays on
+  [#380](https://github.com/Dave-J-W/LSS_Reader2/issues/380).
 
 ## 2. What LSS_Reader2 does, in brief (for orientation)
 
@@ -160,6 +160,46 @@ share the middle scan's counting noise, so their steps are anti-correlated, and 
 treats them as independent (#373, second item). The step pulls sit 0.02–0.05 closer to 1
 than the factor pulls.
 
+### 3.2 #380: where the counting excess comes from (2026-12-02)
+
+The data are the fixed-position series in NX school 2025dec `20251211`, 41–61 frames of
+10 s each:
+- scan 13: the macro's `ref_burn`, the specular beam at Qz 0.5 with absorber 8;
+- scans 23–31, 39 and 43: grazing-incidence series.
+
+The variance is the successive-difference variance, which removes slow drift. It is taken
+over the LSS default 21 × 11 box and split exactly into the pixels' own variance, the
+covariance of neighbouring pixels (including diagonal neighbours), and the covariance of
+distant pixels. Each part is divided by the box mean, so Poisson gives 1, 0 and 0.
+Scripts: `23-lss-reader2-audit/380/`.
+
+| scan | box mean | own | near | far | g_box | u (from far) | near − u-part |
+|---|---|---|---|---|---|---|---|
+| 13 | 84 150 | 1.003 | 0.542 | 2.172 | 3.72 | 0.52 % | +0.47 |
+| 23 | 1 018 | 0.950 | 0.249 | 0.192 | 1.39 | 1.42 % | +0.24 |
+| 25 | 460 | 1.020 | 0.131 | −0.041 | 1.11 | 0 | +0.13 |
+| 27 | 477 | 0.967 | 0.145 | 0.580 | 1.69 | 3.60 % | +0.11 |
+| 29 | 199 | 0.980 | 0.011 | −0.162 | 0.83 | 0 | +0.01 |
+| 31 | 458 | 0.992 | 0.148 | 0.099 | 1.24 | 1.52 % | +0.14 |
+| 39 | 462 | 0.962 | 0.105 | −0.031 | 1.04 | 0 | +0.10 |
+| 43 | 725 | 0.870 | 0.141 | 0.212 | 1.22 | 1.91 % | +0.11 |
+
+- **Pixels are Poisson** (own 0.87–1.02), as the owner found. A per-pixel test, #393 as
+  worded, cannot see the excess.
+- **Neighbouring pixels co-fluctuate:** +0.10 to +0.14 of the Poisson variance in six of eight
+  series, after removing a common-mode part. That term scales like counts, so it would give a
+  count-independent s, as C63 found, but its size (g ≈ 1.12, s ≈ 1.06) is about half of
+  C63's. Scan 13's +0.47 is larger. Candidates (INFERRED): charge sharing, where one photon
+  is counted in two pixels, or a fluctuating spot shape.
+- **A frame-level common fluctuation that the monitor does not see:** normalising by Monc
+  changes nothing. Its size is 0–3.6 % per frame and differs between series. It is
+  multiplicative, so its share grows with counts; in scan 13 it triples the variance. C63's
+  flat s at >10⁵ counts bounds it at ≲ 0.2 % in reflectivity scans, so scan 13, a burn at
+  high flux, is probably not representative. Candidates (INFERRED): surface motion of the
+  liquid, or beam pointing through slits after the monitor.
+- **Not reflectivity scans.** These are burn and grazing-incidence series. Each series' g is
+  uncertain by about ±0.2. Beam motion is excluded in scan 13 (centroid SD ≤ 0.04 px).
+
 ## 4. Filed on LSS_Reader2 (2026-12-02)
 
 | issue | topic | priority for XMF |
@@ -179,6 +219,25 @@ Already open there and related: [#340](https://github.com/Dave-J-W/LSS_Reader2/i
 and [#341](https://github.com/Dave-J-W/LSS_Reader2/issues/341) (the joint-fit export with
 every point as measured).
 
+### 4.1 Status at LSS_Reader2 c194232b (checked 2026-12-03)
+
+The owner's tests for the closed issues were run here (`test_xmodfit_contract`,
+`test_covariance_export`, `test_sidecar_parameters`, `test_between_scan_sidecar`,
+`test_between_scans`, `test_joinchecks` and the three GUI files): 175 pass. Running them needs
+pytest, openpyxl and matplotlib ≥ 3.6 on top of cmc-py39.
+
+| issue | state | what landed, and what was checked here |
+|---|---|---|
+| #373 | closed | Part 1 in 20401aa: foil-correlated known steps, Σ in the sidecar's provenance. Part 2 measured, with no code change: consecutive fitted steps share no points. Tests pass. |
+| #375 | closed | Covariates, the "sample moved" join flag, `optional_terms` / `between_scan` in the sidecar, and a window preference (off by default). The owner chose to apply the term to moved joins only (7b460697). **XModFit side, checked here:** when the term is *on* (`applied: true`), the sidecar's `stitch` block is Σ without it, and the term is only under `optional_terms`. `covariance_core.load_covariance` ignores that key, so XModFit silently fits without the term. On the test's bare-water chain, `stitch` differs from the reader's Σ by 81 % of its largest element. The opt-in in `covariance_core` is ours to add (§5; spec in doc 27). |
+| #376 | closed | Dark points get one count's error (e1e1d2e). Water's Qc and the whole-variance scaling were measured and left unchanged. |
+| #377 | closed | Contract tests 5 and 6 vendored (bf021b9). The vendored `covariance_core.py`, `joint_covariance.py` and `lss_reference.py` are byte-identical to develop HEAD (720d2b0). |
+| #378 | closed | `normalisation`, `qoff` and `sqz` top-level keys (50aac6d). They load in `covariance_core` with `match_problems` empty (checked here); XModFit does not read them yet (§5). |
+| #379 | closed | 9ff6024f: Ref Patch's default output is now `stitched` (factors fitted, points merged only where Qz coincide, error column √diag C); `Experiment.reflectivity(output='stitched'\|'points'\|'averaged')`, with `.chain` keeping the averaged chain. Known ratios, the legacy fit and too-short joins fall back to the chain with a note. NX 6–9: R moves up to 1.3 % in the overlaps, the error column −32 % to +95 %. The #375 gap above was re-checked on this default: unchanged (82 %). |
+| #372 | open | Met for the default by #379. Still to do on their side: re-measure χ²/N on the new default, confirm the sidecar's `error_column` key, and write `_legacy` files from the window's Export (today only the script path writes them). |
+| #374 | open, no reply | Three comments from us (§3.1); no response or commit yet. |
+| #380 | closed | The owner refuted the flat-field premise; our box-level measurements were posted in reply (§3.2). Ask 2 was answered in 17b393e0 (C107): C63's 6-point differences filter out an error shared by neighbouring points, so 1.12 is a *lower bound* on the within-scan scatter, and no within-scan test can measure a shared part; back-to-back repeat scans can (`DATA_NEEDS` 34). `DATA_NEEDS` 33 (the dispersion test) is still worded per pixel; our suggestion to add the box sum and the neighbour covariance was not taken up. |
+
 ## 5. XModJointFit-side work
 
 1. **The `optional_terms` switch** (for #375, #380): a per-dataset option, "include optional
@@ -186,7 +245,10 @@ every point as measured).
    `optional_terms` list into `terms`. The option is saved in `.xpar` / `.jpar`. A sidecar
    without the key behaves as today. Test: a sidecar with an optional `between_scan` term
    gives C = stitch + between_scan when the option is on, and today's C when it is off.
-2. **Prefer the stitched export.** Until #379 lands, document in `handoff/09` (and in the
+   **Revised 2026-12-03 (§4.1):** an entry with `applied: true` must be promoted by default.
+   The reader took it out of `stitch` on the user's instruction, so leaving it out
+   understates C. Until this lands, report it whenever such an entry is dropped. **Implementation spec: doc 27.**
+2. **Prefer the stitched export.** *Moot since 9ff6024f (#379): stitched is the reader's default.* Before that, document in `handoff/09` (and in the
    GUI's load hint) that `Experiment.save(covariance='contract', method='stitched')` is the
    fit-grade LSS output.
 3. **Warn when an LSS patch is loaded without its sidecar.** Its error column
