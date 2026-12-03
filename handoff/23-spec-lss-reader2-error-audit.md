@@ -247,8 +247,8 @@ pytest, openpyxl and matplotlib ≥ 3.6 on top of cmc-py39.
    gives C = stitch + between_scan when the option is on, and today's C when it is off.
    **Revised 2026-12-03 (§4.1):** an entry with `applied: true` must be promoted by default.
    The reader took it out of `stitch` on the user's instruction, so leaving it out
-   understates C. Until this lands, report it whenever such an entry is dropped. **Implementation spec: doc 27.**
-   **Implemented 2026-12-03** (`2659fd9`..`fbb86e2` plus the T3 commit, plan doc 28;
+   understates C. **Implementation spec: doc 27.**
+   **Implemented 2026-12-03** (`2659fd9`..`e83ab34`, plan doc 28;
    record in doc 27 §8). The policy is `'applied'` (default), `'all'`, `'none'` or a
    tuple of names; it is saved in `.xpar` (`Covariance Optional=`) and `.jpar`
    (`#CovOptional:`), and the single-fit GUI has an "Optional terms" control. Leaving
