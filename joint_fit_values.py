@@ -50,9 +50,17 @@ class ValueSource:
     source's order, identity ``(normcased absolute path | None, file_hash | None)``;
     ``shared``: ``{local_key: ParState}`` of the masters with more than one endpoint
     (keyed by the first endpoint's local key; informational, the per-dataset dicts
-    already carry each endpoint's value)."""
+    already carry each endpoint's value).
+
+    Expressions: ``masters`` maps each source master name to its endpoints
+    ``[(source dataset position, local key)]`` (an entry's expressions are in that
+    master namespace); with ``local_exprs`` True (a ``.par`` or ``.jpar`` block line)
+    a name in a dataset's expression is that dataset's own local key. ``apply_values``
+    translates every name through these to the target's own names."""
     datasets: list
     shared: dict
+    masters: dict = dataclasses.field(default_factory=dict)
+    local_exprs: bool = False
 
 
 def _num(v):
@@ -100,7 +108,7 @@ def values_from_entry(lib, eid) -> ValueSource:
     ``local_map`` (no model is built). Each dataset's ``ParState`` is its master's
     (so an ``expr`` is in the source's master namespace)."""
     rec = lib.get(eid)
-    datasets, first = [], {}
+    datasets, first, masters = [], {}, {}
     for k, ref in enumerate(rec.datasets):
         lmap = rec.local_map[k] if k < len(rec.local_map) else {}
         vals = {lk: _state(rec.params[mk]) for lk, mk in lmap.items() if mk in rec.params}
@@ -108,11 +116,12 @@ def values_from_entry(lib, eid) -> ValueSource:
                          vals))
         for lk, mk in lmap.items():
             first.setdefault(mk, []).append(lk)
+            masters.setdefault(mk, []).append((k, lk))
     shared = {}
     for mk, lks in first.items():
         if len(lks) > 1 and mk in rec.params:
             shared.setdefault(lks[0], _state(rec.params[mk]))
-    return ValueSource(datasets=datasets, shared=shared)
+    return ValueSource(datasets=datasets, shared=shared, masters=masters)
 
 
 def values_from_jpar(path) -> ValueSource:
@@ -154,7 +163,7 @@ def values_from_jpar(path) -> ValueSource:
         if len(eps) > 1:
             k, lk = eps[0]
             shared.setdefault(lk, datasets[k][3][lk])
-    return ValueSource(datasets=datasets, shared=shared)
+    return ValueSource(datasets=datasets, shared=shared, local_exprs=True)
 
 
 def values_from_par(path) -> ValueSource:
@@ -164,7 +173,7 @@ def values_from_par(path) -> ValueSource:
         par = jio.parse_par(fh.read())
     vals = _line_states(par['sfit'] + par['mfit'])
     return ValueSource(datasets=[((None, None), os.path.basename(path), par['func'], vals)],
-                       shared={})
+                       shared={}, local_exprs=True)
 
 
 # ------------------------------------------------------------------- report --
@@ -230,12 +239,11 @@ class _Slot:
     """One target parameter as the copy sees it: a master (JointFit) or a group of
     local Parameters written together (spec share group, or one key)."""
 
-    def __init__(self, label, endpoints, params, models, namespace, joint=None, mkey=None):
+    def __init__(self, label, endpoints, params, models, joint=None, mkey=None):
         self.label = label              # report key
         self.endpoints = endpoints      # [(dataset position, local key)], target order
         self.params = params            # the Parameter(s) written; params[0] reports
         self.models = models            # [(model, local key)] whose __dict__ follows
-        self.namespace = namespace      # names an expr may reference
         self.joint = joint              # the JointFit when the slot is a master
         self.mkey = mkey
 
@@ -247,12 +255,11 @@ def _target_view(target):
     if isinstance(target, JointFit):
         names = [o['name'] for o in target.objectives]
         models = [o['func'] for o in target.objectives]
-        ns = set(target.master_params.keys())
         slots = []
         for mk, eps in target.param_map.items():
             eps = sorted(eps, key=lambda e: e[0])
             slots.append(_Slot(mk, eps, [target.master_params[mk]],
-                               [(models[k], lk) for (k, lk) in eps], ns, joint=target, mkey=mk))
+                               [(models[k], lk) for (k, lk) in eps], joint=target, mkey=mk))
         return 'joint', names, models, slots
     if isinstance(target, JointFitSpec):
         names = [e.name for e in target.datasets]
@@ -269,17 +276,17 @@ def _target_view(target):
             claimed.update(eps)
             slots.append(_Slot(g.name or eps[0][1], eps,
                                [models[k].params[lk] for (k, lk) in eps],
-                               [(models[k], lk) for (k, lk) in eps], None))
+                               [(models[k], lk) for (k, lk) in eps]))
         for k, m in enumerate(models):
             if m is None:
                 continue
             for lk in m.params.keys():
                 if (k, lk) not in claimed:
-                    slots.append(_Slot(lk, [(k, lk)], [m.params[lk]], [(m, lk)], None))
+                    slots.append(_Slot(lk, [(k, lk)], [m.params[lk]], [(m, lk)]))
         return 'spec', names, models, slots
     names = [type(target).__name__]
     models = [target]
-    slots = [_Slot(lk, [(0, lk)], [target.params[lk]], [(target, lk)], None)
+    slots = [_Slot(lk, [(0, lk)], [target.params[lk]], [(target, lk)])
              for lk in target.params.keys()]
     return 'model', names, models, slots
 
@@ -327,8 +334,9 @@ def _pick(source, want, what):
                      % (what, want, _choices(source)))
 
 
-def _match(kind, target, names, source, dataset_map):
-    """``{target position: source position}``, and the unmatched target names."""
+def _match(kind, target, names, source, dataset_map, notes):
+    """``{target position: source position}``, and the unmatched target names; a
+    ``dataset_map`` entry overridden by an identity match is noted in ``notes``."""
     import joint_fit_library as jlib
     import joint_fit_stats as jfst
     if kind == 'model':
@@ -354,6 +362,11 @@ def _match(kind, target, names, source, dataset_map):
                                       types.SimpleNamespace(columns=None, file_hash=d[0][1]))]
         if hits:
             j = next((j for j in hits if j not in used), hits[0])
+            if dmap.get(name) is not None:
+                notes.append('%s: dataset_map entry %r ignored; it is the same dataset as '
+                             'source %s, which is used' % (
+                                 jfst.short_names(names)[name], dmap[name],
+                                 source.datasets[j][1]))
         elif dmap.get(name) is not None:
             j = _pick(source, dmap[name], 'dataset_map[%r]' % name)
         else:
@@ -393,65 +406,179 @@ def _set_dict(model, lk, v):
         d[lk] = v
 
 
-def _apply_slot(slot, st, settings, where, r):
-    """Write ``st`` onto ``slot``; ``where`` is (target name, key) for the report."""
-    p0 = slot.params[0]
-    old = p0.value
+class _Ctx:
+    """What translating an expression needs: the source, the match and the target."""
+
+    def __init__(self, kind, target, names, models, source, match):
+        self.kind, self.target, self.names, self.models = kind, target, names, models
+        self.source, self.match = source, match
+        self.inv = {}
+        for k, j in sorted(match.items()):
+            self.inv.setdefault(j, []).append(k)
+        self.master_of = {}
+        if kind == 'joint':
+            for mk, eps in target.param_map.items():
+                for ep in eps:
+                    self.master_of[tuple(ep)] = mk
+
+
+def _translate(expr, j, writer, ctx):
+    """``(expr in the target's names, None)``, or ``(None, reason)``.
+
+    Each name the source expression references is mapped to the source endpoints it
+    stands for (``source.masters``, or dataset ``j``'s own local key for a .par/.jpar
+    line), then to the matched target datasets, then to the target's name: the
+    master holding that endpoint (JointFit), or the local key when the endpoint is on
+    the model being written (``writer``; a spec entry or a model cannot name another
+    dataset's parameter). A name that maps to nothing, or to several target masters,
+    is a reason to skip. Names are rewritten at their ``ast`` positions."""
+    import joint_fit_spec as jfspec
+    text = str(expr)
+    try:
+        tree = ast.parse(text, mode='eval')
+    except SyntaxError as ex:
+        return None, 'syntax error: %s' % (ex.msg,)
+    src = ctx.source
+    nodes = sorted((n for n in ast.walk(tree) if isinstance(n, ast.Name)),
+                   key=lambda n: n.col_offset)
+    new_of = {}
+    for n in nodes:
+        name = n.id
+        if name in new_of:
+            continue
+        if name in src.masters:
+            eps = src.masters[name]
+        elif src.local_exprs and j is not None and name in src.datasets[j][3]:
+            eps = [(j, name)]
+        elif name in jfspec._expr_names_ok():
+            new_of[name] = name
+            continue
+        else:
+            return None, 'unknown name %s' % name
+        found, other = set(), False
+        for (sj, slk) in eps:
+            for k in ctx.inv.get(sj, []):
+                if ctx.kind == 'joint':
+                    mk = ctx.master_of.get((k, slk))
+                    if mk is not None:
+                        found.add(mk)
+                elif k == writer and ctx.models[k] is not None and slk in ctx.models[k].params:
+                    found.add(slk)
+                else:
+                    other = True
+        if len(found) > 1:
+            return None, ('%s maps to several target parameters (%s)'
+                          % (name, ', '.join(sorted(found))))
+        if not found:
+            if other:
+                return None, ("%s names another dataset's parameter, which this target "
+                              "cannot reference" % name)
+            return None, '%s names no parameter of a matched target dataset' % name
+        new_of[name] = found.pop()
+    raw = text.encode('utf-8')                       # ast offsets are utf-8 byte offsets
+    out, pos = [], 0
+    for n in nodes:
+        out.append(raw[pos:n.col_offset])
+        out.append(new_of[n.id].encode('utf-8'))
+        pos = n.end_col_offset
+    out.append(raw[pos:])
+    return b''.join(out).decode('utf-8'), None
+
+
+def _expr_skip(r, where, expr, why):
+    r.skipped.append(where + ('expression %s not copied: %s' % (expr, why),))
+
+
+def _apply_joint(slot, st, j, k0, settings, where, r, ctx):
+    """Write ``st`` onto a JointFit master; True when the value was written."""
+    import joint_fit_spec as jfspec
+    p = slot.params[0]
+    if not settings and p.expr:
+        r.skipped.append(where + ('the target sets it by the expression %s (values only '
+                                  'keeps it)' % p.expr,))
+        return False
+    old = p.value
     if settings:
-        for p in slot.params:
+        p.set(vary=bool(st.vary), min=st.min, max=st.max)
+        for (m, lk) in slot.models:                  # the local Parameters follow, so
+            m.params[lk].set(vary=bool(st.vary), min=st.min, max=st.max)   # no clipping
+        if p.expr:
+            p.set(expr=None)
+    p.set(value=st.value)
+    if p.value != st.value:
+        r.clipped.append(where + (st.value, p.value, p.min, p.max))
+    if settings and st.expr:
+        new, why = _translate(st.expr, j, k0, ctx)
+        if why is None:
+            why = jfspec._apply_shared_expr(slot.joint, slot.mkey, new)
+        if why:
+            _expr_skip(r, where, st.expr, why)
+    r.copied.append(where + (old, p.value))
+    return True
+
+
+def _apply_local(slot, st, j0, settings, where, r, ctx):
+    """Write ``st`` onto each endpoint of a spec/model slot, checking each endpoint's
+    own expression and bounds; True when any value was written."""
+    multi = len(slot.endpoints) > 1
+    first = None
+    for (k, lk), (m, _lk) in zip(slot.endpoints, slot.models):
+        p = m.params[lk]
+        ew = (ctx.names[k], lk) if multi else where
+        if not settings and p.expr:
+            r.skipped.append(ew + ('the target sets it by the expression %s (values only '
+                                   'keeps it)' % p.expr,))
+            continue
+        old = p.value
+        if settings:
             p.set(vary=bool(st.vary), min=st.min, max=st.max)
-        if slot.joint is not None:                   # the local Parameters follow, so
-            for (m, lk) in slot.models:              # push_params cannot clip
-                m.params[lk].set(vary=bool(st.vary), min=st.min, max=st.max)
-        for p in slot.params:
             if p.expr:
                 p.set(expr=None)
-    elif p0.expr:
-        r.skipped.append(where + ('the target sets it by the expression %s (values only '
-                                  'keeps it)' % p0.expr,))
-        return
-    for p in slot.params:
         p.set(value=st.value)
-    stored = p0.value
-    if stored != st.value:
-        r.clipped.append(where + (st.value, stored, p0.min, p0.max))
-    if settings and st.expr:
-        if slot.joint is not None:
-            import joint_fit_spec as jfspec
-            why = jfspec._apply_shared_expr(slot.joint, slot.mkey, st.expr)
-        else:
-            why = _unknown_names(st.expr, set(slot.models[0][0].params.keys()))
+        if p.value != st.value:
+            r.clipped.append(ew + (st.value, p.value, p.min, p.max))
+        if settings and st.expr:
+            new, why = _translate(st.expr, ctx.match.get(k, j0), k, ctx)
+            if why is None:
+                why = _unknown_names(new, set(m.params.keys()))
             if why is None:
                 try:
-                    for p in slot.params:
-                        p.set(expr=st.expr)
+                    p.set(expr=new)
+                    float(p.value)
                 except Exception as ex:              # noqa: BLE001 -- degrade, report
-                    for p in slot.params:
-                        p.set(expr=None)
+                    p.set(expr=None)
                     why = '%s: %s' % (type(ex).__name__, ex)
-        if why:
-            r.skipped.append(where + ('expression %s not copied: %s' % (st.expr, why),))
-    if slot.joint is None:
-        for (m, lk) in slot.models:
-            _set_dict(m, lk, p0.value)
-    r.copied.append(where + (old, p0.value))
+            if why:
+                _expr_skip(r, ew, st.expr, why)
+        _set_dict(m, lk, p.value)
+        if first is None:
+            first = (old, p.value)
+    if first is None:
+        return False
+    r.copied.append(where + first)
+    return True
 
 
 def apply_values(source, target, *, settings=False, dataset_map=None) -> ApplyReport:
     """Copy ``source``'s values onto ``target`` (a ``JointFit``, a ``JointFitSpec`` or
     one model instance), per spec 6.5. ``settings=False`` copies values only; True also
-    copies ``vary``/``min``/``max``, and ``expr`` when every name in it exists in the
-    target (masters for a JointFit, the model's parameters otherwise).
+    copies ``vary``/``min``/``max`` and ``expr``. An expression is translated name by
+    name to the target's own parameters (through the matched datasets) and is skipped,
+    with the reason, when a name maps to nothing or to several target parameters.
 
     ``dataset_map``: ``{target name: source index | identity | None}`` for the target
-    datasets with no identical source dataset; for a model target, one source index (or
-    identity), required unless the source has one dataset. A bad entry raises
-    ``ValueError`` naming the choices. A JointFit is written through ``master_params``
-    and ``push_params``, and is left with no result (``result`` and ``last_snapshot``
-    None): the values are a starting point."""
+    datasets with no identical source dataset (an entry for an identity-matched dataset
+    is ignored, with a note); for a model target, one source index (or identity),
+    required unless the source has one dataset. A bad entry raises ``ValueError``
+    naming the choices. A JointFit is written through ``master_params`` and
+    ``push_params``; when any value was copied it is left with no result
+    (``result``, ``last_snapshot`` and ``last_diagnostics`` None): the values are a
+    starting point."""
     kind, names, models, slots = _target_view(target)
-    match, unmatched = _match(kind, target, names, source, dataset_map)
-    r = ApplyReport(unmatched=unmatched, settings=bool(settings))
+    notes = []
+    match, unmatched = _match(kind, target, names, source, dataset_map, notes)
+    r = ApplyReport(unmatched=unmatched, settings=bool(settings), notes=notes)
+    ctx = _Ctx(kind, target, names, models, source, match)
     for k, j in sorted(match.items()):
         sd = source.datasets[j]
         m = models[k]
@@ -466,6 +593,7 @@ def apply_values(source, target, *, settings=False, dataset_map=None) -> ApplyRe
         for lk in (m.params.keys() if m is not None else ()):
             if lk not in sd[3]:
                 r.skipped.append((names[k], lk, 'not in the source dataset %s' % sd[1]))
+    wrote = False
     for slot in slots:
         cands = [(k, lk, source.datasets[match[k]][3][lk]) for (k, lk) in slot.endpoints
                  if k in match and lk in source.datasets[match[k]][3]]
@@ -482,11 +610,15 @@ def apply_values(source, target, *, settings=False, dataset_map=None) -> ApplyRe
                                    for (k, _lk, c) in cands)))
         else:
             where = (names[k0], lk0)
-        _apply_slot(slot, st, settings, where, r)
-    if kind == 'joint':
+        if slot.joint is not None:
+            wrote |= _apply_joint(slot, st, match[k0], k0, settings, where, r, ctx)
+        else:
+            wrote |= _apply_local(slot, st, match[k0], settings, where, r, ctx)
+    if kind == 'joint' and wrote:
         target.push_params(target.master_params)
         target.result = None
         target.last_snapshot = None
+        target.last_diagnostics = None
     return r
 
 

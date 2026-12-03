@@ -3571,6 +3571,133 @@ def test_v4_edge_cases():                       # T-V4
           and data not in txt, txt)
 
 
+def jf_from_paths(paths, share='a'):
+    """A JointFit over the data files ``paths`` in that order, named like files_jf."""
+    from Joint_Fit_Routines import JointFit
+    jf = JointFit()
+    for i, p in enumerate(paths):
+        curves, _, _ = jdio.read_data_file(p)
+        d = next(iter(curves.values()))
+        jf.add_dataset('%d<>%s' % (i, p), funcClass=Line, x=d['x'], y=d['y'], yerr=d['yerr'])
+    jf.build_master_params(groups=[jf.share_all(share)] if share else None)
+    for k in jf.master_params:
+        jf.master_params[k].vary = True
+    return jf
+
+
+def test_v5_fix_round1():                       # Task 11 fix round 1
+    import joint_fit_values as jval
+
+    def tie(jf):
+        jf.master_params['d1_b'].set(expr='d0_b + 0.01')
+    lib, i, src, paths, data = _v_lib('V5', nds=2, fix=tie)
+    vs = jval.values_from_entry(lib, i)
+    b0 = src.result.params['d0_b'].value
+    check('V5 source masters', vs.masters == {'a': [(0, 'a'), (1, 'a')], 'd0_b': [(0, 'b')],
+                                              'd1_b': [(1, 'b')]}, repr(vs.masters))
+    # item 1: the same files in reversed order -- D1 is target 0, D0 target 1
+    t = jf_from_paths([paths[1], paths[0]])
+    r = jval.apply_values(vs, t, settings=True)
+    check('V5 reordered: the expression ties the right dataset',
+          t.master_params['d0_b'].expr == 'd1_b + 0.01' and t.master_params['d1_b'].expr is None
+          and abs(t.master_params['d0_b'].value - (b0 + 0.01)) < 1e-12
+          and not r.skipped, repr((t.master_params['d0_b'].expr, r.skipped)))
+    # a dataset_map-mapped dataset: the expression follows the map
+    other = write_data(os.path.join(data, 'D9.txt'), X, A_TRUE * X + 0.4, E * np.ones_like(X))
+    t = jf_from_paths([other, paths[1]], share=None)
+    r = jval.apply_values(vs, t, settings=True, dataset_map={t.objectives[0]['name']: 0})
+    check('V5 mapped: d0_b becomes the mapped dataset\'s master',
+          t.master_params['d1_b'].expr == 'd0_b + 0.01' and not r.skipped, repr(r.skipped))
+    # a source dataset absent from the target: skipped and reported
+    t = jf_from_paths([paths[1], other], share=None)
+    r = jval.apply_values(vs, t, settings=True)
+    sk = [s for s in r.skipped if 'expression' in s[2]]
+    check('V5 absent dataset: expression skipped, naming d0_b',
+          t.master_params['d0_b'].expr is None and len(sk) == 1 and 'd0_b' in sk[0][2]
+          and sk[0][:2] == (t.objectives[0]['name'], 'b')
+          and 'no parameter of a matched target dataset' in sk[0][2], repr(r.skipped))
+    # a shared source master over matched endpoints with different target masters
+    def tie_a(jf):
+        jf.master_params['d1_b'].set(expr='a * 0.1')
+    lib2, i2, _s, paths2, data2 = _v_lib('V5b', nds=2, fix=tie_a)
+    t = jf_from_paths(paths2, share=None)
+    r = jval.apply_values(jval.values_from_entry(lib2, i2), t, settings=True)
+    sk = [s for s in r.skipped if 'expression' in s[2]]
+    check('V5 shared source master, two target masters: skipped',
+          t.master_params['d1_b'].expr is None and len(sk) == 1
+          and 'several target parameters (d0_a, d1_a)' in sk[0][2], repr(r.skipped))
+    t = jf_from_paths(paths2, share='a')
+    r = jval.apply_values(jval.values_from_entry(lib2, i2), t, settings=True)
+    check('V5 shared source master, one target master: copied',
+          t.master_params['d1_b'].expr == 'a * 0.1' and not r.skipped, repr(r.skipped))
+    # spec and model targets: names translate to the model's own keys
+    sp = spec_for(jf_from_paths(paths2, share='a'), paths2)
+    r = jval.apply_values(jval.values_from_entry(lib2, i2), sp, settings=True)
+    check('V5 spec: own-dataset names translate', sp.datasets[1].model.params['b'].expr
+          == 'a * 0.1' and not r.skipped, repr(r.skipped))
+    m = Line(x=X)
+    r = jval.apply_values(vs, m, settings=True, dataset_map=1)
+    sk = [s for s in r.skipped if 'expression' in s[2]]
+    check("V5 model: an unmatched dataset's parameter is skipped", m.params['b'].expr is None
+          and len(sk) == 1 and 'd0_b' in sk[0][2]
+          and 'no parameter of a matched target dataset' in sk[0][2],
+          repr(r.skipped))
+    sp = spec_for(jf_from_paths(paths, share='a'), paths)
+    r = jval.apply_values(vs, sp, settings=True)
+    sk = [s for s in r.skipped if 'expression' in s[2]]
+    check("V5 spec: another dataset's parameter is skipped",
+          sp.datasets[1].model.params['b'].expr is None and len(sk) == 1
+          and 'another dataset' in sk[0][2], repr(r.skipped))
+    # tokenised, not replaced: a name that contains another is left alone
+    pp = write_par(os.path.join(data, 'tok.par'), 'Line',
+                   [('a', 2.0, 1, -10, 10, 'None'), ('b', 0.5, 1, -5, 5, 'a+tan(a*0)')])
+    t = jf_from_paths(paths2, share=None)
+    r = jval.apply_values(jval.values_from_par(pp), t, settings=True,
+                          dataset_map={t.objectives[1]['name']: 0})
+    check('V5 .par local names become the masters of their dataset (rewritten at ast positions)',
+          t.master_params['d1_b'].expr == 'd1_a+tan(d1_a*0)' and not r.skipped,
+          repr((t.master_params['d1_b'].expr, r.skipped)))
+    # item 2: last_diagnostics reset with the result
+    t = jf_from_paths(paths)
+    fit(t)
+    check('V5 precondition: a fit has diagnostics', t.last_diagnostics is not None)
+    jval.apply_values(vs, t)
+    check('V5 last_diagnostics reset', t.result is None and t.last_snapshot is None
+          and t.last_diagnostics is None)
+    # item 3: a no-op apply leaves the result
+    t = jf_from_paths([other, other])
+    fit(t)
+    res, snap, diag = t.result, t.last_snapshot, t.last_diagnostics
+    r = jval.apply_values(vs, t)
+    check('V5 nothing copied: the result is kept', not r.copied
+          and len(r.unmatched) == 2 and t.result is res and t.last_snapshot is snap
+          and t.last_diagnostics is diag)
+    # item 4: spec share group, per-endpoint expression and bounds
+    sp = spec_for(jf_from_paths(paths, share=None), paths)
+    sp.set_shared('b')
+    sp.datasets[1].model.params['b'].set(expr='a * 0.0 + 0.2')
+    r = jval.apply_values(vs, sp)
+    m0, m1 = sp.datasets[0].model, sp.datasets[1].model
+    check('V5 group: an endpoint with an expression keeps it under values only',
+          m1.params['b'].expr == 'a * 0.0 + 0.2' and m0.params['b'].value == b0
+          and m0.b == b0 and any(s[:2] == (sp.datasets[1].name, 'b') for s in r.skipped),
+          repr(r.skipped))
+    sp = spec_for(jf_from_paths(paths, share=None), paths)
+    sp.set_shared('b')
+    sp.datasets[1].model.params['b'].set(min=-1.0, max=0.1)
+    r = jval.apply_values(vs, sp)
+    m1 = sp.datasets[1].model
+    check('V5 group: clipping checked per endpoint', len(r.clipped) == 1
+          and r.clipped[0][:2] == (sp.datasets[1].name, 'b') and r.clipped[0][3] == 0.1
+          and m1.b == 0.1 and sp.datasets[0].model.b == b0, repr(r.clipped))
+    # item 5: a dataset_map entry overridden by identity is noted
+    t = jf_from_paths(paths)
+    r = jval.apply_values(vs, t, dataset_map={t.objectives[0]['name']: 1})
+    check('V5 ignored dataset_map entry noted', any('dataset_map entry 1 ignored' in n
+                                                     and '0<>D0.txt' in n for n in r.notes)
+          and local_values(t, 0)['b'] == b0, repr(r.notes))
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -3589,7 +3716,7 @@ def main():
               test_st1c_relocate_and_names, test_c1_compare_from_snapshots, test_c2_table,
               test_d1_history, test_d1b_same_file_twice, test_c3_fix_round1,
               test_v1_values_only, test_v2_with_settings, test_v3_individual,
-              test_v4_edge_cases):
+              test_v4_edge_cases, test_v5_fix_round1):
         t()
     return finish()
 
