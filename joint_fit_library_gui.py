@@ -53,6 +53,7 @@ class FitLibraryGuiMixin:
     # errors (degrade and report): nothing raises into Qt.
     fitLibrary = None           # the session's joint_fit_library.FitLibrary, or None
     _library_parent = None      # the library entry the current joint fit came from
+    _library_parent_datasets = None     # ... and the panel datasets it was reopened with
 
     def _create_library_menu(self):
         menu = self.fileMenu.addMenu('Fit &library')
@@ -203,6 +204,132 @@ class FitLibraryGuiMixin:
             lines += ['', 'Notes:'] + ['  %s' % n for n in report.notes]
         return '\n'.join(lines)
 
+    def _attach_library(self, jf):
+        """Attach the open library (and the dataset sources) to ``jf``, so that its next
+        finished fit -- a refit or an MCMC run -- is autosaved (spec 6.1; final review
+        I2). With no library open, ``jf`` gets none."""
+        if jf is None:
+            return
+        jf.library = self.fitLibrary
+        jf.library_sources = (self._library_sources(jf)
+                              if self.fitLibrary is not None else None)
+
+    def _current_library_parent(self):
+        """The entry the next GUI fit started from: the reopened entry while the Joint
+        Fit panel still holds the datasets it was reopened with (the same Data-list
+        keys, in order), else None. A panel rebuilt with other datasets is an
+        unrelated fit, so the lineage is dropped from the window, the current joint
+        fit and the panel spec (final review I4)."""
+        parent = self._library_parent
+        if parent is None:
+            return None
+        spec = getattr(getattr(self, 'jointFitPanel', None), 'spec', None)
+        names = list(getattr(spec, 'dataset_names', []) or [])
+        if names == list(self._library_parent_datasets or []):
+            return parent
+        self._clear_library_parent()
+        return None
+
+    def _clear_library_parent(self):
+        self._library_parent = None
+        self._library_parent_datasets = None
+        for o in (getattr(self, 'jointFit', None),
+                  getattr(getattr(self, 'jointFitPanel', None), 'spec', None)):
+            if o is not None and getattr(o, 'library_parent', None) is not None:
+                o.library_parent = None
+
+    def _host_columns(self):
+        """``{Data-list key: {'x','y','yerr'}}``: the columns each loaded dataset is
+        plotted from (``spec_from_jpar(host_columns=)``)."""
+        out = {}
+        for k in self.data:
+            c = self._joint_columns_of(k)
+            if c is not None:
+                out[k] = c
+        return out
+
+    def _has_loaded(self, path, columns):
+        """True when ``path`` is in the Data list (``_loaded_key_for_path``) and, when
+        ``columns`` are known, one of its loaded copies is read on those columns."""
+        import joint_fit_io as jio
+        key = self._loaded_key_for_path(path)
+        if key is None:
+            return False
+        if not columns:
+            return True
+        target = os.path.normcase(jio._norm(jio._path_part(key)))
+        return any(jio.same_columns(self._joint_columns_of(k), columns) for k in self.data
+                   if os.path.normcase(jio._norm(jio._path_part(k))) == target
+                   and self._joint_columns_of(k) is not None)
+
+    def _apply_stored_columns(self, key, columns):
+        """Re-read Data-list dataset ``key`` on ``columns`` (a stored ``#Columns=`` /
+        ``DatasetRef.columns``) when the Data dialog's default choice differs, and set
+        ``data`` / ``plotColIndex`` / ``plotColors`` / the plot to match, so the fit,
+        the plots and later saves agree (final review C1). The curve dict keeps
+        XModFit's shape (``{y column: {'x','y','yerr','color'}}``,
+        ``joint_data_io.read_data_file``). Returns None, or a note when the columns
+        could not be applied (the dataset then keeps the dialog's columns)."""
+        import numpy as np
+        import joint_data_io as jdio
+        import joint_fit_io as jio
+        if not columns or key not in self.data:
+            return None
+        cur = self._joint_columns_of(key)
+        if cur is not None and jio.same_columns(cur, columns):
+            return None
+        path = jio._path_part(key)
+        try:
+            curves, _frame, _meta = jdio.read_data_file(path, columns=columns)
+            names = [str(c) for c in self.dlg_data[key]['data'].columns]
+            ei = 0 if columns.get('yerr') in (None, 'None') else                 names.index(str(columns['yerr'])) + 1
+            idx = [names.index(str(columns['x'])), names.index(str(columns['y'])), ei]
+        except (OSError, ValueError, KeyError) as e:
+            return ('%s: the stored columns (%s) could not be applied (%s); it stays on '
+                    'the Data dialog columns' % (os.path.basename(path),
+                                                 jio.format_columns(columns), e))
+        old = self.data.get(key) or {}
+        old_curve = next(iter(old), None)
+        color = (old.get(old_curve) or {}).get('color')
+        ycol, curve = next(iter(curves.items()))
+        if color is not None:
+            curve['color'] = color
+        self.data[key] = {ycol: curve}
+        self.plotColIndex[key] = {ycol: idx}
+        pcol = (self.plotColors.get(key) or {}).get(old_curve, color)
+        self.plotColors[key] = {ycol: pcol}
+        self.xmin[key] = float(np.min(curve['x']))
+        self.xmax[key] = float(np.max(curve['x']))
+        fnum = key.split('<>', 1)[0]
+        try:
+            self.plotWidget.remove_data(datanames=['%s:%s' % (fnum, old_curve)])
+            self.plotWidget.add_data(curve['x'], curve['y'], yerr=curve['yerr'],
+                                     name='%s:%s' % (fnum, ycol), color=pcol)
+        except Exception as e:                  # noqa: BLE001 -- the plot only
+            print('fit library: %s was not replotted (%s)' % (key, e))
+        return None
+
+    def _load_with_columns(self, wanted):
+        """Load ``wanted`` (``[(path, columns | None)]``) into the Data list with
+        ``addData``, then put each new dataset on its stored columns. Returns
+        ``(new keys, notes)``."""
+        import joint_fit_io as jio
+        if not wanted:
+            return [], []
+        before = set(self.data.keys())
+        self.addData(fnames=[p for p, _c in wanted])
+        pending = {}
+        for p, c in wanted:
+            pending.setdefault(os.path.normcase(jio._norm(p)), []).append(c)
+        new, notes = [k for k in self.data if k not in before], []
+        for k in new:
+            cs = pending.get(os.path.normcase(jio._norm(jio._path_part(k))))
+            c = cs.pop(0) if cs else None
+            n = self._apply_stored_columns(k, c) if c else None
+            if n:
+                notes.append(n)
+        return new, notes
+
     def openFitLibrary(self, path=None):
         """New / Open library: a folder (created when new); remembered for next time."""
         try:
@@ -218,11 +345,10 @@ class FitLibraryGuiMixin:
             old = getattr(self.fitLibrary, 'path', None)
             if old is not None and os.path.normcase(old) != os.path.normcase(lib.path):
                 # lineage is per library: an entry id of the old one means nothing here
-                self._library_parent = None
-                for o in (getattr(self, 'jointFit', None), self.jointFitPanel.spec):
-                    if o is not None and getattr(o, 'library_parent', None) is not None:
-                        o.library_parent = None
+                self._clear_library_parent()
             self.fitLibrary = lib
+            # the current joint fit's next run (e.g. MCMC) is autosaved here too
+            self._attach_library(getattr(self, 'jointFit', None))
             st.setValue('fitLibrary/last', path)
             entries = lib.list()
             n_saved = sum(1 for s in entries if s.kind == 'saved')
@@ -255,6 +381,15 @@ class FitLibraryGuiMixin:
                     notes, ok = QInputDialog.getMultiLineText(self, 'Store joint fit',
                                                               'Notes (optional):')
                     notes = notes if ok else ''
+            dup = lib.stored_as(jf)
+            if dup is not None:         # reopened and not refitted: it is that entry
+                s = lib.get(dup)
+                QMessageBox.information(
+                    self, 'Fit library', 'This fit is already stored as %s (%s): it was '
+                    'reopened from that entry and has not been refitted.%s'
+                    % (s.name, dup, '\n\nUse Promote to keep an autosaved entry.'
+                       if s.kind == 'autosaved' else ''))
+                return
             eid = lib.add(jf, str(name).strip(), notes=notes or '',
                           sources=self._library_sources(jf))
             rec = lib.get(eid)
@@ -315,18 +450,23 @@ class FitLibraryGuiMixin:
                 if d.embedded or not d.path:
                     continue
                 p = jio._resolve(d.path, lib.path)
-                if self._loaded_key_for_path(p) is not None:
+                # loaded on the stored columns already (or columns unknown): bound as is;
+                # loaded on other columns: a second copy on the stored ones (C1)
+                if self._has_loaded(p, d.columns):
                     continue
                 q = p if os.path.exists(p) else _ask(p)
-                if q and os.path.exists(q) and self._loaded_key_for_path(q) is None \
-                        and q not in to_load:
-                    to_load.append(q)
-            if to_load:
-                self.addData(fnames=to_load)
+                if q and os.path.exists(q) and not self._has_loaded(q, d.columns) \
+                        and (q, d.columns) not in to_load:
+                    to_load.append((q, d.columns))
+            _new, col_notes = self._load_with_columns(to_load)
             # the spec live compiled: its models are the installed fit's models, so
-            # table edits and the next run_joint_fit act on the same objects
+            # table edits and the next run_joint_fit act on the same objects. Only
+            # Data-list datasets on the stored columns are bound (host_columns).
             jf, report, spec, settings = lib.live(eid, data=self.data, resolve=_ask,
-                                                  with_spec=True)
+                                                  with_spec=True,
+                                                  host_columns=self._host_columns(),
+                                                  read_unmatched=False)
+            report.notes[:0] = col_notes
             if jf is None:
                 added = [k for k in self.data if k not in before]
                 if added:               # this reopen's datasets leave the Data list again
@@ -338,6 +478,8 @@ class FitLibraryGuiMixin:
             self._apply_joint_settings(spec, settings)
             self._install_loaded_joint(spec, jf, report)
             self._library_parent = eid
+            self._library_parent_datasets = list(self.jointFitPanel.spec.dataset_names)
+            self._attach_library(jf)    # MCMC or a refit on it is autosaved (I2)
             try:
                 self.fit.set_current(self.jointFitPanel.datasetSelector.currentData()
                                      or self.fit.objective_names[0])
@@ -489,7 +631,7 @@ class FitLibraryGuiMixin:
                     return
                 lib.remove(eid)
                 if self._library_parent == eid:
-                    self._library_parent = None
+                    self._clear_library_parent()
                 msg = 'Removed %r.' % rec.name
             elif action == 'export':
                 if value is None:

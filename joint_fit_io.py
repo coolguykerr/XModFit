@@ -615,6 +615,37 @@ def parse_columns(text):
     return out or None
 
 
+def same_columns(a, b):
+    """Two ``{'x','y','yerr'}`` column choices name the same columns ('None' and None
+    both mean no yerr column)."""
+    def key(c):
+        return tuple(None if c.get(k) in (None, 'None') else str(c.get(k))
+                     for k in ('x', 'y', 'yerr'))
+    return key(a or {}) == key(b or {})
+
+
+def _host_key(data, path, columns, host_columns):
+    """``(key, why)``: the host key ``spec_from_jpar`` binds a block to, or None with
+    the reason. Without ``host_columns``, or when the block or the host key has no
+    known columns, this is ``loaded_key_for_path``. Otherwise a key read on other
+    columns than the block's is not bound silently (WS3 final review C1): another key
+    loaded from the same file on the block's columns is used, else None and ``why``."""
+    key = loaded_key_for_path(data, path) if data else None
+    if key is None or not host_columns or not columns:
+        return key, None
+    hc = host_columns.get(key)
+    if hc is None or same_columns(hc, columns):
+        return key, None
+    target = os.path.normcase(_norm(_path_part(key)))
+    for k in data:
+        if (os.path.normcase(_norm(_path_part(k))) == target
+                and host_columns.get(k) is not None
+                and same_columns(host_columns[k], columns)):
+            return k, None
+    return None, ('loaded in the Data list on other columns (%s) than the fit (%s)'
+                  % (format_columns(hc), format_columns(columns)))
+
+
 def _path_part(name):
     """The path part of a GUI dataset key '<n><>path' (the name itself otherwise)."""
     return name.split('<>', 1)[1] if '<>' in name else name
@@ -828,7 +859,7 @@ def _next_number(data):
 
 
 def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedded=None,
-                   read_unmatched=True):
+                   read_unmatched=True, host_columns=None):
     """Rebuild a ``JointFitSpec`` from ``.jpar`` text, without the GUI (what
     ``xmodfit.loadJointFit`` does, minus the dialogs).
 
@@ -853,7 +884,14 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
     ``read_unmatched=False`` is for a host that loads files itself (the GUI): a
     block whose file is not in ``data`` (after ``resolve`` for a missing one) is
     put in ``report.skipped`` as 'not loaded in the Data list' before its model is
-    built, and nothing is read from disk for it."""
+    built, and nothing is read from disk for it.
+
+    ``host_columns`` (``{host key: {'x','y','yerr'}}``, the columns each loaded dataset
+    was read on) stops a block from binding a host dataset read on other columns than
+    its ``#Columns=`` (WS3 final review C1): another key loaded from the same file on
+    the block's columns is bound instead; failing that, the block is skipped with the
+    reason under ``read_unmatched=False``, and otherwise read from disk on its own
+    columns with a note."""
     import joint_data_io as jdio
     from joint_fit_spec import JointFitSpec
 
@@ -899,8 +937,9 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
             path, host_key = None, None
         else:
             path = _resolve(label, base_dir)
-            host_key = loaded_key_for_path(data, path) if data else None
-            if host_key is None:
+            cols = b.get('columns')
+            host_key, why = _host_key(data, path, cols, host_columns)
+            if host_key is None and why is None:
                 found = _find(path, 'data file')
                 if found is None:
                     report.not_found.append(path)
@@ -908,10 +947,16 @@ def spec_from_jpar(text, base_dir, data=None, resolve=None, classes=None, embedd
                 path = found
                 # a file the host has already loaded from its new place keeps the
                 # host's key (the GUI loads a moved file before calling this)
-                host_key = loaded_key_for_path(data, path) if data else None
-                if host_key is None and not read_unmatched:
-                    report.skipped.append((path, NOT_IN_HOST))
+                host_key, why = _host_key(data, path, cols, host_columns)
+            if host_key is None and why is not None:
+                if not read_unmatched:
+                    report.skipped.append((path, why))
                     continue
+                report.notes.append('%s: %s; read from the file on the stored columns'
+                                    % (os.path.basename(path), why))
+            elif host_key is None and not read_unmatched:
+                report.skipped.append((path, NOT_IN_HOST))
+                continue
         try:
             model = build_model(b, classes=classes, base_dir=base_dir,
                                 notes=report.notes)

@@ -845,7 +845,18 @@ class FitLibrary:
         its id. Raises ``ValueError('no snapshot: ...')`` when there is none. ``parent``
         defaults to the entry ``jf`` was reopened from (``jf.library_parent``); a parent
         that is not an entry of this library (e.g. one from another library) is dropped,
-        with a note in ``problems``."""
+        with a note in ``problems``.
+
+        A fit reopened from an entry of this library and not refitted since (its result
+        is the stand-in ``_from_library == id`` and its snapshot equals the entry's) is
+        that entry: nothing is stored, the entry's id is returned, and ``problems`` says
+        "already stored as <name> (<id>)" (WS3 final review M5)."""
+        dup = self.stored_as(jf)
+        if dup is not None:
+            self.problems.append('the fit is already stored as %s (%s): it was reopened '
+                                 'from that entry and not refitted; nothing stored'
+                                 % (self._summaries[dup].name, dup))
+            return dup
         if parent is None:
             parent = getattr(jf, 'library_parent', None)
         if parent is not None and parent not in self._summaries:
@@ -861,6 +872,21 @@ class FitLibrary:
         self._refresh(eid, trust=True)          # the files are as they were just read
         self._write_index()
         return eid
+
+    def stored_as(self, jf):
+        """The id of the entry ``jf`` is, unchanged, or None: ``jf`` was reopened from an
+        entry of this library (``jf.result._from_library``) and its ``last_snapshot``
+        still equals that entry's snapshot (no refit since). A snapshot that cannot be
+        read counts as different."""
+        eid = getattr(getattr(jf, 'result', None), '_from_library', None)
+        snap = getattr(jf, 'last_snapshot', None)
+        if eid is None or snap is None or eid not in self._summaries:
+            return None
+        try:
+            same, _where = snapshots_equal(snap, self.snapshot(eid))
+        except Exception:                        # noqa: BLE001 -- unreadable: store anew
+            return None
+        return eid if same else None
 
     def autosave(self, jf, parent=None, sources=None):
         """``add`` as an autosaved entry named ``'autosave <local time>'``, then drop
@@ -1054,7 +1080,7 @@ class FitLibrary:
         return spec, settings, data_out, report
 
     def live(self, eid, data=None, resolve=None, classes=None, relocate_all=True,
-             with_spec=False):
+             with_spec=False, host_columns=None, read_unmatched=True):
         """Reopen the entry as a live fit (spec 6.4): ``(JointFit | None, LoadReport)``.
 
         Step 1 is ``spec`` -> ``compile`` -> ``_set_ranges`` with the stored windows;
@@ -1071,11 +1097,16 @@ class FitLibrary:
 
         ``with_spec`` (WS3 T13, for the GUI): return ``(jf | None, report, spec,
         settings)`` instead, where ``spec`` is the very spec ``jf`` was compiled from
-        (its entries' models are ``jf``'s models; ``spec.library_parent`` is ``eid``)."""
+        (its entries' models are ``jf``'s models; ``spec.library_parent`` is ``eid``).
+
+        ``host_columns`` and ``read_unmatched`` go to ``spec_from_jpar`` with ``data``
+        (the GUI passes the columns each Data-list dataset was read on, so a dataset
+        loaded on other columns than the entry's is never bound; final review C1)."""
         import joint_fit_io as jio
         rec = self.get(eid)
         spec, settings, data_out, report, missing = self._load_spec(
-            eid, data, resolve, classes, relocate_all)
+            eid, data, resolve, classes, relocate_all, host_columns=host_columns,
+            read_unmatched=read_unmatched)
         try:
             jf = spec.compile(data_out, masks=None)
             xmin, xmax = jio.parse_fitrange(settings.fit_range)
@@ -1104,7 +1135,8 @@ class FitLibrary:
             return jf, report, spec, settings
         return jf, report
 
-    def _load_spec(self, eid, data, resolve, classes, relocate_all):
+    def _load_spec(self, eid, data, resolve, classes, relocate_all, host_columns=None,
+                   read_unmatched=True):
         """``spec_from_jpar`` on the entry after locating its files: every stored path
         that does not exist (and is not a loaded host dataset) is passed to ``resolve``
         once; a found file gives a ``(old, new)`` folder pair (the file pair when it was
@@ -1156,7 +1188,8 @@ class FitLibrary:
         missing = gone(jtext)
         spec, settings, data_out, report = jio.spec_from_jpar(
             jtext, self.path, data=data, resolve=None, classes=classes,
-            embedded=self.embedded(eid))
+            embedded=self.embedded(eid), host_columns=host_columns,
+            read_unmatched=read_unmatched)
         for what, q in missing:
             if what != 'data file':              # spec_from_jpar lists those as not_found
                 notes.append('%s %s not found (%s)' % (what, os.path.basename(q), q))

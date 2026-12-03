@@ -3783,6 +3783,99 @@ def test_f1_cov_moved_comparable():             # final review I1
           jfst._first_difference(ka, kc) is None)
 
 
+def test_f2_add_unrefitted_reopen():           # final review M5
+    import joint_fit_library as jlib
+    base = _lfolder('F2')
+    lib = jlib.FitLibrary(os.path.join(base, 'p.jfits'))
+    jf, _paths = files_jf(2, folder=base)
+    fit(jf)
+    eid = lib.add(jf, 'orig')
+    n0 = len(lib.list())
+    jf2, rep = lib.live(eid, classes=CLASSES)
+    check('F2 reopened with the result restored', jf2 is not None and jf2.result is not None
+          and getattr(jf2.result, '_from_library', None) == eid, repr(rep))
+    del lib.problems[:]
+    k = lib.add(jf2, 'stored again')
+    check('F2 adding the unrefitted reopened fit returns the existing id',
+          k == eid and len(lib.list()) == n0 and lib.get(eid).name == 'orig',
+          (k, eid, [s.name for s in lib.list()]))
+    check('F2 ... with a note in problems naming the entry',
+          any('already stored as' in p and 'orig' in p and eid in p for p in lib.problems),
+          lib.problems)
+    # another library does not have that entry: stored there as usual
+    lib_b = jlib.FitLibrary(os.path.join(base, 'b.jfits'))
+    kb = lib_b.add(jf2, 'copy in B')
+    check('F2 another library stores it', kb != eid and len(lib_b.list()) == 1)
+    # refitted: a new entry, started from the reopened one
+    fit(jf2)
+    k2 = lib.add(jf2, 'refit')
+    check('F2 refitted: a new entry with the reopened entry as parent',
+          k2 != eid and len(lib.list()) == n0 + 1 and lib.get(k2).parent == eid)
+    # a changed snapshot with the stand-in result still on (values pushed, not refitted
+    # through perform_fit): not the stored fit, so stored
+    jf3, _ = lib.live(eid, classes=CLASSES)
+    import dataclasses as dc
+    jf3.last_snapshot = dc.replace(jf3.last_snapshot, chisqr=jf3.last_snapshot.chisqr + 1.0)
+    k3 = lib.add(jf3, 'changed snapshot')
+    check('F2 a changed snapshot is stored as a new entry', k3 not in (eid, k2))
+
+
+def test_f3_host_columns():                     # final review C1 (headless half)
+    import joint_fit_library as jlib
+    base = _lfolder('F3')
+    lib = jlib.FitLibrary(os.path.join(base, 'p.jfits'))
+    jf, paths = files_jf(2, folder=base)
+    fit(jf)
+    names = [str(c) for c in jdio.read_data_file(paths[0])[1].columns]
+    dflt = {'x': names[0], 'y': names[1], 'yerr': names[2]}
+    noerr = {'x': names[0], 'y': names[1], 'yerr': None}
+    eid = lib.add(jf, 'cols', sources={o['name']: {'path': p, 'columns': dict(dflt)}
+                                       for o, p in zip(jf.objectives, paths)})
+    text = lib._jpar(eid)
+    check('F3 the entry records its columns', text.count('#Columns=') == 2, text[:300])
+    host = {'0<>%s' % paths[0]: jdio.read_data_file(paths[0], dflt)[0],
+            '1<>%s' % paths[1]: jdio.read_data_file(paths[1], noerr)[0]}
+    hc = {'0<>%s' % paths[0]: dict(dflt), '1<>%s' % paths[1]: dict(noerr)}
+    check('F3 same_columns', jio.same_columns(dflt, dict(dflt))
+          and not jio.same_columns(dflt, noerr)
+          and jio.same_columns(noerr, {'x': names[0], 'y': names[1], 'yerr': 'None'}))
+    # the GUI switch: a host dataset on other columns is skipped, with the reason
+    sp, _st, _d, rep = jio.spec_from_jpar(text, lib.path, classes=CLASSES, data=host, host_columns=hc,
+                                          read_unmatched=False)
+    check('F3 read_unmatched=False: the other-columns dataset is skipped, saying why',
+          sp.dataset_names == ['0<>%s' % paths[0]] and len(rep.skipped) == 1
+          and 'other columns' in rep.skipped[0][1] and names[2] in rep.skipped[0][1],
+          (sp.dataset_names, rep.skipped))
+    # scripts: the file is read with the stored columns under a fresh name, noted
+    sp, _st, d2, rep = jio.spec_from_jpar(text, lib.path, classes=CLASSES, data=host, host_columns=hc)
+    n1 = sp.dataset_names[1] if len(sp.dataset_names) == 2 else None
+    check('F3 read_unmatched=True: read from disk on the stored columns, noted',
+          n1 is not None and n1 not in host and np.array_equal(
+              d2[n1][names[1]]['yerr'], jdio.read_data_file(paths[1], dflt)[0][names[1]]['yerr'])
+          and any('other columns' in n for n in rep.notes), (sp.dataset_names, rep.notes))
+    # a second copy of the file on the stored columns is the one bound
+    host2 = dict(host)
+    host2['2<>%s' % paths[1]] = jdio.read_data_file(paths[1], dflt)[0]
+    hc2 = dict(hc)
+    hc2['2<>%s' % paths[1]] = dict(dflt)
+    sp, _st, _d, rep = jio.spec_from_jpar(text, lib.path, classes=CLASSES, data=host2, host_columns=hc2,
+                                          read_unmatched=False)
+    check('F3 the loaded copy on the stored columns is bound',
+          sp.dataset_names == ['0<>%s' % paths[0], '2<>%s' % paths[1]] and not rep.skipped,
+          (sp.dataset_names, rep.skipped))
+    # no host_columns: bound as before (scripts that pass only data)
+    sp, _st, _d, rep = jio.spec_from_jpar(text, lib.path, classes=CLASSES, data=host, read_unmatched=False)
+    check('F3 without host_columns the host key is bound as before',
+          sp.dataset_names == list(host), sp.dataset_names)
+    # live passes them through
+    jf2, rep2 = lib.live(eid, data=host, classes=CLASSES, host_columns=hc)
+    check('F3 live(host_columns=): the reopened fit uses the stored columns and reproduces',
+          jf2 is not None and jf2.result is not None
+          and np.array_equal(np.asarray(jf2.objectives[1]['yerr']),
+                             np.asarray(jf.objectives[1]['yerr'])),
+          None if jf2 is None else rep2.notes)
+
+
 def main():
     app = QApplication.instance() or QApplication([])
     for t in (test_io3_reader_matches_dialog, test_io3b_columns_and_mask, test_io3c_hash,
@@ -3801,7 +3894,8 @@ def main():
               test_st1c_relocate_and_names, test_c1_compare_from_snapshots, test_c2_table,
               test_d1_history, test_d1b_same_file_twice, test_c3_fix_round1,
               test_v1_values_only, test_v2_with_settings, test_v3_individual,
-              test_v4_edge_cases, test_v5_fix_round1, test_f1_cov_moved_comparable):
+              test_v4_edge_cases, test_v5_fix_round1, test_f1_cov_moved_comparable,
+              test_f2_add_unrefitted_reopen, test_f3_host_columns):
         t()
     return finish()
 

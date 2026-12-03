@@ -365,6 +365,7 @@ def main():
 
     section_io5(xmodfit)
     section_g1(xmodfit)
+    section_g2(xmodfit)
     return finish()
 
 
@@ -1044,6 +1045,241 @@ def section_g1(xmodfit):
               dir_prompts and dir_prompts[-1] == libdir and w2.fitLibrary is not None, dir_prompts)
     finally:
         xmodfit.QMessageBox, xmodfit.QFileDialog, _QtW.QInputDialog = saved
+
+
+class _Any:
+    """A stand-in widget: every attribute is another stand-in, and calling one returns
+    a stand-in."""
+    def __getattr__(self, name):
+        return _Any()
+
+    def __call__(self, *a, **k):
+        return _Any()
+
+
+def section_g2(xmodfit):
+    """G2 (WS3 final review): a GUI fit on a non-default error column reopened in a
+    FRESH window (C1), MCMC on the reopened fit autosaved (I2), Store of an unrefitted
+    reopened fit (M5), lineage only while the datasets match (I4), and loadJointFit
+    applying #Columns= to the files it loads (C1)."""
+    import shutil
+    import joint_fit_stats as jfst
+    calls = {'warning': [], 'information': [], 'question': []}
+
+    class _SB:
+        Ok, Yes, No, Cancel = 0x400, 0x4000, 0x10000, 0x400000
+
+    class _MB(_SB):
+        StandardButton = _SB
+        warning = staticmethod(lambda *a, **k: calls['warning'].append(a) or 0)
+        information = staticmethod(lambda *a, **k: calls['information'].append(a) or 0)
+        question = staticmethod(lambda *a, **k: calls['question'].append(a) or _SB.Yes)
+
+    class _FD:
+        @staticmethod
+        def getOpenFileName(*a, **k):
+            FILE_PROMPTS.append(a[1] if len(a) > 1 else '')
+            return '', ''
+
+        @staticmethod
+        def getExistingDirectory(*a, **k):
+            return ''
+
+    class _Settings:
+        store = {}
+
+        def value(self, k, default=None):
+            return self.store.get(k, default)
+
+        def setValue(self, k, v):
+            self.store[k] = v
+
+    shown = []
+
+    def window():
+        w = xmodfit.XModFit()
+        w._librarySettings = lambda: _Settings()
+        w._showLibraryText = lambda title, text, **k: shown.append((title, text)) or text
+        return w
+
+    def reset():
+        for v in calls.values():
+            del v[:]
+        del FILE_PROMPTS[:]
+        del shown[:]
+
+    def joint_of(w, paths, err_col=None):
+        """Load ``paths`` (two files: no Data dialog), the second on error column
+        ``err_col`` (a column index), XLayers, shared qoff; returns their keys."""
+        w.addData(fnames=paths)
+        names = [w.dataListWidget.item(i).text() for i in range(w.dataListWidget.count())]
+        names = names[-len(paths):]
+        w.categoryListWidget.setCurrentItem(w.categoryListWidget.findItems("XRR", Qt.MatchExactly)[0])
+        w.funcListWidget.setCurrentItem(w.funcListWidget.findItems("XLayers", Qt.MatchExactly)[0])
+        w.dataListWidget.clearSelection()
+        for i in range(w.dataListWidget.count()):
+            w.dataListWidget.item(i).setSelected(w.dataListWidget.item(i).text() in names)
+        if err_col is not None:
+            cur = list(w.plotColIndex[names[1]].keys())[0]
+            w.plotColIndex[names[1]][cur] = list(w.plotColIndex[names[1]][cur])
+            w.plotColIndex[names[1]][cur][2] = err_col + 1     # the combo starts with None
+            cols = [str(c) for c in w.dlg_data[names[1]]['data'].columns]
+            w.data[names[1]][cur]['yerr'] = np.asarray(
+                w.dlg_data[names[1]]['data'][cols[err_col]], float).copy()
+        w.jointFitPanel.add_selected_datasets()
+        spec = w.jointFitPanel.spec
+        for e in spec.datasets:
+            e.model.params['qoff'].set(vary=1)
+        spec.set_shared('qoff')
+        w.fitIterationLineEdit.setText("20")
+        w.jointFitEnabled = True
+        return names
+
+    saved = xmodfit.QMessageBox, xmodfit.QFileDialog
+    xmodfit.QMessageBox, xmodfit.QFileDialog = _MB, _FD
+    try:
+        tmp = os.path.join(os.environ.get("TEMP", ROOT), "jf_g2")
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        q = np.linspace(0.02, 0.30, 40)
+        pa, pb = os.path.join(tmp, "g2_a.txt"), os.path.join(tmp, "g2_b.txt")
+        pc, pd = os.path.join(tmp, "g2_c.txt"), os.path.join(tmp, "g2_d.txt")
+        for p, amp in ((pa, 1.0), (pb, 2.0), (pc, 1.5), (pd, 2.5)):
+            np.savetxt(p, np.c_[q, amp * np.exp(-((q - 0.1) ** 2) / 0.002) + 0.01,
+                                np.full_like(q, 0.02), np.linspace(0.01, 0.05, q.size)],
+                       header="q R dR dR2")
+        libdir = os.path.join(tmp, 'g2.jfits')
+        w = window()
+        names = joint_of(w, [pa, pb], err_col=3)
+        cols = [str(c) for c in w.dlg_data[names[1]]['data'].columns]
+        dr2 = np.asarray(w.dlg_data[names[1]]['data'][cols[3]], float)
+        w.openFitLibrary(path=libdir)
+        w.run_joint_fit()
+        lib = w.fitLibrary
+        eid = lib.list(kind='autosaved')[-1].id
+        check('G2 stored on the dR2 column', lib.get(eid).datasets[1].columns['yerr'] == cols[3])
+
+        # ---- C1: a fresh window, nothing loaded
+        w4 = window()
+        w4.openFitLibrary(path=libdir)
+        reset()
+        w4.reopenLibraryFit(eid)
+        jf = w4.jointFit
+        keys = [w4.dataListWidget.item(i).text() for i in range(w4.dataListWidget.count())]
+        check('G2 C1 fresh window: both files loaded, no prompt',
+              len(keys) == 2 and not FILE_PROMPTS, (keys, FILE_PROMPTS))
+        check('G2 C1 fresh window: the reopened fit runs on the stored error column',
+              jf is not None and np.array_equal(np.asarray(jf.objectives[1]['yerr']), dr2))
+        check('G2 C1 fresh window: the result is restored (reproduction passes)',
+              jf is not None and jf.result is not None
+              and getattr(jf.result, '_from_library', None) == eid,
+              shown[-1][1] if shown else None)
+        kb = next((k for k in keys if k.endswith('g2_b.txt')), None)
+        check('G2 C1 the Data list agrees: plotted columns and data are the stored ones',
+              kb is not None and w4._joint_columns_of(kb) == lib.get(eid).datasets[1].columns
+              and np.array_equal(next(iter(w4.data[kb].values()))['yerr'], dr2),
+              None if kb is None else w4._joint_columns_of(kb))
+
+        # ---- M5: Store of the unrefitted reopened fit
+        w4lib = w4.fitLibrary
+        n_before = len(w4lib.list())
+        reset()
+        w4.storeJointFit(name='dup', notes='')
+        check('G2 M5 Store of an unrefitted reopened fit: "already stored as", no duplicate',
+              len(w4lib.list()) == n_before and calls['information']
+              and 'already stored as' in str(calls['information'][-1][2])
+              and eid in str(calls['information'][-1][2]), calls['information'])
+
+        # ---- I2: MCMC on the reopened fit is autosaved, parent = the entry
+        w4.emceeConfIntervalWidget = _Any()
+        w4.perform_post_sampling_tasks = lambda: None     # the MCMC window's parts:
+        w4.fitErrorCallback = lambda *a, **k: None         # not under test here
+        n_auto = len(w4lib.list(kind='autosaved'))
+        try:
+            w4.run_joint_emcee(emcee_walkers=8, emcee_steps=3, emcee_cores=1)
+            raised = None
+        except Exception as ex:                 # noqa: BLE001 -- reported by the check
+            raised = repr(ex)
+        auto = w4lib.list(kind='autosaved')
+        check('G2 I2 MCMC on the reopened fit is autosaved with the entry as parent',
+              raised is None and len(auto) == n_auto + 1
+              and w4lib.get(auto[-1].id).parent == eid,
+              (raised, len(auto), n_auto, [w4lib.get(s.id).parent for s in auto]))
+
+        # ---- C1 cont.: a refit of the reopened fit is comparable with its parent
+        w4.run_joint_fit()
+        new = w4lib.list(kind='autosaved')[-1].id
+        msg = jfst._first_difference(w4lib.get(eid).key, w4lib.get(new).key)
+        check('G2 C1 the refit is comparable with its parent', msg is None
+              and eid in w4lib.compatible_with(new) and w4lib.get(new).parent == eid, msg)
+
+        # ---- I4: the panel rebuilt with other datasets: no parent
+        sp4 = w4.jointFitPanel.spec
+        for n in list(sp4.dataset_names):
+            sp4.remove_dataset(n)
+        joint_of(w4, [pc, pd])
+        check('G2 I4 the panel now holds other datasets',
+              len(sp4.dataset_names) == 2
+              and all(n.endswith(('g2_c.txt', 'g2_d.txt')) for n in sp4.dataset_names),
+              sp4.dataset_names)
+        w4.run_joint_fit()
+        last = w4lib.list(kind='autosaved')[-1].id
+        check('G2 I4 an unrelated fit after a reopen has no parent',
+              w4lib.get(last).parent is None and w4._library_parent is None
+              and getattr(w4.jointFit, 'library_parent', 1) is None
+              and getattr(w4.jointFitPanel.spec, 'library_parent', None) is None,
+              (w4lib.get(last).parent, w4._library_parent))
+
+        # ---- C1 for loadJointFit: #Columns= applied to the files it loads
+        pj = os.path.join(tmp, 'g2.jpar')
+        w4lib.export(eid, pj, with_results=False)      # a .jpar naming the dR2 column
+        w5 = window()
+        reset()
+        w5.loadJointFit(fname=pj)
+        k5 = [w5.dataListWidget.item(i).text() for i in range(w5.dataListWidget.count())]
+        kb5 = next((k for k in k5 if k.endswith('g2_b.txt')), None)
+        jf5 = getattr(w5, 'jointFit', None)
+        check('G2 C1 loadJointFit in a fresh window: the dataset is read on #Columns=',
+              kb5 is not None and w5._joint_columns_of(kb5)['yerr'] == cols[3]
+              and np.array_equal(next(iter(w5.data[kb5].values()))['yerr'], dr2)
+              and jf5 is not None
+              and np.array_equal(np.asarray(jf5.objectives[1]['yerr']), dr2),
+              None if kb5 is None else w5._joint_columns_of(kb5))
+        # the file already loaded on the default columns: skipped with the reason
+        w6 = window()
+        w6.addData(fnames=[pa, pb])
+        reset()
+        w6.loadJointFit(fname=pj)
+        txt = '\n'.join(str(a[2]) for a in calls['information'])
+        check('G2 C1 loadJointFit: a loaded dataset on other columns is not bound, said why',
+              len(w6.jointFitPanel.spec.datasets) == 1 and 'other columns' in txt
+              and 'g2_b.txt' in txt, (w6.jointFitPanel.spec.dataset_names, txt))
+        # a reopen with the file loaded on the default columns: a second copy on the
+        # stored columns joins the Data list and is the one bound
+        w7 = window()
+        w7.addData(fnames=[pa, pb])
+        w7.openFitLibrary(path=libdir)
+        reset()
+        _dd = xmodfit.Data_Dialog
+
+        class _DD(_dd):             # one file: the Data dialog, accepted as it opens
+            def exec_(self):
+                self.accept()
+                return 1
+        xmodfit.Data_Dialog = _DD
+        try:
+            w7.reopenLibraryFit(eid)
+        finally:
+            xmodfit.Data_Dialog = _dd
+        jf7 = w7.jointFit
+        sn = w7.jointFitPanel.spec.dataset_names
+        check('G2 C1 reopen with the file on other columns: a copy on the stored columns '
+              'is loaded and bound, the result restored',
+              jf7 is not None and jf7.result is not None and w7.dataListWidget.count() == 3
+              and len(sn) == 2 and w7._joint_columns_of(sn[1])['yerr'] == cols[3],
+              (sn, shown[-1][1] if shown else None))
+    finally:
+        xmodfit.QMessageBox, xmodfit.QFileDialog = saved
 
 
 if __name__ == "__main__":

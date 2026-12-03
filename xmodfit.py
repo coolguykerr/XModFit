@@ -7481,7 +7481,7 @@ class XModFit(QWidget, FitLibraryGuiMixin):
             return
         # WS3: autosave into the open fit library, with the entry it was reopened from
         _jf.library = self.fitLibrary
-        _jf.library_parent = getattr(self, '_library_parent', None)
+        _jf.library_parent = self._current_library_parent()
         _jf.library_sources = (self._library_sources(_jf)
                                if self.fitLibrary is not None else None)
         self.fit = _jf                      # fresh JointFit
@@ -7760,8 +7760,11 @@ class XModFit(QWidget, FitLibraryGuiMixin):
         base = os.path.dirname(os.path.abspath(fname))
         paths = [os.path.normpath(os.path.join(base, b['path']))
                  for b in parsed['blocks'] if not b.get('embedded')]
+        cols_of = {os.path.normcase(os.path.normpath(os.path.join(base, b['path']))):
+                   b.get('columns') for b in parsed['blocks'] if not b.get('embedded')}
         unloaded = [p for p in paths if self._loaded_key_for_path(p) is None]
         moved, not_found, loaded_from_disk, declined = {}, [], [], False
+        col_notes = []
         if unloaded:
             ans = QMessageBox.question(
                 self, 'Joint fit',
@@ -7781,8 +7784,11 @@ class XModFit(QWidget, FitLibraryGuiMixin):
                     else:
                         not_found.append(p)
                 if to_load:
-                    try:
-                        self.addData(fnames=to_load)
+                    orig = {v: k for k, v in moved.items()}
+                    try:        # each file read on its block's #Columns= (WS3 C1)
+                        _keys, col_notes = self._load_with_columns(
+                            [(q, cols_of.get(os.path.normcase(orig.get(q, q))))
+                             for q in to_load])
                     except Exception:
                         traceback.print_exc()
                     loaded_from_disk = [q for q in to_load
@@ -7803,7 +7809,9 @@ class XModFit(QWidget, FitLibraryGuiMixin):
         try:
             # only datasets in the Data list join the fit: nothing else is read or built
             spec, settings, _data, report = jio.spec_from_jpar(
-                text, base, data=self.data, resolve=_resolve, read_unmatched=False)
+                text, base, data=self.data, resolve=_resolve, read_unmatched=False,
+                host_columns=self._host_columns())
+            report.notes[:0] = col_notes
         except Exception:
             QMessageBox.warning(self, 'Joint fit', 'Could not load joint fit:\n'
                                 + traceback.format_exc())
@@ -7821,7 +7829,7 @@ class XModFit(QWidget, FitLibraryGuiMixin):
                 refused = jf is None        # already shown by _compile_joint_guarded
         except Exception:
             traceback.print_exc()
-        self._library_parent = None         # a .jpar is not a library entry (lineage)
+        self._clear_library_parent()        # a .jpar is not a library entry (lineage)
         self._install_loaded_joint(spec, jf, report)
         msg = 'Loaded joint fit from\n%s\n\n%d dataset(s) associated.' % (
             fname, len(spec.datasets))
