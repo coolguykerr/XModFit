@@ -261,7 +261,7 @@ intended behaviour, so it needs no change -- only the code below it.
 The phase-0 fix the stage-2 plan calls for was never applied, so every bake-off harness
 carries a `hi = lo + 1e-9` workaround. *Fix:* allow the degenerate bound; delete the hack.
 
-**A1.15 The NGL viewer only understands the old top-referenced `protins`.** [wrong-result]
+**A1.15 The NGL viewer only understands the old top-referenced `protins`.** [wrong-result] **DONE 2026-12-04 (spec 32).**
 Logged 2026-10-26. The user has confirmed this is expected: the viewer was written
 before XPR was integrated and hasn't been revisited since.
 The page places the protein's top slice centre at `-sum(d[:-1]) + protins`
@@ -283,6 +283,13 @@ refuted 2026-12-04). Close it with audit claim 07 #5, run on an `_XPR` model
 (`zprot[0]`/`sim_ref` against the page's placement). Stub `.par` files
 (`stub_func_from_par`) carry no convention tag, so the standalone entry point needs a flag
 or must assume old-convention input.
+*Done:* `NGLViewerDialog.fit_values(func)` (used by `scene_cfg_from_func` and `_snapshot`)
+sends `protins_top()` whenever the model has one, keeping the fitted value as
+`protins_fit`; the status bar labels both. `stub_func_from_par` reads `#Function:NAME` /
+`#Function: NAME` and gives an `XLayersPDB_XPR` stub a `protins_top` on
+`pdb_geometry.com_extent`; with no header it assumes top-referenced and says so.
+Reference points measured 2026-12-04 by `handoff/32-measure-viewer-top.py` (cmcars, `1ubq`, `fslice` 0.5): with `protins_top` sent, the drawn top sits +0.17 A (pose 0,0) and -0.09 A (pose 37,112) from XPR's own EDP top, inside XPR's 0.5 A z-step; no page change. Regression: `validate_viewer_values.py`
+V1-V4.
 
 **A1.16 `validate_gid2d.py` hard-codes an off-machine raw map.** [hygiene]
 Found by the WS0 baseline 2026-11-04. `RAW` (`validate_gid2d.py:25`) is

@@ -164,7 +164,10 @@ preserved. Joint engine details: `handoff/01-*`.
    **Except for `_XPR`, where attribute presence is not enough:** its `protins` is
    centroid-referenced, but the page treats every `protins` as top-referenced, so XPR fits
    are drawn about `maxh(theta, phi)` too deep (14-31 A). Orientation is correct. See
-   fix-list A1.15.
+   fix-list A1.15. **Fixed 2026-12-04 (spec 32):** `fit_values(func)` sends
+   `protins_top()` for any model with one, the status bar shows both values
+   (`protins=<fit> A (centroid) -> top=<sent> A`), and the standalone `.par` path reads
+   `#Function:` to tell; measured 2026-12-04 by `handoff/32-measure-viewer-top.py` (cmcars, `1ubq`, `fslice` 0.5): with `protins_top` sent, the drawn top sits +0.17 A (pose 0,0) and -0.09 A (pose 37,112) from XPR's own EDP top, inside XPR's 0.5 A z-step. `validate_viewer_values.py` V1-V4.
 6. Standalone, no fitting stack:
    `python Tools/StructureViewer/NGLViewerDialog.py fitparam.par structure.pdb Tools/StructureViewer/ngl.js`
    — `stub_func_from_par` (`:533-560`) parses `theta`/`phi`/`protins`/`fslice` and
@@ -278,12 +281,12 @@ Each hook below was verified against the current code.
 | 2 | The 400 ms poll keeps up with a running fit without stalling the GUI | `NGLViewerDialog.py:268` design | Start a least-squares fit with the viewer open; watch for UI lag and confirm the pose animates |
 | 3 | The `disablePicking` + `pickingGroup.visible=false` workaround still works in bundled NGL 2.4.0 | comment `viewer_template.html:127-137` | Hover the protein through a slab; the tooltip and `#hoverdbg` must name a residue, not the mesh |
 | 4 | Camera persistence across a PDB/dataset switch actually works (async `runJavaScript` callback may lag the reload) | `:483-495` | Orient the view, switch the loaded PDB, confirm the camera does not reset |
-| 5 | The baked JS geometry matches `ED_profrot`/`calcProfComb` numerically, not just structurally | template comment + this doc's read of both | Print `zprot[0]` from Python and compare with the JS `-sum(d[:-1])+protins` placement for the same theta/phi/protins |
+| 5 | The baked JS geometry matches `ED_profrot`/`calcProfComb` numerically, not just structurally | template comment + this doc's read of both | Print `zprot[0]` from Python and compare with the JS `-sum(d[:-1])+protins` placement for the same theta/phi/protins. **CONFIRMED 2026-12-04 for the top placement** (spec 32): the page's formula is `XLayersPDB`'s; measured 2026-12-04 by `handoff/32-measure-viewer-top.py` (cmcars, `1ubq`, `fslice` 0.5): with `protins_top` sent, the drawn top sits +0.17 A (pose 0,0) and -0.09 A (pose 37,112) from XPR's own EDP top, inside XPR's 0.5 A z-step |
 | 6 | Under a joint fit, switching the current objective reloads the viewer to that dataset's model | `Joint_Fit_Routines.py:1067-1073` docstring | Open the viewer during a joint fit, call `set_current` from the GUI/console, confirm reload |
 | 7 | `AA_ShareOpenGLContexts` is genuinely required (the tool "fails to open" without it) | `requirements_xmodfit_viewer.txt:168-172` | Comment out `xmodfit.py:7716` and reopen the tool |
 | 8 | The absolute density ramp's control points are the right physical anchors (tails 0.23, water 0.334, headgroups 0.42-0.50, Si/oxide 0.66-0.70, Au 4.42) | comment `NGLViewerDialog.py:127-163` | Spot-check against tabulated electron densities |
 | 9 | The non-`XLayersPDB` variants (`_G`, `_H`, `_box`, `_dev_smooth`, `_XPR`) render sensibly, not just import-compatibly | this doc only checked attribute presence | Open each with the same PDB and compare the slab stack against its EDP plot. **`_XPR` is already known to fail on insertion depth (fix-list A1.15)**; re-test it after that fix |
-| 12 | After A1.15, an `_XPR` model's displayed insertion equals its `protins_top()` | fix-list A1.15 | For one pose, compare the page's top placement with `xb.sim_ref`'s `protins_top` and with `func.protins_top()`; the residual should be sub-`fslice` |
+| 12 | After A1.15, an `_XPR` model's displayed insertion equals its `protins_top()` | fix-list A1.15 | For one pose, compare the page's top placement with `xb.sim_ref`'s `protins_top` and with `func.protins_top()`; the residual should be sub-`fslice`. **CONFIRMED 2026-12-04:** measured 2026-12-04 by `handoff/32-measure-viewer-top.py` (cmcars, `1ubq`, `fslice` 0.5): with `protins_top` sent, the drawn top sits +0.17 A (pose 0,0) and -0.09 A (pose 37,112) from XPR's own EDP top, inside XPR's 0.5 A z-step; the sent value equals `func.protins_top()` and Julia's `protins_top` to 4 d.p. |
 | 10 | `stub_func_from_par` still parses current `.par` output | `:533-560` | Save a `.par` from a current XLayersPDB fit and run the standalone entry point |
 | 11 | PySide6 fallback path works at all | `:61-65` | Import the module in a PySide6-only env |
 

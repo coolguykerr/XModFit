@@ -214,6 +214,49 @@ def _layer_payload(func):
     colors = {i: _density_color(rho[i]) for i in range(1, n)}
     return names, d, rho, colors
 
+def fit_values(func):
+    """The pose the page is given, or None if theta/phi/protins are not all set.
+
+    ``{'theta', 'phi', 'protins', 'protins_fit', 'convention', 'assumed'}``. The page
+    (like every numba XLayersPDB*) places the protein by its TOP. XLayersPDB_XPR's
+    ``protins`` places the MASS CENTROID since the 2026-09-08 revision, so for any
+    model with a callable ``protins_top`` the page gets ``protins_top()`` and the
+    fitted value is kept as ``protins_fit`` (convention ``'centroid'``; spec 32 §3,
+    fix-list A1.15). ``assumed`` is True for a ``.par`` stub that named no function.
+
+    Values are read from the scalar ATTRIBUTES first (``ED_profrot`` places the
+    protein from those), falling back to the lmfit parameter.
+    """
+    def val(name):
+        try:
+            return float(getattr(func, name))
+        except Exception:
+            try:
+                return float(func.params[name].value)
+            except Exception:
+                return None
+    th, ph, pi = val("theta"), val("phi"), val("protins")
+    if None in (th, ph, pi):
+        return None
+    top = getattr(func, "protins_top", None)
+    if callable(top):
+        sent, conv = float(top(protins=pi, theta=th, phi=ph)), "centroid"
+    else:
+        sent, conv = pi, "top"
+    assumed = getattr(func, "funcname", "") is None
+    return {"theta": th, "phi": ph, "protins": sent, "protins_fit": pi,
+            "convention": conv, "assumed": assumed}
+
+
+def status_text(fv):
+    """Status-bar line for :func:`fit_values` output, naming the convention."""
+    head = f"theta={fv['theta']:.2f}  phi={fv['phi']:.2f}  "
+    if fv["convention"] == "centroid":
+        return head + f"protins={fv['protins_fit']:.2f} A (centroid) -> top={fv['protins']:.2f} A   (live)"
+    tail = "   (protins convention unknown, assumed top-referenced)" if fv.get("assumed") else "   (live)"
+    return head + f"protins={fv['protins']:.2f} A" + tail
+
+
 def scene_cfg_from_func(func):
     """Read a live XLayersPDB (or stub) into the CFG payload the page expects."""
     fname = getattr(func, "fname", None)
@@ -223,9 +266,13 @@ def scene_cfg_from_func(func):
     # The atoms the model reads (crystallographic waters of a protein dropped, spec
     # 32), so the page computes the protein's top from the same atoms as the fit.
     pdb = _functions_module("pdb_cache").pdb_text(fname)[0]
-    return dict(pdb=pdb, fit=dict(theta=float(func.theta), phi=float(func.phi),
-                protins=float(func.protins), fslice=float(getattr(func, "fslice", 0.5)),
-                names=names, d=d, rho=rho, colors=colors))
+    fv = fit_values(func)
+    if fv is None:
+        raise ValueError("The fit has no theta/phi/protins values yet.")
+    return dict(pdb=pdb, fit=dict(theta=fv["theta"], phi=fv["phi"],
+                protins=fv["protins"], fslice=float(getattr(func, "fslice", 0.5)),
+                names=names, d=d, rho=rho, colors=colors),
+                values=fv)
 
 def build_html(cfg, ngl_js_path):
     with open(ngl_js_path, encoding="utf-8", errors="replace") as fh:
@@ -455,8 +502,7 @@ class NGLViewerDialog(QDialog):
             fh.write(html)
         self._tmp = path
         self.view.load(QUrl.fromLocalFile(path))
-        m = cfg["fit"]
-        self.status.setText(f"theta={m['theta']:.2f}  phi={m['phi']:.2f}  protins={m['protins']:.2f} A   (live)")
+        self.status.setText(status_text(cfg["values"]))
 
     def _on_loaded(self, ok):
         # Ignore loadFinished from the placeholder page: only a real scene load
@@ -470,20 +516,10 @@ class NGLViewerDialog(QDialog):
     # -- read current orientation/layers from the model (params first) --
     def _snapshot(self):
         f = self.func
-        def val(pname, attr):
-            # ED_profrot uses the scalar ATTRIBUTES (self.theta/phi/protins) to
-            # place the protein, so read those first for consistency with the
-            # rendered geometry; fall back to the lmfit param if absent.
-            try:
-                return float(getattr(f, attr))
-            except Exception:
-                try:
-                    return float(f.params[pname].value)
-                except Exception:
-                    return None
-        th, ph, pi = val("theta", "theta"), val("phi", "phi"), val("protins", "protins")
-        if None in (th, ph, pi):
+        fv = fit_values(f)   # attribute-first lookup; XPR sent top-referenced
+        if fv is None:
             return None
+        th, ph, pi = fv["theta"], fv["phi"], fv["protins"]
         fslice = float(getattr(f, "fslice", 0.5))
         fname = getattr(f, "fname", None)
         names = d = rho = colors = None
@@ -495,7 +531,8 @@ class NGLViewerDialog(QDialog):
             names = d = rho = colors = None
         return {"theta": round(th, 6), "phi": round(ph, 6), "protins": round(pi, 6),
                 "fslice": round(fslice, 6), "fname": fname,
-                "names": names, "d": d, "rho": rho, "colors": colors}
+                "names": names, "d": d, "rho": rho, "colors": colors,
+                "values": fv}
 
     # -- push changes into the running page (no reload) --
     def _cache_orientation(self):
@@ -542,7 +579,7 @@ class NGLViewerDialog(QDialog):
             layers = "null"
         self.view.page().runJavaScript(
             f"if(window.setFit)setFit({snap['theta']},{snap['phi']},{snap['protins']},{layers});")
-        self.status.setText(f"theta={snap['theta']:.2f}  phi={snap['phi']:.2f}  protins={snap['protins']:.2f} A   (live)")
+        self.status.setText(status_text(snap["values"]))
 
 def open_viewer(func, ngl_js_path=None, parent=None):
     dlg = NGLViewerDialog(parent=parent, func=func, ngl_js_path=ngl_js_path)
@@ -550,8 +587,14 @@ def open_viewer(func, ngl_js_path=None, parent=None):
 
 def stub_func_from_par(par_path, pdb_path):
     single, names, d, rho, fslice = {}, {}, {}, {}, 0.5
+    funcname = None
     for raw in open(par_path):
         ln = raw.rstrip("\r\n")
+        # '#Function:NAME' and '#Function: NAME' are both written by xmodfit.py
+        m = re.match(r"#Function:\s*(\S+)", ln)
+        if m:
+            funcname = m.group(1)
+            continue
         if not ln or ln.startswith("#"):
             continue
         p = ln.split("\t")
@@ -575,6 +618,16 @@ def stub_func_from_par(par_path, pdb_path):
     s.__rho__ = {"Model": [rho[i] for i in range(n)]}
     s.__mpar__ = {"Model": {"Layers": [names[i] for i in range(n)]}}
     s.update_parameters = lambda: None
+    s.funcname = funcname          # None: the .par named no function (assumed 'top')
+    if funcname == "XLayersPDB_XPR":
+        # centroid-referenced protins: give the stub XPR's own conversion
+        pg = _functions_module("pdb_geometry")
+        def protins_top(protins=None, theta=None, phi=None, _s=s):
+            th = _s.theta if theta is None else float(theta)
+            ph = _s.phi if phi is None else float(phi)
+            pi = _s.protins if protins is None else float(protins)
+            return pi + pg.com_extent(_s.fname, th, ph)[0]
+        s.protins_top = protins_top
     return s
 
 if __name__ == "__main__":
