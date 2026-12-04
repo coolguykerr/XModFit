@@ -48,13 +48,18 @@ MCMC backend files into upstream's history permanently.
 | `validate_gid2d_gui.py` | 365 | new-untracked | 2D Map tab wiring, exact q ticks, wrong-file diagnosis, Tools packer |
 | `validate_gixos.py` | 249 | new (2026-11-18) | GIXOS model: GUI listing, horizon zeros, pickle, single/masked/joint/joint+cov parameter recovery (doc 22) |
 | `validate_xpr.py` | 382 | new-untracked | XPR Julia backend: 3 reference logL, coverage, unit cube, analytic Jacobian |
-| `requirements.txt` | 102 pkgs | upstream, **unmodified** | Oct-2024 pinned snapshot (has `h5py`) |
+| `requirements.txt` | 102 pkgs | upstream, **modified 2026-12-04 (one line)** | Oct-2024 pinned snapshot (has `h5py`); `xraydb` 4.5.4 -> 4.4.7, see §6.3 |
 | `requirements_latest.txt` | 102 pkgs | upstream, **unmodified** | same package set, unpinned |
 | `requirements_01062026_old.txt` | 164 pkgs | new-untracked | conda `pip freeze` incl. `file:///` local pins; superset of the rest |
 | `requirements_working_Mar2026.txt` | 156 pkgs | new-untracked | 01062026 minus conda pins, plus `sympy`/`mpmath` |
 | `requirements_07022026.txt` | 154 pkgs | new-untracked | Mar2026 minus `sympy`/`mpmath` |
 | `requirements_xmodfit_viewer.txt` | 155 pkgs | new-untracked | 07022026 **plus `PyQtWebEngine`** (the NGL viewer) |
 | `requirements_xpr.txt` | 6 pkgs | new-untracked | additive: `juliacall`==0.9.28 + its transitive deps, heavily commented |
+| `requirements_fork.txt`, `requirements_viewer.txt` | 1 pkg each | new (2026-12-04) | additive: `greenlet` pin; optional `PyQtWebEngine` (§6.3) |
+
+*Superseded 2026-12-04 (spec 32):* the four snapshots `requirements_01062026_old.txt`,
+`requirements_working_Mar2026.txt`, `requirements_07022026.txt` and
+`requirements_xmodfit_viewer.txt` in the table above are deleted; §6.3 has the layout now in use.
 | `.idea/XModFit.iml`, `.idea/misc.xml` | — | upstream, **modified** | IDE interpreter path changed to a machine-local absolute path |
 
 There is **no `CLAUDE.md`** in the repo (the orchestrator will write it) and **no
@@ -299,7 +304,8 @@ Which to use for which category:
 - **Everything except the NGL viewer: `cmc-py39`.** It is the environment the headless
   recipe was developed against, and the `xraydb` stub exists precisely for it.
 - **`Tools/StructureViewer/` (NGL) needs `cmcars`** — it is the only environment with
-  `PyQtWebEngine`, and `requirements_xmodfit_viewer.txt` is its snapshot.
+  `PyQtWebEngine` (`requirements_viewer.txt` since 2026-12-04; the snapshot it came from,
+  `requirements_xmodfit_viewer.txt`, is deleted).
 - **XPR/Julia works in both** (both have `juliacall` 0.9.28) but `cmcars` carries the SSL
   problem below.
 - **Anything that asserts on a real X-ray number needs `cmcars`** (real `xraydb`); in
@@ -331,6 +337,17 @@ Which to use for which category:
    layer thicknesses without sizing these crashes the interpreter instead of failing a check.
 
 ### 6.3 Requirements snapshots — which is current, and which should survive
+
+> **Done 2026-12-04 (spec 32).** The fold-in recommendation below was carried out: the four
+> snapshots are deleted, and the layout is `requirements.txt` (base) +
+> `requirements_fork.txt` (`greenlet==3.0.3`) + optional `requirements_viewer.txt`
+> (`PyQtWebEngine==5.15.6`) and `requirements_xpr.txt`, documented in `SETUP.md`. Building a
+> fresh env from it found that upstream's `requirements.txt` had never been installable:
+> `xraydb==4.5.4` requires `SQLAlchemy>=2.0.1` and the file pins `SQLAlchemy==1.4.32`;
+> fixed with the one line `xraydb==4.4.7` (fix-list B12). An unpinned `greenlet` resolves
+> to a source-only release on Python 3.9 / Windows, hence `requirements_fork.txt`. The env
+> ran the GUI model-selection smoke test and three developer harnesses (audit P5.1). The
+> rest of this section is the pre-2026-12-04 analysis.
 
 By content (mtimes disagree with the filenames, so trust the content relations):
 

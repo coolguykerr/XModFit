@@ -198,12 +198,15 @@ fork-bombs.
 Verdicts ride the exit code, so under pytest a failing check reports PASSED. *Fix:* make
 `check()` raise or accumulate a failure count; add one runner for all validators.
 
-**A1.11 `h5py` missing from the three newest requirements snapshots.** [crash]
+**A1.11 `h5py` missing from the three newest requirements snapshots.** [crash] **DONE 2026-12-04 (spec 32).**
 Absent from `requirements_07022026.txt`, `requirements_working_Mar2026.txt` and
 `requirements_xmodfit_viewer.txt`; present only in upstream's two and
 `requirements_01062026_old.txt`. An environment built from the "current" snapshot yields an
 XModFit that cannot save an MCMC run. *Fix:* add it; collapse the five superseded snapshots
 to one current file plus the two optional extras (viewer, xpr).
+*Done:* the four snapshots are deleted; `requirements.txt` (with `h5py`) is the one base,
+plus `requirements_fork.txt` (greenlet) and the optional `requirements_viewer.txt` /
+`requirements_xpr.txt`; tested in a fresh env, see `SETUP.md` and audit P5.1.
 
 **A1.13 `pdb_cache.pdbread` has no water or heteroatom filter.** [wrong-result] **DONE 2026-12-04 (spec 32).**
 It iterates every atom `Bio.PDB` returns (`Functions/pdb_cache.py:76`), so a PDB
@@ -677,7 +680,11 @@ the repo carries two MCMC implementations, one dead. `Functions/XFNTR/XFNTR_Plus
 crashed with `KeyError: 'filepaths'` on load (fails identically on clean upstream).
 **Fixed here 2026-11-18** with the one line `self.filepaths = {}` (as in `XFNTR.py`), at
 the user's request alongside the identical GIXOS fix (doc 22); still worth offering
-upstream. `xraydb/` contains only `__pycache__` with seven orphan `.pyc` and no
+upstream. **`requirements.txt` cannot be installed** (found 2026-12-04, spec 32):
+it pins `xraydb==4.5.4`, which requires `SQLAlchemy>=2.0.1`, next to `SQLAlchemy==1.4.32`.
+Fixed here with the one line `xraydb==4.4.7`; offer upstream the same line (or
+SQLAlchemy 2, untested). Its unpinned `greenlet` also resolves to a source-only release
+on Python 3.9 / Windows; pinned in the fork's `requirements_fork.txt`. `xraydb/` contains only `__pycache__` with seven orphan `.pyc` and no
 `__init__.py`; `xraydb_bak/` is 10.3 MB, tracked upstream, referenced by nothing.
 
 **B13. A PDB preparation step for the XLayersPDB family.**

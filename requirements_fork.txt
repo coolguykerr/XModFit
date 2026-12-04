@@ -1,0 +1,9 @@
+# Add-on to requirements.txt for a FRESH environment (spec 32, tested 2026-12-04):
+#
+#   pip install -r requirements.txt -r requirements_fork.txt
+#
+# requirements.txt leaves greenlet (pulled in by SQLAlchemy 1.4) unpinned, and pip then
+# picks a release with no Python 3.9 Windows wheel, whose source build needs a C
+# compiler. 3.0.3 is the version in the working development environment and ships a
+# cp39 Windows wheel.
+greenlet==3.0.3

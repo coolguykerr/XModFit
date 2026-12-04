@@ -49,6 +49,9 @@ REGISTRY = {
         'timeout': 1500},
     # validate_fastscan.py Part B needs the Julia/XPR backend (see its header).
     'validate_fastscan.py': {'slow': True, 'interp': 'cmcars'},
+    # Needs the REAL xraydb (spec 32, audit P5.2/P5.4): selects XLayers, XLayersPDB,
+    # XFNTR_Plus and GIXOS in the GUI; also the fresh-env smoke test of SETUP.md.
+    'validate_model_selection.py': {'interp': 'cmcars'},
 
     # --- recovered harnesses (P-3b) ---
     # repro_backend, repro_raw, repro_tab, test_gui_construct: assert via tests.harness

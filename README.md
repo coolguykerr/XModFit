@@ -5,6 +5,8 @@ XModFit
 
 The documentation of the package is under rapid developement and can be found at: https://chemmatcars.github.io/XModFit/
 
+Setting up XModJointFit: see [SETUP.md](SETUP.md).
+
 
 If you are using this package please use the following acknowledgment line in your publication:
 

@@ -1,0 +1,14 @@
+# OPTIONAL add-on to requirements.txt: only for the 3-D structure viewer
+# (Tools > StructureViewer, NGLViewerDialog). XModFit runs without it; the viewer then
+# shows an "install QtWebEngine" message.
+#
+#   pip install -r requirements.txt -r requirements_viewer.txt
+#
+# Supplies PyQt5.QtWebEngineWidgets.QWebEngineView. Verified with PyQt5-Qt5 5.15.2:
+# PyQtWebEngine 5.15.6 resolves its WebEngine Qt runtime to 5.15.2, matching the base Qt
+# (a newer PyQtWebEngine-Qt5, up to 5.15.19, mixes Qt patch levels and can break the
+# "windows" platform plugin). If pip ever resolves a mismatched WebEngine Qt, pin
+# PyQtWebEngine==5.15.2 instead (its wheel carries Qt 5.15.2 WebEngine DLLs directly).
+# xmodfit.py already sets Qt.AA_ShareOpenGLContexts before creating the QApplication,
+# which QtWebEngine requires.
+PyQtWebEngine==5.15.6

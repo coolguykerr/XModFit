@@ -443,7 +443,9 @@ In order of value to joint fits:
   - attribution for `ngl.js` and `julia/XPR/` (A3.15);
   - the **GenX / refnx prior-art check** before Axis 2 is described as novel;
   - reorganise and condense, then push (D4).
-- **Setup instructions: the final step, after the reorganisation and before the push**
+- **Setup instructions** -- **DONE 2026-12-04 (spec 32), ahead of the reorganisation**, because a
+  collaborator now clones the fork: `SETUP.md`, tested in a fresh env (audit P5). Revisit
+  after the reorganisation if the layout changes. Original bullet: *the final step, after the reorganisation and before the push*
   (added 2026-11-18). They are written last because the reorganisation decides the file
   layout, the requirements file and the env the instructions describe. They must cover
   audit `11-audit-plan.md` §7a (P5.1–P5.5):

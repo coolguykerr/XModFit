@@ -29,7 +29,7 @@ family only (see section 4).
 | `Tools/StructureViewer/viewer_template.html` | 215 | new (c5f697d) | the whole viewer page: CSS, panel markup, geometry + event JS |
 | `Tools/StructureViewer/ngl.js` | 88 (1.29 MB, minified) | new (c5f697d) | bundled NGL 2.4.0 (`NGL.Version="2.4.0"`) |
 | `xmodfit.py` | 1 line added | modified | `Qt.AA_ShareOpenGLContexts` at `xmodfit.py:7716` |
-| `requirements_xmodfit_viewer.txt` | 173 | new-untracked | full pinned env + `PyQtWebEngine==5.15.6` and its rationale (lines 156-173) |
+| `requirements_xmodfit_viewer.txt` | 173 | new-untracked | full pinned env + `PyQtWebEngine==5.15.6` and its rationale (lines 156-173). *Superseded 2026-12-04 (spec 32): deleted; the extra and its rationale are now `requirements_viewer.txt`* |
 | `Tools/StructureViewer/__pycache__/` | — | new-untracked | build artefact, should be gitignored |
 
 `scripts/make_browser_viewer.py` — the no-Qt browser generator that the notes and the
@@ -264,7 +264,7 @@ Each hook below was verified against the current code.
   undefined behaviour. Not reachable through the normal GUI (the default mpar has 2).
 - `_viridis` (`NGLViewerDialog.py:119-125`) is dead code — no caller anywhere in the repo.
 - The page `<title>` is still `Tim4 NGL (live)` (`viewer_template.html:27`).
-- `requirements_xmodfit_viewer.txt:161-166` warns that `PyQtWebEngine` must resolve a
+- `requirements_xmodfit_viewer.txt:161-166` (since 2026-12-04 the comment block of `requirements_viewer.txt`) warns that `PyQtWebEngine` must resolve a
   WebEngine Qt matching `PyQt5-Qt5==5.15.2`; a newer `PyQtWebEngine-Qt5` mixes patch
   levels and "can break the windows platform plugin". Pin `PyQtWebEngine==5.15.2` if that
   happens.
@@ -283,7 +283,7 @@ Each hook below was verified against the current code.
 | 4 | Camera persistence across a PDB/dataset switch actually works (async `runJavaScript` callback may lag the reload) | `:483-495` | Orient the view, switch the loaded PDB, confirm the camera does not reset |
 | 5 | The baked JS geometry matches `ED_profrot`/`calcProfComb` numerically, not just structurally | template comment + this doc's read of both | Print `zprot[0]` from Python and compare with the JS `-sum(d[:-1])+protins` placement for the same theta/phi/protins. **CONFIRMED 2026-12-04 for the top placement** (spec 32): the page's formula is `XLayersPDB`'s; measured 2026-12-04 by `handoff/32-measure-viewer-top.py` (cmcars, `1ubq`, `fslice` 0.5): with `protins_top` sent, the drawn top sits +0.17 A (pose 0,0) and -0.09 A (pose 37,112) from XPR's own EDP top, inside XPR's 0.5 A z-step |
 | 6 | Under a joint fit, switching the current objective reloads the viewer to that dataset's model | `Joint_Fit_Routines.py:1067-1073` docstring | Open the viewer during a joint fit, call `set_current` from the GUI/console, confirm reload |
-| 7 | `AA_ShareOpenGLContexts` is genuinely required (the tool "fails to open" without it) | `requirements_xmodfit_viewer.txt:168-172` | Comment out `xmodfit.py:7716` and reopen the tool |
+| 7 | `AA_ShareOpenGLContexts` is genuinely required (the tool "fails to open" without it) | `requirements_xmodfit_viewer.txt:168-172` (deleted 2026-12-04; the note is in `requirements_viewer.txt`) | Comment out `xmodfit.py:7716` and reopen the tool |
 | 8 | The absolute density ramp's control points are the right physical anchors (tails 0.23, water 0.334, headgroups 0.42-0.50, Si/oxide 0.66-0.70, Au 4.42) | comment `NGLViewerDialog.py:127-163` | Spot-check against tabulated electron densities |
 | 9 | The non-`XLayersPDB` variants (`_G`, `_H`, `_box`, `_dev_smooth`, `_XPR`) render sensibly, not just import-compatibly | this doc only checked attribute presence | Open each with the same PDB and compare the slab stack against its EDP plot. **`_XPR` is already known to fail on insertion depth (fix-list A1.15)**; re-test it after that fix |
 | 12 | After A1.15, an `_XPR` model's displayed insertion equals its `protins_top()` | fix-list A1.15 | For one pose, compare the page's top placement with `xb.sim_ref`'s `protins_top` and with `func.protins_top()`; the residual should be sub-`fslice`. **CONFIRMED 2026-12-04:** measured 2026-12-04 by `handoff/32-measure-viewer-top.py` (cmcars, `1ubq`, `fslice` 0.5): with `protins_top` sent, the drawn top sits +0.17 A (pose 0,0) and -0.09 A (pose 37,112) from XPR's own EDP top, inside XPR's 0.5 A z-step; the sent value equals `func.protins_top()` and Julia's `protins_top` to 4 d.p. |
@@ -320,3 +320,5 @@ Each hook below was verified against the current code.
   `PyQtWebEngine` block. Recommendation: **merge** — keep one base requirements file plus
   a tiny `requirements-viewer.txt` containing only the optional extra. Risk: low, but
   check which of the five files the working conda env was actually built from first.
+  **Done 2026-12-04 (spec 32):** the four snapshots are deleted; `requirements.txt` plus
+  `requirements_viewer.txt` is the layout, tested in a fresh env (`SETUP.md`).
