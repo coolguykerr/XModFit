@@ -26,10 +26,67 @@ bespoke kernels) stays in each model file -- only the common PDB scaffolding liv
 here.
 """
 
+import io
+import warnings
 from functools import lru_cache
 
 import numpy as np
 import Bio.PDB
+
+# Residue names treated as water (compared on the stripped name, PDB columns 18-21,
+# so the 4-character MD names fit). Spec 32 §2 / fix-list A1.13.
+WATER_RESNAMES = frozenset({'HOH', 'WAT', 'DOD', 'H2O', 'TIP', 'TIP3', 'TIP4',
+                            'SOL', 'T3P', 'SPC'})
+
+_ATOM_RECORDS = ('ATOM  ', 'HETATM')
+_WATER_DROP_RECORDS = ('ATOM  ', 'HETATM', 'ANISOU', 'SIGATM', 'SIGUIJ')
+
+
+def _resname(line):
+    return line[17:21].strip()
+
+
+def filter_waters(text):
+    """``(kept_text, n_dropped)``: ``text`` with the waters of a protein removed.
+
+    A structure taken straight from the RCSB carries its crystallographic waters,
+    which ``pdbread`` would otherwise count as protein (electrons, radii, mass, hence
+    ``protvol``, coverage and the density profile; for XPR also the mass centroid).
+    The rule (spec 32 §2): when the file has at least one ``ATOM`` record whose
+    residue is not a water -- i.e. it is a protein file -- every ``ATOM``/``HETATM``
+    record of a residue in :data:`WATER_RESNAMES` is dropped, together with that
+    atom's ``ANISOU``/``SIGATM``/``SIGUIJ`` lines. Everything else is kept unchanged:
+    ions, ligands, the ``CAL`` calcium, and the whole of a file with no protein
+    residues (the all-HETATM clusters ``Data/Nd9.pdb`` and ``Data/Pr4.pdb``, whose
+    two waters are bound into the cluster). ``n_dropped`` counts atom records only.
+    Without anything to drop, ``text`` is returned as is.
+    """
+    lines = text.splitlines(True)
+    is_protein = any(ln.startswith('ATOM  ') and _resname(ln) not in WATER_RESNAMES
+                     for ln in lines)
+    if not is_protein:
+        return text, 0
+    kept, n = [], 0
+    for ln in lines:
+        if ln.startswith(_WATER_DROP_RECORDS) and _resname(ln) in WATER_RESNAMES:
+            n += ln.startswith(_ATOM_RECORDS)
+            continue
+        kept.append(ln)
+    if n == 0:
+        return text, 0
+    return ''.join(kept), n
+
+
+@lru_cache(maxsize=32)
+def pdb_text(fname):
+    """``(kept_text, n_dropped)`` for the file ``fname``, via :func:`filter_waters`.
+
+    The one source of the atoms both the model (``pdbread``) and the 3-D viewer
+    (``NGLViewerDialog.scene_cfg_from_func``) see, so the two cannot disagree on
+    where the protein's top is.
+    """
+    with open(fname) as fh:
+        return filter_waters(fh.read())
 
 try:
     from mendeleev.fetch import fetch_table
@@ -95,12 +152,23 @@ def pdbread(fname):
     centroid shift on ``XPR-main/test_data/protein.pdb``. Audited 2026-09-08 over
     the 18 structures in ``Data/`` and ``../xpr-seeding-study``: every ``CAL`` is
     correctly given calcium's 40.078 here.
+
+    Crystallographic waters of a protein structure are not read (spec 32, fix-list
+    A1.13; the rule is :func:`filter_waters`), and a warning names how many were
+    dropped. A file with nothing to drop is parsed from disk exactly as before.
     """
     atominfo = _element_table()
     pdbcode = 'struct'
 
     pdbparser = Bio.PDB.PDBParser(QUIET=True)
-    struct = pdbparser.get_structure(pdbcode, fname)
+    kept, n_dropped = pdb_text(fname)
+    if n_dropped:
+        warnings.warn("%s: dropped %d water atom(s) from a protein structure "
+                      "(crystallographic solvent is not protein); ions and ligands "
+                      "are kept" % (fname, n_dropped))
+        struct = pdbparser.get_structure(pdbcode, io.StringIO(kept))
+    else:
+        struct = pdbparser.get_structure(pdbcode, fname)
 
     radius = np.zeros(len(list(struct.get_atoms())))
     electrons = np.zeros(len(list(struct.get_atoms())))

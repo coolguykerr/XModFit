@@ -42,8 +42,25 @@ Standalone test (stub from a .par + PDB, no fitting stack):
     python NGLViewerDialog.py fitparam.par structure.pdb ngl.js
 """
 from __future__ import annotations
-import os, re, json, tempfile
+import os, re, json, sys, tempfile, importlib
 import numpy as np
+
+
+def _functions_module(name):
+    """Import ``Functions/<name>.py`` the way ``Functions/xpr_backend.py`` does
+    (``Functions.<name>``, else ``<name>`` with ``Functions/`` on ``sys.path``); if
+    neither resolves, put the repo root (two levels above this file) on ``sys.path``
+    and retry, so the standalone ``python NGLViewerDialog.py ...`` works from any
+    directory."""
+    for modname in ("Functions." + name, name):
+        try:
+            return importlib.import_module(modname)
+        except ImportError:
+            pass
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    return importlib.import_module("Functions." + name)
 
 # Qt is required only to *display* the dialog. The HTML-generation helpers
 # (scene_cfg_from_func, build_html, stub_func_from_par) work without any Qt
@@ -203,8 +220,9 @@ def scene_cfg_from_func(func):
     if not fname or not os.path.exists(fname):
         raise FileNotFoundError(f"PDB file not found (func.fname={fname!r}). Load the structure in the fit first.")
     names, d, rho, colors = _layer_payload(func)
-    with open(fname) as fh:
-        pdb = fh.read()
+    # The atoms the model reads (crystallographic waters of a protein dropped, spec
+    # 32), so the page computes the protein's top from the same atoms as the fit.
+    pdb = _functions_module("pdb_cache").pdb_text(fname)[0]
     return dict(pdb=pdb, fit=dict(theta=float(func.theta), phi=float(func.phi),
                 protins=float(func.protins), fslice=float(getattr(func, "fslice", 0.5)),
                 names=names, d=d, rho=rho, colors=colors))

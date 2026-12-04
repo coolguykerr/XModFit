@@ -205,7 +205,7 @@ Absent from `requirements_07022026.txt`, `requirements_working_Mar2026.txt` and
 XModFit that cannot save an MCMC run. *Fix:* add it; collapse the five superseded snapshots
 to one current file plus the two optional extras (viewer, xpr).
 
-**A1.13 `pdb_cache.pdbread` has no water or heteroatom filter.** [wrong-result]
+**A1.13 `pdb_cache.pdbread` has no water or heteroatom filter.** [wrong-result] **DONE 2026-12-04 (spec 32).**
 It iterates every atom `Bio.PDB` returns (`Functions/pdb_cache.py:76`), so a PDB
 straight from RCSB has its crystallographic waters counted as protein: electrons, vdW
 radii and mass all inflated, which propagates into `protvol`, the coverage normalisation
@@ -214,6 +214,21 @@ which carries 58 HETATM waters against 602 protein atoms. Every structure in use
 was hand-stripped, which is why it never showed. *Fix:* skip `HETATM`/`W` residues by
 default, with an opt-in for genuine bound ions or ligands (the viewer already advertises
 showing those, so the filter must not be unconditional).
+*Done:* `pdb_cache.filter_waters` / `pdb_text`. In a protein file (some `ATOM` record
+whose residue is not a water) every record of a residue in `WATER_RESNAMES` (`HOH WAT
+DOD H2O TIP TIP3 TIP4 SOL T3P SPC`) is dropped with its `ANISOU`/`SIGATM`/`SIGUIJ`
+lines; ions, ligands, `CAL` and all-HETATM files are untouched. `pdbread` warns once per
+file with the count; the viewer sends the same filtered text. No template in use changes
+(checked 2026-12-04). Regression: `validate_pdb_template.py` W1-W7.
+
+**A1.19 `pdbread` collapses same-named atoms inside one residue.** [wrong-result]
+Found 2026-12-04 by spec 32's W3. `Data/Nd9.pdb` (131 HETATM records) and `Data/Pr4.pdb`
+(69) put every atom in the one residue `UNL 1`; Bio.PDB keeps a single atom per atom
+name within a residue (QUIET hides the warning), so `pdbread` returns **5 and 2 atoms**.
+Any XLayersPDB-family fit on these clusters uses a fraction of their electrons. Proteins
+are unaffected (atom names are unique per residue). *Fix:* read coordinates per record
+rather than through `Bio.PDB`'s residue model, or renumber residues on read; W3b pins
+today's 5/2 and must be updated with the fix.
 
 **A1.14 Re-enable the centre-of-mass step in `ED_profrot` before the fold-in.**
 [deliberate, must be reverted]

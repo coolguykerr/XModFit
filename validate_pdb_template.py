@@ -1,0 +1,172 @@
+"""
+validate_pdb_template.py -- how a PDB template is read for the XLayersPDB family.
+
+Spec 32 (handoff/32-spec-wrong-results-and-setup.md):
+
+  W1-W7  A1.13: crystallographic waters are dropped from a PROTEIN structure, in
+         Functions/pdb_cache.pdbread and in the text the 3-D viewer sends, while
+         ions, ligands and all-HETATM clusters (Data/Nd9.pdb, Data/Pr4.pdb) are kept.
+
+Fixtures are written to a temp directory from Data/1ubq.pdb; nothing is written into
+the repo.
+
+Run (from repo root):
+    QT_QPA_PLATFORM=offscreen python validate_pdb_template.py
+"""
+import os
+import sys
+import tempfile
+import types
+import warnings
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+ROOT = os.path.dirname(os.path.abspath(__file__))
+os.chdir(ROOT)
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "Functions"))
+sys.path.insert(0, os.path.join(ROOT, "Functions", "XRR"))
+sys.path.insert(0, os.path.join(ROOT, "Tools", "StructureViewer"))
+
+try:
+    from xraydb import XrayDB as _RealXrayDB  # noqa: F401
+except Exception:
+    _xr = types.ModuleType("xraydb")
+
+    class _XrayDB:
+        def __init__(self, *a, **k):
+            pass
+
+        def __getattr__(self, name):
+            return lambda *a, **k: 0
+    _xr.XrayDB = _XrayDB
+    sys.modules["xraydb"] = _xr
+
+import numpy as np  # noqa: E402
+
+from tests.harness import check, finish  # noqa: E402
+import pdb_cache as pc  # noqa: E402
+
+UBQ = os.path.join(ROOT, "Data", "1ubq.pdb")
+TMP = tempfile.mkdtemp(prefix="xmf_pdbtpl_")
+
+
+def _rec(kind, serial, name, resname, chain, resseq, x, y, z, elem):
+    """One ATOM/HETATM record; resname occupies columns 18-21 (4-char names fit)."""
+    return ("%-6s%5d %-4s %-4s%1s%4d    %8.3f%8.3f%8.3f%6.2f%6.2f          %2s\n"
+            % (kind, serial, name, resname, chain, resseq, x, y, z, 1.0, 0.0, elem))
+
+
+def _anisou(serial, name, resname, chain, resseq, elem):
+    body = "ANISOU%5d %-4s %-4s%1s%4d  " % (serial, name, resname, chain, resseq)
+    body += "".join("%7d" % v for v in (100, 110, 120, 1, 2, 3))
+    return body.ljust(76) + "%2s\n" % elem
+
+
+def _with_extra(extra_lines, tag):
+    """1ubq's text with ``extra_lines`` inserted before END, written to TMP."""
+    with open(UBQ) as fh:
+        lines = fh.readlines()
+    end = next(i for i, ln in enumerate(lines) if ln.startswith("END"))
+    out = lines[:end] + list(extra_lines) + lines[end:]
+    path = os.path.join(TMP, "1ubq_%s.pdb" % tag)
+    with open(path, "w") as fh:
+        fh.writelines(out)
+    return path
+
+
+def _n_atoms(text):
+    return sum(1 for ln in text.splitlines() if ln.startswith(("ATOM", "HETATM")))
+
+
+def _read_recording(fname):
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        arrays = pc.pdbread(fname)
+    ours = [str(x.message) for x in w if "water atom" in str(x.message)]
+    return arrays, ours
+
+
+ref = pc.pdbread(UBQ)
+ztop = float(np.max(ref[2]))
+
+# three crystallographic waters 10 A above the protein's highest atom
+hoh = [_rec("HETATM", 603 + k, "O", "HOH", "A", 201 + k, 1.0 * k, 0.0, ztop + 10.0, "O")
+       for k in range(3)]
+f_hoh = _with_extra(hoh, "hoh")
+
+# --- W1 / W2: waters dropped, arrays identical, one warning ---------------------
+got, msgs = _read_recording(f_hoh)
+check("W1 1ubq+3 HOH reads as 1ubq (all six arrays equal)",
+      all(np.array_equal(a, b) for a, b in zip(got, ref)),
+      "n=%d vs %d" % (len(got[0]), len(ref[0])))
+check("W2 exactly one water warning, naming 3 atoms",
+      len(msgs) == 1 and "dropped 3" in msgs[0], repr(msgs))
+
+# --- W3: all-HETATM clusters untouched, no warning ------------------------------
+# The water rule must keep all 131 / 69 records (W3a). What pdbread then returns is
+# "exactly as before" (W3b): Bio.PDB collapses atoms sharing a name inside the one
+# UNL residue these files use, so today it yields 5 / 2 atoms -- a separate,
+# pre-existing defect (fix-list A1.19), deliberately not changed here.
+_BEFORE = {"Nd9.pdb": 5, "Pr4.pdb": 2}
+for name, n_rec in (("Nd9.pdb", 131), ("Pr4.pdb", 69)):
+    path = os.path.join(ROOT, "Data", name)
+    with open(path) as fh:
+        kept, n = pc.filter_waters(fh.read())
+    check("W3a %s: water rule keeps all %d records" % (name, n_rec),
+          n == 0 and _n_atoms(kept) == n_rec, "dropped=%d kept=%d" % (n, _n_atoms(kept)))
+    arrays, msgs = _read_recording(path)
+    check("W3b %s: pdbread unchanged (%d atoms), no water warning" % (name, _BEFORE[name]),
+          len(arrays[0]) == _BEFORE[name] and not msgs,
+          "n=%d msgs=%r" % (len(arrays[0]), msgs))
+
+# --- W4: a bound HETATM calcium is kept -----------------------------------------
+f_ca = _with_extra([_rec("HETATM", 603, "CA", "CA", "A", 101, 0.0, 0.0, 0.0, "CA")], "ca")
+arrays, msgs = _read_recording(f_ca)
+check("W4 HETATM CA kept: 603 atoms, last has 20 electrons",
+      len(arrays[0]) == 603 and arrays[3][-1] == 20 and not msgs,
+      "n=%d last_e=%s msgs=%r" % (len(arrays[0]), arrays[3][-1], msgs))
+
+# --- W5: MD waters written as ATOM records --------------------------------------
+tip3 = [_rec("ATOM", 603 + k, "OH2", "TIP3", "W", 1 + k, 5.0 * k, 0.0, ztop + 5.0, "O")
+        for k in range(2)]
+f_tip3 = _with_extra(tip3, "tip3")
+arrays, msgs = _read_recording(f_tip3)
+check("W5a ATOM-record TIP3 waters dropped from a protein file: 602 atoms",
+      len(arrays[0]) == 602 and len(msgs) == 1, "n=%d msgs=%r" % (len(arrays[0]), msgs))
+kept, n = pc.filter_waters("".join(tip3) + "END\n")
+check("W5b a file of only TIP3 ATOM records is not a protein file: nothing dropped",
+      n == 0 and _n_atoms(kept) == 2, "n=%d" % n)
+
+# --- W6: a water's ANISOU line goes with it -------------------------------------
+f_anis = _with_extra([hoh[0], _anisou(603, "O", "HOH", "A", 201, "O")], "anisou")
+with open(f_anis) as fh:
+    kept, n = pc.filter_waters(fh.read())
+arrays, _ = _read_recording(f_anis)
+check("W6 HOH and its ANISOU both dropped; 602 atoms",
+      "HOH" not in kept and n == 1 and len(arrays[0]) == 602,
+      "n_dropped=%d n=%d" % (n, len(arrays[0])))
+
+# --- W7: the viewer sends the same atoms the model reads ------------------------
+import NGLViewerDialog as V  # noqa: E402
+
+
+class _Stub:
+    pass
+
+
+s = _Stub()
+s.fname, s.fslice = f_hoh, 0.5
+s.theta = s.phi = s.protins = 0.0
+s.__mkeys__ = ["Model"]
+s.__d__ = {"Model": [0.0, 20.0, 0.0]}
+s.__rho__ = {"Model": [0.0, 0.3, 0.334]}
+s.__mpar__ = {"Model": {"Layers": ["top", "film", "bottom"]}}
+s.update_parameters = lambda: None
+cfg = V.scene_cfg_from_func(s)
+n_view = _n_atoms(cfg["pdb"])
+check("W7 viewer text has no HOH and the model's atom count",
+      "HOH" not in cfg["pdb"] and n_view == len(pc.pdbread(f_hoh)[0]),
+      "viewer=%d model=%d" % (n_view, len(pc.pdbread(f_hoh)[0])))
+
+if __name__ == "__main__":
+    finish()
