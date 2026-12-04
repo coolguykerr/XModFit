@@ -168,5 +168,48 @@ check("W7 viewer text has no HOH and the model's atom count",
       "HOH" not in cfg["pdb"] and n_view == len(pc.pdbread(f_hoh)[0]),
       "viewer=%d model=%d" % (n_view, len(pc.pdbread(f_hoh)[0])))
 
+# --- T1 / T2: the disabled centring step (fix-list A1.14) changes nothing --------
+# XLayersPDB and XLayersPDB_box measure protins from the top of the ROTATED protein,
+# so the rotation origin -- what centring would change -- cancels. Pinned by moving
+# the whole template rigidly; T0 shows the comparison does see a non-rigid change.
+import XLayersPDB as _M  # noqa: E402
+import XLayersPDB_box as _B  # noqa: E402
+
+_prof = _M.XLayersPDB.ED_profrot.__wrapped__
+_box = _B.XLayersPDB_box.ED_profrot.__wrapped__
+_vol = _M.XLayersPDB.protvolcalc.__wrapped__
+x, y, z, el, rad, _mass = ref
+SHIFT = (37.0, -21.0, 55.0)
+FS, PROTINS, D = 0.5, 5.0, (20.0, 10.0, 0.0)
+pv = _vol(None, tuple(x), tuple(y), tuple(z), tuple(rad), FS)
+
+
+def _arrs(xx, yy, zz, th, ph, which):
+    args = (None, tuple(xx), tuple(yy), tuple(zz), tuple(rad), tuple(el), th, ph)
+    if which == "xl":
+        pos, rho, area = _prof(*args, FS, pv)
+        return pos - pos[0], rho, area
+    return _box(*args, PROTINS, D, FS, pv)
+
+
+def _maxdiff(a, b):
+    if any(len(p) != len(q) for p, q in zip(a, b)):
+        return float("inf")
+    return max(float(np.max(np.abs(np.asarray(p) - np.asarray(q)))) for p, q in zip(a, b))
+
+
+xs, ys, zs = x + SHIFT[0], y + SHIFT[1], z + SHIFT[2]
+zbent = z.copy()
+zbent[0] += 3.0                       # one atom moved: not a rigid motion
+check("T0 control: moving one atom 3 A changes the XLayersPDB profile (> 1e-6)",
+      _maxdiff(_arrs(x, y, z, 37, 112, "xl"), _arrs(x, y, zbent, 37, 112, "xl")) > 1e-6)
+for th, ph in ((0, 0), (37, 112), (140, -60)):
+    dx = _maxdiff(_arrs(x, y, z, th, ph, "xl"), _arrs(xs, ys, zs, th, ph, "xl"))
+    check("T1 XLayersPDB profile unchanged by a rigid shift, pose (%g, %g)" % (th, ph),
+          dx <= 1e-10, "max|d|=%.3g" % dx)
+    db = _maxdiff(_arrs(x, y, z, th, ph, "box"), _arrs(xs, ys, zs, th, ph, "box"))
+    check("T2 XLayersPDB_box profile unchanged by a rigid shift, pose (%g, %g)" % (th, ph),
+          db <= 1e-10, "max|d|=%.3g" % db)
+
 if __name__ == "__main__":
     finish()

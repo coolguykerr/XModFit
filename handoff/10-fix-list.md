@@ -231,7 +231,17 @@ rather than through `Bio.PDB`'s residue model, or renumber residues on read; W3b
 today's 5/2 and must be updated with the fix.
 
 **A1.14 Re-enable the centre-of-mass step in `ED_profrot` before the fold-in.**
-[deliberate, must be reverted]
+[deliberate, must be reverted] **REFUTED 2026-12-04 (spec 32 §4): no code change.**
+*Measured:* moving `Data/1ubq.pdb` rigidly by (37, -21, 55) A changes `XLayersPDB`'s
+profile (position relative to its top, density, area) by at most 2.1e-14 and
+`XLayersPDB_box`'s by at most 5.6e-16, at poses (0, 0), (37, 112), (140, -60). Both
+place the protein by the top of the ROTATED structure (`protpos - protpos[0]`; `_box`
+shifts `rotcoord` by `-ztop`), so the rotation origin cancels: re-enabling the step
+would change nothing, no template needs to be pre-centred, and no saved fit needs
+refitting. The viewer places by the rotated top too. `XLayersPDB_XPR` centres on the
+mass centroid itself. `_G`/`_H` were not checked (retired under D1). The commented-out
+code is left as it is (upstream-owned file). Regression: `validate_pdb_template.py`
+T0-T2. The paragraphs below are the original, superseded reasoning.
 The CoM subtraction at `XLayersPDB.py:286-288` sits inside a string literal and the
 rotation uses raw `coord` (`:294`), so today the model rotates about the coordinate
 origin rather than the protein, and every template must arrive pre-centred (hence the
@@ -268,8 +278,8 @@ the membrane is at +z in both. No error is raised, the picture is simply wrong, 
 `func.protins_top()` to the page instead of `func.protins`, in both `scene_cfg_from_func`
 and `_snapshot`. Show both values, labelled, in the read-only panel. Then check that the
 two reference points really coincide: `maxh` is `max(r3·c + rad)` about the centroid,
-while the page's `zref` adds `fslice` and subtracts `zslice/2`, and A1.14 changes the
-rotation origin. Close it with audit claim 07 #5, run on an `_XPR` model
+while the page's `zref` adds `fslice` and subtracts `zslice/2`, (A1.14's rotation origin does not enter:
+refuted 2026-12-04). Close it with audit claim 07 #5, run on an `_XPR` model
 (`zprot[0]`/`sim_ref` against the page's placement). Stub `.par` files
 (`stub_func_from_par`) carry no convention tag, so the standalone entry point needs a flag
 or must assume old-convention input.
@@ -671,9 +681,10 @@ quietly:
 
 - **waters and heteroatoms are already stripped** -- `pdb_cache.pdbread` counts every
   atom Bio.PDB returns (A1.13), so a raw RCSB download inflates electrons, radii and
-  mass, and with them `protvol`, the coverage normalisation and the EDP;
-- **coordinates are already centred** -- the model rotates about the origin (A1.14),
-  so an off-centre template swings through an arc as theta/phi vary;
+  mass, and with them `protvol`, the coverage normalisation and the EDP; *(waters: fixed
+  for protein files by A1.13, 2026-12-04; other heteroatoms are kept on purpose)*
+- ~~**coordinates are already centred**~~ -- *not needed (A1.14 refuted 2026-12-04):*
+  the profile is placed by the rotated protein's top, so the rotation origin cancels;
 - **every element parses** -- `pdb_cache.pdbread` indexes the element table directly
   (`Functions/pdb_cache.py:83`) with only a special case for `CAL`, so an unusual atom
   name raises a bare `KeyError` from deep inside the parse.

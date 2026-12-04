@@ -425,7 +425,8 @@ In order of value to joint fits:
 
 - **Remaining Tier A:**
   - A1.13 waters/heteroatoms counted as protein;
-  - A1.14 re-enable the centre-of-mass step;
+  - ~~A1.14 re-enable the centre-of-mass step~~ (refuted 2026-12-04, spec 32: it changes
+    nothing; no code change);
   - A1.15 viewer protins reference for XPR;
   - A1.2 `mkey` in `_box`;
   - A1.5–A1.9, A1.11, A1.12;
