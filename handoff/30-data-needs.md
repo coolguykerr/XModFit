@@ -18,6 +18,12 @@ and this repository does not edit it. Where a row below is the same request as o
 theirs, the "theirs" column gives its number. Their row 34 (back-to-back repeats) and row 33
 (the PILATUS3 dispersion test) are already filed there.
 
+**Our addendum there.** These rows are also in LSS_Reader2 as
+[`docs/DATA_NEEDS_ADDENDUM_XMODJOINTFIT.md`](https://github.com/Dave-J-W/LSS_Reader2/blob/main/docs/DATA_NEEDS_ADDENDUM_XMODJOINTFIT.md)
+(pushed 2026-12-04, `32c63e16`): a file of our own beside theirs, numbered A1–A8 (E1–E8
+here, in the same order), with a self-contained summary of what is known. We write and edit
+it there, and touch no other file in that repository. When a row changes here, change it there too.
+
 ## Status key
 
 - **open:** no data yet.
