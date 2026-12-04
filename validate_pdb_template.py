@@ -172,8 +172,11 @@ check("W7 viewer text has no HOH and the model's atom count",
 # XLayersPDB and XLayersPDB_box measure protins from the top of the ROTATED protein,
 # so the rotation origin -- what centring would change -- cancels. Pinned by moving
 # the whole template rigidly; T0 shows the comparison does see a non-rigid change.
-import XLayersPDB as _M  # noqa: E402
-import XLayersPDB_box as _B  # noqa: E402
+# Imported under the app's module names (xmodfit imports Functions.<cat>.<name>): their
+# numba functions are cache=True, and an on-disk cache entry written under a top-level
+# name ("XLayersPDB") breaks the app's later load with ModuleNotFoundError.
+from Functions.XRR import XLayersPDB as _M  # noqa: E402
+from Functions.XRR import XLayersPDB_box as _B  # noqa: E402
 
 _prof = _M.XLayersPDB.ED_profrot.__wrapped__
 _box = _B.XLayersPDB_box.ED_profrot.__wrapped__
@@ -212,4 +215,4 @@ for th, ph in ((0, 0), (37, 112), (140, -60)):
           db <= 1e-10, "max|d|=%.3g" % db)
 
 if __name__ == "__main__":
-    finish()
+    sys.exit(finish())

@@ -106,4 +106,4 @@ for tag, header, eol in (("nospace", "#Function:XLayersPDB_XPR", "\n"),
               repr(fv))
 
 if __name__ == "__main__":
-    finish()
+    sys.exit(finish())

@@ -28,8 +28,10 @@ os.chdir(ROOT)
 for p in (ROOT, os.path.join(ROOT, "Functions"), os.path.join(ROOT, "Functions", "XRR")):
     sys.path.insert(0, p)
 
-from XLayersPDB_XPR import XLayersPDB_XPR  # noqa: E402
-from XLayersPDB import XLayersPDB  # noqa: E402
+# the app's module names: a numba cache entry written under a top-level name breaks
+# the app's later load of the same cache=True function
+from Functions.XRR.XLayersPDB_XPR import XLayersPDB_XPR  # noqa: E402
+from Functions.XRR.XLayersPDB import XLayersPDB  # noqa: E402
 
 PDB = os.path.join(ROOT, "Data", "1ubq.pdb")
 D = [0.0, 30.0, 30.0, 1.0]
