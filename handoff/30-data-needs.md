@@ -1,0 +1,61 @@
+# Data needs: measurements that tests in this repository are waiting for
+
+One list of the experiments, beamtime requests and data requests that our checks need but
+that no data we hold can answer. Started 2026-12-04, for the reflectivity error audit
+(docs 23, 26, 29; doc 29 is on branch `claude/counting-excess-source`, not yet merged into develop). Add any other area's needs here too, so that a beamtime plan can be
+built from one table.
+
+**How to use this file.**
+- **Adding a row:** say what the measurement is, which open question it settles, and the
+  document that records the question. Do not restate the analysis; point to it.
+- **When data arrive:** record the result in the source document, then mark the row
+  answered here, with the date and where the result is.
+- **Data policy:** private data stay out of the repository; only derived numbers go in the
+  documents.
+
+**Relation to LSS_Reader2's `docs/DATA_NEEDS.md`.** That file is the reader owner's list,
+and this repository does not edit it. Where a row below is the same request as one of
+theirs, the "theirs" column gives its number. Their row 34 (back-to-back repeats) and row 33
+(the PILATUS3 dispersion test) are already filed there.
+
+## Status key
+
+- **open:** no data yet.
+- **partial:** some data exist but cannot settle it.
+- **answered:** done; the source document holds the result.
+- **no beamtime:** settled from data already taken, by whoever holds them.
+
+## 1. The reflectivity error excess (doc 29)
+
+**Background.** LSS_Reader2 scales the counting error by a constant 1.12 by default
+(`lss_core/errors.py`, since 2026-11-28). On the NX DPPC scans the excess over counting
+does not behave like a constant scale. It rises with brightness: s 1.84 above 10⁵ counts
+per point, against 1.16 below. A fixed fraction of R per point, X ≈ 0.3 %, describes that
+pattern. Neither shape is adopted (user, 2026-12-04: understand the source first).
+
+**Settled from the data we have** (doc 29 §4–§5):
+- **Ruled out:** detector pixels, flat field, box size, background boxes, wild points,
+  spot motion and angle jitter, and the curve's own shape at the bright points.
+- **Minor:** the monitor.
+- **Disfavoured but not excluded:** fluctuations that a longer count averages out.
+
+**What the rows below must decide:**
+- whether the excess comes from moving the spectrometer between points;
+- how much of the error is shared by neighbouring points;
+- whether fluctuations on a 2–10 s timescale contribute;
+- whether brightness or position in the scan is what predicts the excess.
+
+| # | measurement | data wanted | settles | returned as | source | theirs | status |
+|---|---|---|---|---|---|---|---|
+| E1 | **Still against moved frames** | 20–40 frames at one specular Qz, 10⁵–10⁶ counts per frame, 2 s, taken twice: once still (as 20251211 S13), once with the spectrometer driven away and back to the same Qz before every frame (the motors an `hklscan` moves). Motor readbacks per frame where SPEC allows. At two Qz, one near 0.05 and one near 0.15 Å⁻¹ (footprint dependence) | Whether X comes from moving between points: the still series measures the frame-level part, the moved series adds the positioning; with u²N ≫ 1, s₆² − 1 = u²N gives u directly. Readbacks can pin a difference to one motor | s₆ and u for each series, still and moved; per-frame readbacks against ln R | doc 29 §6 item 1 | — | open |
+| E2 | **Back-to-back repeat scans** | In a few runs, one scan of a series repeated at once on the same Qz grid, absorber and counting time; a few pairs across the Qz range, including high counts through a minimum | The part of the excess that neighbouring points share (a drift within a scan; S13 shows a ≈ 0.5 % drift at a fixed position, τ ≳ 80 s). Whether the large bright windows repeat at the same Qz (an angle-tied effect) or not (noise). The repeat cancels the curve exactly, which no within-scan test can do | Per pair, the point-by-point difference of ln R with counting errors, and each point's time | doc 29 §6 item 2; doc 23 §4.1 (#380, C107) | 34 | open |
+| E3 | **One Qz range at two counting times, alternating** | One scan's Qz range measured at 2 s and at 5–10 s, at the same absorber, in alternating order (2, 5, 2, 5 s …). Or a scan whose counting time changes partway at constant absorber | Whether a longer count averages the excess out: a fluctuation faster than the count predicts X ∝ 1/√T (X at 5.5 s ≈ 0.6 × X at 2 s). The existing scans fix T per scan, so T is confounded with scan, Qz and absorber | X (and s) per counting time at matched counts, each with its own Poisson replay | doc 29 §4.6 | — | open; partial from the NX scans (§4.6: 0.35 % at 2 s, 0.30 % [0, 0.38] at 5–7 s, 9 windows) |
+| E4 | **Short-frame still series at a bright point** | A fixed-position series of 1–2 s frames (50 or more) at a bright specular Qz near 0.05–0.10 Å⁻¹, 10⁵ counts per frame or more; with the frames summable to 10, 20, 40 s | Sample or beam fluctuations with 2 s ≲ τ ≲ 10 s, which a 2 s scan point sees but the existing 10 s frames average out. The frame-sum test (Allan type) then covers 2 to 80 s | u(T) against summed frame length, with the log-log slope; also on the curve-free pixel-set ratios | doc 29 §4.6 | — | open; 10–80 s answered from S13 (slow, no 1/√T part) |
+| E5 | **A scan in reverse Qz order** | One reflectivity series (or one absorber's scan) measured from high to low Qz, beside the usual order on the same sample | Whether the excess follows brightness or position in the scan: the bright points always come first, just after an absorber change, so the two cannot be told apart now | s and X by counts and by position in the scan, for each order | doc 29 §4.1, §4.6 | — | open |
+| E6 | **Bare water and a second film, same layout** | Reflectivity of bare water and of a film other than DPPC, with the NX scan layout and counting times | Whether X follows the sample (surface motion) or the instrument | s and X per run, in the same bins as doc 29 §4.1 | doc 29 §6 item 4 | — | open |
+| E7 | **Refit of the private runs** | No new data: the owner's private runs, refitted per run with LSS_Reader2's `estimate_scale` | Whether a constant scale (C63: s 1.05–1.14 in every counts bin, X 0.10 %) or a per-point term (NX: X 0.31 %, s near 1) describes the data in general | s, X and their Δln L per run; whether each run's brightest windows sit near minima (curve-shape leakage, doc 29 §4.5) | doc 29 §6 item 3 | — | no beamtime; needs the owner |
+| E8 | **PILATUS3 dispersion test** | About 50 repeated frames of a steady beam with pixels at 10³–10⁵ counts, the 200K at 4.5 keV | Variance against mean per pixel, and for the box sum, which the 1.12 is applied to (doc 23 §4.1: our suggestion to add the box sum and the neighbour covariance was not taken up) | Variance / mean per pixel and per box against counts | doc 23 §4.1 (#380) | 33 | open (filed there per pixel only) |
+
+**Most informative first:** E1 and E2, which together bear on every candidate left. They
+also cost little beam: about 80 frames, plus a repeated scan. E3–E5 fit into the same
+beamtime. E7 needs no beamtime.
