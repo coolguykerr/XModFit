@@ -65,10 +65,10 @@ Before any of this is worth starting:
 
 | # | Item | State |
 |---|---|---|
-| P0.1 | Seeding study out of the fold-in path (fix-list A0.6) | study extracted to `../xpr-seeding-study`; `.gitignore` and `.githooks/pre-push` in place; commit `7942458` still in local history, 15 commits back — decision B pending, and **now unblocked**: `handoff/seeding-study/AUDIT-7942458.md` inventories all 114 files and verifies (2026-09-06) that no later commit touches any of them and that all 114 are preserved in the study repo, 0 absent |
+| P0.1 | Seeding study out of the fold-in path (fix-list A0.6) | **DONE 2026-11-20 (route B):** `7942458` dropped from `develop` before the fork was created; the history below is kept as the record. Was: study extracted to `../xpr-seeding-study`; `.gitignore` and `.githooks/pre-push` in place; commit `7942458` still in local history, 15 commits back — decision B pending, and **now unblocked**: `handoff/seeding-study/AUDIT-7942458.md` inventories all 114 files and verifies (2026-09-06) that no later commit touches any of them and that all 114 are preserved in the study repo, 0 absent |
 | P0.2 | `Data/d6test.h5` 26.8 MB blob out of history (A0.4) | done, `filter-branch`; backups still hold the blob until `gc` |
 | P0.3 | Unpublished tim3 structure out of the branch (A2.4) | done — but it remains in upstream's *published* history since 2024-09-24, which a branch deletion cannot undo |
-| P0.4 | Vendored third-party code has attribution (A3.15) | not done — `ngl.js` (NGL 2.4.0, 1.2 MB) and `julia/XPR/` |
+| P0.4 | Vendored third-party code has attribution (A3.15) | half done — `ngl.js` (NGL 2.4.0, 1.2 MB): MIT notice added 2026-12-04 as `Tools/StructureViewer/NGL-LICENSE.txt`. `julia/XPR/` still open: its header names the author (Elias Boshara) but there is no licence file, and the fork has been public since 2026-11-20 |
 | P0.5 | No personal/unpublished data left in `Data/` (A2.1) | 13 structures + test outputs still untracked-but-present; needs a keep/drop decision |
 
 Verification for P0.1, to be run before every push until B is done:
@@ -78,7 +78,8 @@ git diff --stat origin/develop..<branch> -- julia/bakeoff \
     SEEDING_STUDY_TIM1.md STAGE2_SEEDING_PLAN.md   # must print nothing
 ```
 
-Run today it prints **114 files changed, 3035 insertions** — that is the expected state
+*(Since route B on 2026-11-20 the check prints nothing; the rest of this section is the
+pre-B record.)* Run before B, it printed **114 files changed, 3035 insertions** — that is the expected state
 until B is done, not a fault in the check. The 114 files of `7942458` are still in
 `HEAD`'s tree and still tracked (112 under `julia/bakeoff/` plus the two root write-ups),
 because "extracted to its own repository" copied them out; it never removed them here.

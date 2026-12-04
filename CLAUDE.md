@@ -33,8 +33,10 @@ recoverable from the code.
   the separate `xpr-seeding-study` repository, never in this one). See
   `handoff/10-fix-list.md` A0.6.
 - Upstream collaborators work from stock `upstream/develop`. Anything you change in a file
-  that upstream also touches raises the merge cost; `handoff/10-merge-and-consolidation.md`
-  tracks that surface. Work added on the fork should stay minimally intrusive for the
+  that upstream also touches raises the merge cost. There is no single merge document yet:
+  each category document's merge-risk section (see `handoff/_TEMPLATE.md`) and the
+  "Upstream merge surface" notes in the workstream specs (e.g. spec 24 §13.8, spec 27)
+  track that surface. Work added on the fork should stay minimally intrusive for the
   same reason.
 
 ## Running and testing

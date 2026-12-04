@@ -509,6 +509,10 @@ with no recorded verdict. Largest documentation gap in the fork.
 **A3.15 Attribution for vendored third-party code:** `Tools/StructureViewer/ngl.js`
 (NGL 2.4.0, 1.2 MB) and the vendored `julia/XPR/` need a license/provenance note before a
 public push.
+*Half done 2026-12-04:* NGL's MIT notice is in `Tools/StructureViewer/NGL-LICENSE.txt`.
+*Remains:* `julia/XPR/` has an author line in `src/XPR.jl` but no licence file. The fork
+(`origin`) has carried both since it went public on 2026-11-20, so this is no longer
+"before a push"; the XPR terms need the author's answer.
 
 ## A4. Merge guards — cheap now, expensive to discover later
 
