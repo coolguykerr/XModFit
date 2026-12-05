@@ -62,3 +62,10 @@ and the whole suite runs with:
 ```bash
 python tests/run_all.py --quick
 ```
+
+`tests/run_all.py` starts each harness with one of two interpreters whose absolute paths
+are written into it (`INTERPS`, near the top: `cmc-py39` for most harnesses, `cmcars` for
+those needing the real `xraydb` or Julia). They are the original machine's paths, so on
+any other machine, point both entries at your own environment's `python.exe` first. If
+you skip this, every row fails with `FileNotFoundError`. A single harness also runs on
+its own, for example `python validate_model_selection.py`.

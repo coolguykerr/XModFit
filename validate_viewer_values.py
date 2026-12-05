@@ -105,5 +105,25 @@ for tag, header, eol in (("nospace", "#Function:XLayersPDB_XPR", "\n"),
               fv["protins"] == 1.0 and fv["convention"] == "top" and fv.get("assumed"),
               repr(fv))
 
+# --- V5 / V6: a REAL XLayersPDB_XPR (Julia-free: construction, maxh and protins_top
+# use pdb_geometry only). Imported under the app's module name (numba cache, spec 32 §7).
+from Functions.XRR.XLayersPDB_XPR import XLayersPDB_XPR  # noqa: E402
+
+xpr = XLayersPDB_XPR(fname=UBQ, theta=37.0, phi=112.0, protins=1.0)
+fv = V.fit_values(xpr)
+check("V5a real XPR: the sent value is protins_top(), and differs from protins by > 1 A",
+      fv["convention"] == "centroid" and fv["protins"] == xpr.protins_top()
+      and fv["protins"] - fv["protins_fit"] > 1.0, repr(fv))
+check_close("V5b real XPR: protins_top = 1.0 + com_extent maxh", fv["protins"], want, 1e-9)
+check("V5c real XPR: the scene config carries the sent value",
+      V.scene_cfg_from_func(xpr)["fit"]["protins"] == fv["protins"])
+off = XLayersPDB_XPR(fname=UBQ, theta=37.0, phi=112.0, protins=1.0, use_protein=False)
+try:
+    fv = V.fit_values(off)
+    ok = fv["protins"] == fv["protins_fit"] == 1.0
+except Exception as exc:  # noqa: BLE001
+    ok, fv = False, repr(exc)
+check("V6 real XPR with use_protein off: sent unchanged (maxh 0), no error", ok, repr(fv))
+
 if __name__ == "__main__":
     sys.exit(finish())

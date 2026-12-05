@@ -1,6 +1,6 @@
 # Spec 32: crystal waters, the XPR viewer depth, the centring claim, and setup instructions
 
-**Written 2026-12-04. Status: awaiting approval.** Short design for the four items the
+**Written 2026-12-04. Status: approved and implemented 2026-12-04** (plan 33; record in §7). Short design for the four items the
 2026-12-04 roadmap review listed as "left out": fix-list A1.13, A1.15, A1.14, and A1.11
 together with the setup instructions (audit P5.1-P5.5). They were planned for WS7, after
 the GUI work. They come forward because the fork is public, a collaborator clones it, and
@@ -149,3 +149,63 @@ exercised. If 4.5.4 fails, pin what works.
 - `11-audit-plan.md`: P1.8, P5, claim 07 #5.
 - Docs 04 and 07, and doc 09 §6.3 and its requirements references.
 - The README index row for this doc.
+
+## 7. Implementation record (2026-12-04)
+
+Executed inline from plan 33 on `develop` (not pushed). Commits:
+
+| commit | what |
+|---|---|
+| `e8b1dd3` | this spec and plan 33 |
+| `bfb9268` | A1.13: `pdb_cache.filter_waters` / `pdb_text`; `pdbread` warns; the viewer sends the same text; `validate_pdb_template.py` W1-W7 |
+| `98f8c58` | A1.14 refuted: T0 (control), T1, T2; fix list, audit P1.8b, roadmap |
+| `e1c9ca3` | A1.15: `NGLViewerDialog.fit_values` / `status_text`; `.par` `#Function:`; `validate_viewer_values.py` V1-V4; `32-measure-viewer-top.py` |
+| `354eb19` | the new harnesses exit with their verdict; models imported under the app's names |
+| `efdd062` | A1.11 + P5: requirements layout, `SETUP.md`, `validate_model_selection.py`, fresh env |
+
+**Measured.** The viewer's XPR top sits +0.17 A (pose 0, 0) and -0.09 A (pose 37, 112)
+from XPR's own EDP top, inside XPR's 0.5 A z-step: no page change (§3). The centring
+step changes the profiles by at most 2.1e-14 (§4).
+
+**Found on the way, and where they went:**
+
+- **A1.19** (new, fix list): Bio.PDB collapses same-named atoms inside one residue, so
+  `Data/Nd9.pdb` and `Data/Pr4.pdb` read as 5 and 2 atoms instead of 131 and 69. Not
+  fixed here; W3b pins today's counts.
+- **Upstream `requirements.txt` was not installable:** `xraydb==4.5.4` needs
+  `SQLAlchemy>=2.0.1`, the file pins 1.4.32. An add-on file cannot override a pin, so the
+  one line became `xraydb==4.4.7` (contrary to §1's "do not touch upstream files" and §5's
+  "keep upstream's file untouched": that was not possible). Recorded in fix-list B12 to
+  offer upstream. Unpinned `greenlet` has no cp39 Windows wheel, hence
+  `requirements_fork.txt`.
+- **numba on-disk caches are shared across envs and keyed by module name.** Importing
+  `XLayersPDB` as a top-level module (as the first drafts of the T-checks and the
+  measurement did) rewrites its `cache=True` entries under that name, and the app's
+  `Functions.XRR.XLayersPDB` then fails with `ModuleNotFoundError` on selection.
+  `validate_model_selection.py` caught it on its first run; the scripts now import under
+  the app's names and the stale cache files were deleted. Any harness importing a model
+  must use `Functions.<category>.<name>`.
+- **`tests.harness.finish()` returns the exit code** and must be wrapped in `sys.exit`.
+
+**Not verified:** the live viewer dialog (WebEngine) under `offscreen` segfaults at
+construction in cmcars, identically before this change, so its status bar and `setFit`
+push were not exercised. That needs a GUI click-through (audit P4).
+`fit_values` / `status_text` and the scene config are covered Qt-free.
+
+**Suites.** Quick suite: 64 PASS, 8 SKIP, exit 0. Full suite (`tests/run_all.py`, at `efdd062`): **72 PASS**, exit 0.
+
+**Final review** (fresh reviewer on the whole range): no Critical or Important findings, five
+Minors. Three were re-graded by effect and fixed in the closing commit:
+
+- `validate_viewer_values.py` V5/V6 now use a real (Julia-free) `XLayersPDB_XPR`, as §3
+  asked; V5 fails on a mutant that ignores `protins_top`.
+- `SETUP.md` §4 says that `tests/run_all.py` hard-codes this machine's interpreter paths.
+- Doc 07 no longer claims the viewer add-on was tested in the fresh env.
+
+Deferred:
+
+- MD water names missing from `WATER_RESNAMES` (`TP3`, `TIP5`, `SPCE`, `OPC`, `TP3M`);
+- `pdb_text` keeps whole file texts in its cache;
+- `pdbread` / `pdb_text` are keyed on the file name only (pre-existing staleness);
+- the water warning repeats once per spawn worker.
+

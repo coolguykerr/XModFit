@@ -320,5 +320,8 @@ Each hook below was verified against the current code.
   `PyQtWebEngine` block. Recommendation: **merge** — keep one base requirements file plus
   a tiny `requirements-viewer.txt` containing only the optional extra. Risk: low, but
   check which of the five files the working conda env was actually built from first.
-  **Done 2026-12-04 (spec 32):** the four snapshots are deleted; `requirements.txt` plus
-  `requirements_viewer.txt` is the layout, tested in a fresh env (`SETUP.md`).
+  **Done 2026-12-04 (spec 32):** the four snapshots are deleted; the layout is
+  `requirements.txt` + `requirements_fork.txt`, with `requirements_viewer.txt` as the
+  optional extra (`SETUP.md`). The fresh env installed all three, but its tests did not
+  open the viewer (a WebEngine dialog segfaults under `offscreen`), so the viewer add-on
+  itself is **untested** there.
