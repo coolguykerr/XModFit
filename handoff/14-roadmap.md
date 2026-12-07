@@ -424,12 +424,18 @@ In order of value to joint fits:
 ## WS7 — The rest of the fix pass, the audit, and readiness to push
 
 - **Remaining Tier A:**
-  - A1.13 waters/heteroatoms counted as protein;
+  - ~~A1.13 waters/heteroatoms counted as protein~~ (done 2026-12-04, spec 32; the
+    `_dev_smooth` gap closed 2026-12-07);
   - ~~A1.14 re-enable the centre-of-mass step~~ (refuted 2026-12-04, spec 32: it changes
     nothing; no code change);
-  - A1.15 viewer protins reference for XPR;
+  - ~~A1.15 viewer protins reference for XPR~~ (done 2026-12-04, spec 32; the live
+    dialog still wants a GUI click-through, audit P4);
+  - ~~A1.11 `h5py` missing from the requirements~~ (done 2026-12-04, spec 32: one base
+    `requirements.txt`);
+  - ~~A1.19 `pdbread` dropped atoms repeating a name in one residue~~ (found by spec 32,
+    fixed 2026-12-07: `pdb_cache.parse_structure`);
   - A1.2 `mkey` in `_box`;
-  - A1.5–A1.9, A1.11, A1.12;
+  - A1.5–A1.9, A1.12;
   - A2.1/A2.3 data cleanup;
   - A3 dead code (incl. retiring `joint_fit_orchestration.py` and `xmodfit_old.py`);
   - A4 merge-guard comments.
