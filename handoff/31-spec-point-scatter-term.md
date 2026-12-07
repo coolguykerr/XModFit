@@ -1,10 +1,11 @@
 # 31 — A user-set per-point scatter term, for sensitivity tests (TENTATIVE)
 
 **Status: TENTATIVE. Do not implement yet.** Written 2026-12-04 at the user's request, as
-the alternative to LSS_Reader2's constant counting scale (s = 1.12). The investigation
-behind it is open: LSS_Reader2 #456 (time stability on 2–10 s) and #457 (form and size of
-the excess, per run), and addendum rows A1–A8 (doc 30). **Either may make this spec
-obsolete or change its form** (§7). Re-read §7 before starting.
+the alternative to LSS_Reader2's constant counting scale (s = 1.12).
+**Updated 2026-12-07** for LSS_Reader2 #457 (C112) and #456 (C113), both closed; §1.1 has
+their results. Neither made the spec obsolete, and both support its form (§7). It stays
+tentative: the owner has not decided whether the producer exports a term (§2), and the
+still-against-moved test (A1) and repeats (A2) are open. Re-read §7 before starting.
 
 **Origin:** doc 29, on branch `claude/counting-excess-source` and not yet in develop; doc
 23 §4.1; doc 30. **Scope:** XModFit only. It is meant as a sensitivity test ("does any
@@ -18,6 +19,38 @@ not describe. The two-term fit gives s 1.07 with a per-point excess X = 0.31 % o
 [0.23, 0.37]. In counts bins, s is 1.16 below 10⁵ counts and 1.84 above, against replays
 of 1.19 and 0.95. C63's private runs give X 0.10 % with s 1.05–1.14 instead. The excess is
 not seen at a fixed position (S13). Its source is unknown (doc 29 §5–§6).
+
+### 1.1 The private data (LSS_Reader2 #457, #456; their measurements)
+
+- **#457** (C112, `docs/studies/excess_scatter/per_run/summary.md`). C63's 18 runs: 26 182
+  windows, 17 beamtimes, each read against 20 counting-only replays.
+  - **Both forms are present.** The counting scale is 1.116 pooled, where replays read
+    1.03–1.05 (about 1.07–1.08 over pure counting). On top of it, X is 0.10 % (0.14 % with
+    s held at 1). About 1.6 % of windows are wild, which the outlier part takes.
+  - **s over replay rises with counts:** 1.04 / 1.09 / 1.24 / 1.60 from < 10⁴ to ≥ 10⁶
+    counts per point, in 11 of 17 runs.
+  - **X is 0–0.31 % by run** (median 0.13 %). The NX value (0.31 %) is at the top.
+  - **Per point it is neither uniform nor tied to conditions.** In 8 of 18 runs X varies
+    between scans by τ 0.10–0.30 % beyond one X per run. Points since the scan start, rate,
+    Qz, counting time and background share all give the same bright X (0.11–0.14 %). What
+    carries it is the scan and the beamtime.
+- **#456** (C113, `docs/studies/time_stability/summary.md`). 15 still 1 s series of one
+  beamtime.
+  - **No 2–10 s part:** it is ≤ 0.029 % at 2 s.
+  - **At a fixed position the excess is fast,** sub-second, from the beam or the sample:
+    0.106 % at 2 s. It predicts 36 % (10⁵–10⁶ counts) to 52–66 % (≥ 10⁶) of the scans'
+    excess in other beamtimes. The rest is motion or noisier beamtimes.
+- **#462 (open).** For bright PILATUS frames the reader's counting σ is 11–18 % above
+  Poisson where the pixels are Poisson. So part of a measured scale above 1 may sit in the
+  stated σ itself.
+
+**What this means here.**
+- **The form of §3 fits.** An excess that is fast, independent from point to point and
+  proportional to R is what a diagonal multiplicative term models.
+- **One u per dataset is a simplification.** X varies by scan and beamtime, so the sweep
+  should bracket it (§3.5: 0, 0.1, 0.13 and 0.3 %).
+- **A per-scan u** is a possible extension (§4). The stitch term's W rows already say which
+  scan each point belongs to.
 
 Until the producer exports a measured term, a user needs a way to ask how a fit changes
 if every point carries an extra independent error u·R:
@@ -39,9 +72,19 @@ u per dataset. It is off (u = 0) by default and never fitted: the user's decisio
 - **Never count the excess twice.** LSS_Reader2's default error column already carries the
   1.12. XModFit cannot remove it: the sidecar records neither the counting scale nor the
   split of `sigma_meas` (checked on a c9361761 sidecar: `error_column` names only √diag C).
-  For a clean test, export from LSS_Reader2 with the counting scale at 1 (doc 29 used the
-  budget at scale 1). Until the sidecar records the scale, the report states the risk
-  (§3.3).
+  Until the sidecar records the scale, the report states the risk (§3.3).
+- **Which counting scale to export with** (revised 2026-12-07 for #457):
+  - #457 measures the counting scale itself at about 1.07–1.08 over pure counting, so
+    exporting at scale 1 would understate the faint points. At 1.12 the scale is about
+    4 % above that measurement.
+  - **The cleanest sensitivity test:** export at the measured scale, if the reader offers
+    it, plus u.
+  - **Otherwise,** export at 1.12 and treat u as on top of it. The X values of #457 model
+    (c) were fitted with s free, so they are already "on top of a scale".
+  - What not to do: fit at scale 1 with the X of #457 model (b) (0.14 %) as if the two were
+    the same.
+  - **#462** may lower the measured scale for bright PILATUS data. Record which reader
+    version made the file.
 
 ## 3. Required behaviour
 
@@ -115,7 +158,7 @@ Written only when u > 0, so every existing file stays byte-identical:
 - **Joint panel:** a column in `covTable` if cheap; otherwise script and `.jpar` only, and
   say so in the record.
 - **Optional, phase 2:** a "Point-scatter sensitivity" action that refits at u ∈ {0, 0.1,
-  0.3} % (editable) and tabulates each parameter's shift in units of its u = 0 error, with
+  0.13, 0.3} % (editable; #457's run median 0.13 %, its range 0–0.31 %) and tabulates each parameter's shift in units of its u = 0 error, with
   χ²_red. Through WS3's comparison (`joint_fit_compare`) if that fits; otherwise a plain
   table.
 
@@ -128,6 +171,12 @@ Written only when u > 0, so every existing file stays byte-identical:
 - Removing a counting scale from `sigma_meas`. That is impossible without the producer
   recording it.
 - Changing LSS_Reader2.
+- **A per-scan u** (#457: X varies between scans by τ 0.10–0.30 % in 8 of 18 runs). It is
+  possible later: the stitch term's W gives each point's scan, and u_scan could weight the
+  diagonal by scan. Leave it out until a producer measures X per scan. A user cannot set
+  it sensibly by hand.
+- **Wild points** (#457: 1.6 % of windows, some beyond 100 σ). That is a robust likelihood,
+  not a variance term (doc 23 §5 item 7).
 
 ## 5. Tests (strict; `validate_covariance.py`, plus the GUI validator for §3.5)
 
@@ -163,14 +212,20 @@ Written only when u > 0, so every existing file stays byte-identical:
 
 ## 7. When this spec becomes obsolete or must change
 
-- **#457 finds a scale on σ, not a fraction of R** (the per-run s-by-counts tables are flat
-  in data over replay): drop this spec. A scale belongs in the producer's counting error.
+- ~~**#457 finds a scale on σ, not a fraction of R**: drop this spec.~~ **Did not happen
+  (2026-12-04, C112).** Both are present: a scale of about 1.07–1.08 and X of 0–0.31 % by
+  run. s over replay rises with counts in 11 of 17 runs.
 - **LSS_Reader2 exports a measured `point_scatter` term:** spec 27 already covers it. Keep
   this spec only if the sweep (§3.5 phase 2) or non-LSS data still need it, and keep the
   duplicate guard.
 - **#456 or the repeat scans find the excess is correlated in time** (a component with τ
   comparable to the point spacing): a diagonal term is the wrong form. A correlated kernel
   on point timestamps would be needed, and that is a different spec.
+  - **#456 (2026-12-05, C113): not in 2–10 s.** That part is ≤ 0.029 % at 2 s. The
+    fixed-position excess is sub-second, so it is independent between points; the diagonal
+    form fits.
+  - **Still open:** the repeats (A2, `DATA_NEEDS` 34), for a slow drift shared by
+    neighbours (S13: about 0.5 %, τ ≳ 80 s).
 - **A1 (still against moved frames) finds the excess is tied to motion:** the form here
   still fits, since every scan point moves. Its size may then depend on the move (motor,
   distance), which would argue for the producer's term over a user-set u.
@@ -183,3 +238,6 @@ Written only when u > 0, so every existing file stays byte-identical:
 - **Data mode as the right default for an unattached dataset:** the user's call.
 - **Whether `report_block` can carry a per-term note** without a format change was not
   checked.
+- **§1.1 is LSS_Reader2's agent's measurements, read from its summaries;** not re-run here.
+  Its "σ × 1.12 is near the measured counting scale" is about 4 % above its own calibrated
+  1.07–1.08. That is flagged, not resolved.
