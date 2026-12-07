@@ -9,7 +9,8 @@ Spec 32 (handoff/32-spec-wrong-results-and-setup.md):
   R1-R6  A1.19: every ATOM/HETATM record is read as an atom -- Bio.PDB's residue model
          used to discard atoms repeating a name inside one residue and every atom of
          a hetero residue re-entered after another residue -- while altlocs still
-         count once and every template that read correctly reads the same.
+         count once and every template that read correctly reads the same; R6-R8
+         check XLayersPDB_dev_smooth's own template read (parser, waters, re-read on edit).
   T0-T2  A1.14: the disabled centring step changes nothing.
 
 Fixtures are written to a temp directory from Data/1ubq.pdb; nothing is written into
@@ -201,6 +202,36 @@ tpl = _DS._read_template(_DS._stamp(nd9))
 check("R6 XLayersPDB_dev_smooth reads Nd9 as 131 atoms, 1356 electrons",
       len(tpl[0]) == 131 and float(np.sum(tpl[3])) == 1356,
       "n=%d electrons=%g" % (len(tpl[0]), float(np.sum(tpl[3]))))
+
+# R7: ... and drops a protein's crystallographic waters the way pdbread does (A1.13).
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter("always")
+    tpl = _DS._read_template(_DS._stamp(f_hoh))
+msgs = [str(x.message) for x in w if "water atom" in str(x.message)]
+ctr = [a - np.mean(a) for a in ref[:3]]
+check("R7a XLayersPDB_dev_smooth reads 1ubq+3 HOH as 1ubq's 602 atoms (centred)",
+      len(tpl[0]) == 602 and np.array_equal(tpl[3], ref[3])
+      and all(np.allclose(p, q, atol=1e-4) for p, q in zip(tpl[:3], ctr)),
+      "n=%d" % len(tpl[0]))
+check("R7b ... with one warning, naming 3 atoms",
+      len(msgs) == 1 and "dropped 3" in msgs[0], repr(msgs))
+
+# R8: dev_smooth's template still follows a PDB edited in place (its key is the file
+# stamp; the water rule must not route it through pdb_text's filename-keyed cache).
+f_edit = os.path.join(TMP, "1ubq_edit.pdb")
+with open(f_hoh) as fh:
+    hoh_text = fh.read()
+with open(f_edit, "w") as fh:
+    fh.write(hoh_text)
+n_first = len(_DS._read_template(_DS._stamp(f_edit))[0])
+end = hoh_text.index("END")
+extra = _rec("HETATM", 700, "ZN", "ZN", "A", 401, 0.0, 0.0, ztop + 8.0, "ZN")
+with open(f_edit, "w") as fh:
+    fh.write(hoh_text[:end] + extra + extra.replace(" 700 ", " 701 ").replace(" 401 ", " 402 ")
+             + hoh_text[end:])
+n_second = len(_DS._read_template(_DS._stamp(f_edit))[0])
+check("R8 dev_smooth re-reads a PDB edited in place: 602 then 604 atoms",
+      n_first == 602 and n_second == 604, "first=%d second=%d" % (n_first, n_second))
 
 # --- W4: a bound HETATM calcium is kept -----------------------------------------
 f_ca = _with_extra([_rec("HETATM", 603, "CA", "CA", "A", 101, 0.0, 0.0, 0.0, "CA")], "ca")

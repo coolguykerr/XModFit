@@ -172,7 +172,8 @@ accepted and ignored. `Vol_gridcalc`/`Area_gridcalc` are retained but dead. `H` 
 (`:465-632`) recording measurements and rejected alternatives. Distinct in kind:
 * *Self-contained* — inlines its own Parratt, erf builder, sphere/slab overlap, area quadrature and
   union-volume quadrature, and does **not** use `Functions/pdb_cache.py`'s read cache (since
-  2026-12-07 it takes the shared `pdb_cache.parse_structure` parser when present, A1.19). It has its own template
+  2026-12-07 it takes the shared `pdb_cache.parse_structure` parser and `filter_waters`
+  water rule when present, A1.19 and A1.13). It has its own template
   cache `_TEMPLATE`/`_read_template` (`:369-408`) keyed on `(abspath, mtime_ns, size)` via `_stamp`
   (`:373`), so an edited-in-place PDB invalidates, plus `_SHIELD` and an `lru_cache`d `_protarea`
   (`:421`). The template is *centred* at read time (`:400`) so that `max_i(|r_i|+rad_i)` is
@@ -337,9 +338,8 @@ Pick one tuple and import it everywhere before folding in.
    (`:369-408`) with a *centred* template and an mtime-stamped key. Two consequences: the
    `pdb_cache.py` docstring's claim that every variant shares one parse is now inaccurate; and the
    same PDB will be parsed twice (once per cache) if `XLayersPDB` and `_dev_smooth` are both live.
-   Both parses go through `pdb_cache.parse_structure` since 2026-12-07 (A1.19), so they read
-   the same atoms; `_dev_smooth` still does not drop crystallographic waters (A1.13 lives in
-   `pdbread`/`pdb_text`, which it does not call).
+   Both parses go through `pdb_cache.parse_structure` and `filter_waters` since 2026-12-07
+   (A1.19, and the A1.13 gap), so they read the same atoms.
    The mtime key is arguably the better design — `pdb_cache.pdbread` keys on the filename only, so
    editing a PDB in place will *not* invalidate it (noted for `_dev_smooth` at
    `Functions/gid2d_core.py:411`).

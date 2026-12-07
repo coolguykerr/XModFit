@@ -223,6 +223,12 @@ DOD H2O TIP TIP3 TIP4 SOL T3P SPC`) is dropped with its `ANISOU`/`SIGATM`/`SIGUI
 lines; ions, ligands, `CAL` and all-HETATM files are untouched. `pdbread` warns once per
 file with the count; the viewer sends the same filtered text. No template in use changes
 (checked 2026-12-04). Regression: `validate_pdb_template.py` W1-W7.
+*Gap closed 2026-12-07:* `XLayersPDB_dev_smooth` reads its template itself, not through
+`pdbread`, so it still counted waters. Its `_read_template` now applies `filter_waters`
+to the file text it reads (not the filename-keyed `pdb_text`, so its stamp-keyed cache
+still follows a PDB edited in place) and warns the same way. No template in `Data/` or
+`../xpr-seeding-study` has waters, so no existing `_dev_smooth` result changes.
+Regression: R7, R8.
 
 **A1.19 `pdbread` collapses same-named atoms inside one residue.** [wrong-result]
 **FIXED 2026-12-07.**

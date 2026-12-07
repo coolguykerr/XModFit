@@ -1,7 +1,9 @@
 ####Please do not remove lines below####
+import io
 import math
 import os
 import sys
+import warnings
 
 import numpy as np
 from lmfit import Parameters
@@ -24,17 +26,22 @@ except ImportError:
 
 from numba import njit
 
-# The template parser that keeps every ATOM/HETATM record (fix-list A1.19). The one
-# exception to the self-containment below: without pdb_cache this falls back to plain
-# Bio.PDB, which drops atoms repeating a name in one residue (e.g. Data/Nd9.pdb).
+# The template reading shared with pdbread: the parser that keeps every ATOM/HETATM
+# record (fix-list A1.19) and the rule that drops a protein's crystallographic waters
+# (A1.13). The one exception to the self-containment below: without pdb_cache this
+# falls back to plain Bio.PDB, which drops atoms repeating a name in one residue
+# (e.g. Data/Nd9.pdb), and keeps waters.
 try:
-    from Functions.pdb_cache import parse_structure
+    from Functions.pdb_cache import parse_structure, filter_waters
 except ImportError:
     try:
-        from pdb_cache import parse_structure
+        from pdb_cache import parse_structure, filter_waters
     except ImportError:
         def parse_structure(source):
             return Bio.PDB.PDBParser(QUIET=True).get_structure('struct', source)
+
+        def filter_waters(text):
+            return text, 0
 
 # ---------------------------------------------------------------------------
 # This file is deliberately self-contained: the Parratt recursion, the erf
@@ -395,8 +402,18 @@ def _read_template(key):
         except NameError:
             ptable = get_table('elements')[['symbol', 'atomic_number', 'vdw_radius', 'atomic_weight']]
         atominfo = ptable.set_index('symbol').T.to_dict('list')
-        # every record is an atom (fix-list A1.19): the shared template parser
-        struct = parse_structure(fname)
+        # Read here, not via pdb_cache.pdb_text, whose cache is keyed on the filename
+        # alone: this cache's key is the file stamp, so an edited PDB is re-read.
+        with open(fname) as fh:
+            kept, n_dropped = filter_waters(fh.read())
+        if n_dropped:
+            warnings.warn("%s: dropped %d water atom(s) from a protein structure "
+                          "(crystallographic solvent is not protein); ions and ligands "
+                          "are kept" % (fname, n_dropped))
+            struct = parse_structure(io.StringIO(kept))
+        else:
+            # every record is an atom (fix-list A1.19): the shared template parser
+            struct = parse_structure(fname)
         atoms = list(struct.get_atoms())
         n = len(atoms)
         radius = np.zeros(n); electrons = np.zeros(n); mass = np.zeros(n)
