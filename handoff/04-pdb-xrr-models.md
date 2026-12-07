@@ -171,7 +171,8 @@ accepted and ignored. `Vol_gridcalc`/`Area_gridcalc` are retained but dead. `H` 
 **`XLayersPDB_dev_smooth`** (958 lines). A ground-up smoothness rewrite with a ~180-line docstring
 (`:465-632`) recording measurements and rejected alternatives. Distinct in kind:
 * *Self-contained* — inlines its own Parratt, erf builder, sphere/slab overlap, area quadrature and
-  union-volume quadrature, and does **not** use `Functions/pdb_cache.py`. It has its own template
+  union-volume quadrature, and does **not** use `Functions/pdb_cache.py`'s read cache (since
+  2026-12-07 it takes the shared `pdb_cache.parse_structure` parser when present, A1.19). It has its own template
   cache `_TEMPLATE`/`_read_template` (`:369-408`) keyed on `(abspath, mtime_ns, size)` via `_stamp`
   (`:373`), so an edited-in-place PDB invalidates, plus `_SHIELD` and an `lru_cache`d `_protarea`
   (`:421`). The template is *centred* at read time (`:400`) so that `max_i(|r_i|+rad_i)` is
@@ -336,6 +337,9 @@ Pick one tuple and import it everywhere before folding in.
    (`:369-408`) with a *centred* template and an mtime-stamped key. Two consequences: the
    `pdb_cache.py` docstring's claim that every variant shares one parse is now inaccurate; and the
    same PDB will be parsed twice (once per cache) if `XLayersPDB` and `_dev_smooth` are both live.
+   Both parses go through `pdb_cache.parse_structure` since 2026-12-07 (A1.19), so they read
+   the same atoms; `_dev_smooth` still does not drop crystallographic waters (A1.13 lives in
+   `pdbread`/`pdb_text`, which it does not call).
    The mtime key is arguably the better design — `pdb_cache.pdbread` keys on the filename only, so
    editing a PDB in place will *not* invalidate it (noted for `_dev_smooth` at
    `Functions/gid2d_core.py:411`).
@@ -369,7 +373,7 @@ Pick one tuple and import it everywhere before folding in.
 | 4 | `_dev_smooth`'s discretisation error law `err% ~ 0.31*fslice^2` and `~1.15*dz^2` at `cov=0.5`, giving 0.081% at `fslice=0.5, dz=0.25`, and `dz=1.0` unusable at 1.1% | `XLayersPDB_dev_smooth.py:587-598` | Richardson study of `y()` vs `dz` and `fslice` at fixed pose |
 | 5 | `protins_new = protins_old - fslice` reproduces an old `XLayersPDB` fit in `_dev_smooth` | `XLayersPDB_dev_smooth.py:563-575` | Load `Data/i2_tim3_1000_test_fitparam.par` into both models, shift `protins` by `-fslice`, compare R and the EDP |
 | 6 | The angle fold in `y()` actually constrains the pose | this document could not confirm it | `XLayersPDB.py:469-475` writes `self.params['theta'/'phi'].value`, but `:492` passes the *attributes* `self.theta, self.phi` to `ED_profrot`. `Fit.residual` (`Fit_Routines.py:~250`) writes both attribute (`self.params = func.__dict__`) and `func.params` each iteration, so the fold appears to be overwritten before it is ever read. Check whether the fold has any effect outside the MCMC path, where `customsampler.py` wraps angles independently |
-| 7 | `pdb_cache.pdbread` is byte-for-byte equivalent to the removed method | `pdb_cache.py:60-61` | Diff `pdb_cache.pdbread` against `git show origin/develop:Functions/XRR/XLayersPDB.py` lines 240-267 and assert array equality on a real PDB. `validate_perdataset_fit.py:68-86` checks cache *sharing* (miss counts across instances and a `deepcopy`) but not numerical equality |
+| 7 | `pdb_cache.pdbread` is byte-for-byte equivalent to the removed method (by design no longer true for waters, A1.13, and for templates Bio.PDB's residue model truncated, A1.19: `Nd9`, `Pr4`) | `pdb_cache.py:60-61` | Diff `pdb_cache.pdbread` against `git show origin/develop:Functions/XRR/XLayersPDB.py` lines 240-267 and assert array equality on a real PDB. `validate_perdataset_fit.py:68-86` checks cache *sharing* (miss counts across instances and a `deepcopy`) but not numerical equality |
 | 8 | The `SphereElecFrac` CSE at `XLayersPDB.py:93-97` is bit-identical to upstream | this document (algebraic reading only) | Floating-point reassociation is possible; evaluate both forms on a real template and compare exactly |
 | 9 | `_box`'s covariance-ellipse footprint is an acceptable proxy | implied by its existence | `_dev_smooth`'s docstring (`:435-441`) says the ellipse proxy inflates coverage by a factor spanning 1.024-1.215 across poses, i.e. a ~15-19% pose-dependent spread. If true, `_box`'s `cov` is not comparable to `XLayersPDB`'s. Verify against `greens_grid_n` |
 | 10 | `_H`'s factor-of-`fslice` `layarea` problem is real and not compensated elsewhere | this document (dimensional argument only) | Print `layarea` from `_G` and `_H` at the same pose/`fslice`; if `_H` is low by `1/fslice` the diagnosis holds |

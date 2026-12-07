@@ -171,7 +171,8 @@ step changes the profiles by at most 2.1e-14 (§4).
 
 - **A1.19** (new, fix list): Bio.PDB collapses same-named atoms inside one residue, so
   `Data/Nd9.pdb` and `Data/Pr4.pdb` read as 5 and 2 atoms instead of 131 and 69. Not
-  fixed here; W3b pins today's counts.
+  fixed here; W3b pinned today's counts. **Fixed 2026-12-07** (fix list A1.19); W3b
+  now expects 131 and 69.
 - **Upstream `requirements.txt` was not installable:** `xraydb==4.5.4` needs
   `SQLAlchemy>=2.0.1`, the file pins 1.4.32. An add-on file cannot override a pin, so the
   one line became `xraydb==4.4.7` (contrary to §1's "do not touch upstream files" and §5's

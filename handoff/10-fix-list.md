@@ -225,13 +225,28 @@ file with the count; the viewer sends the same filtered text. No template in use
 (checked 2026-12-04). Regression: `validate_pdb_template.py` W1-W7.
 
 **A1.19 `pdbread` collapses same-named atoms inside one residue.** [wrong-result]
+**FIXED 2026-12-07.**
 Found 2026-12-04 by spec 32's W3. `Data/Nd9.pdb` (131 HETATM records) and `Data/Pr4.pdb`
-(69) put every atom in the one residue `UNL 1`; Bio.PDB keeps a single atom per atom
-name within a residue (QUIET hides the warning), so `pdbread` returns **5 and 2 atoms**.
-Any XLayersPDB-family fit on these clusters uses a fraction of their electrons. Proteins
-are unaffected (atom names are unique per residue). *Fix:* read coordinates per record
-rather than through `Bio.PDB`'s residue model, or renumber residues on read; W3b pins
-today's 5/2 and must be updated with the fix.
+(69) read as **5 and 2 atoms** (88 and 12 electrons of 1356 and 670), so any
+XLayersPDB-family fit on these clusters used a fraction of their electrons.
+*Cause (two mechanisms, both in Bio.PDB's residue model, both silent under QUIET):*
+(1) a record whose atom name is already in its residue, with a blank altloc, is refused
+by `Residue.add` and discarded (Open Babel writes every carbon as `C` in one `UNL`
+residue); (2) a HETERO residue whose records resume after another residue's is built
+anew, refused by the chain, and filled while detached, so all its later atoms are lost
+(both files alternate `UNL 1` and `UNL 2`). The earlier note blamed only (1).
+*Fix:* `pdb_cache.parse_structure`, a `PDBParser` with a `StructureBuilder` subclass that
+keeps a repeated name under a unique internal id (the atom's `name`, hence the element
+guess and the `CAL` override, is untouched) and resumes a re-entered hetero residue, as
+Bio.PDB already does for a standard one. Everything Bio.PDB does not discard (altlocs,
+still one atom at the highest occupancy; disordered residues; models) is unchanged.
+Used by `pdbread`, so by every XLayersPDB variant, `pdb_geometry` and the XPR backend,
+and by `XLayersPDB_dev_smooth` (which falls back to plain Bio.PDB only when run without
+`pdb_cache`, keeping it droppable on its own). *Measured:* of the 23 templates in `Data/`
+and `../xpr-seeding-study`, only `Nd9` and `Pr4` change, identically under Bio.PDB 1.80
+(cmc-py39) and 1.81 (cmcars). Any saved fit on `Nd9`/`Pr4` was made with 5 or 2 atoms
+and needs refitting. Upstream's ASAXS reader has the same defect (B12).
+Regression: `validate_pdb_template.py` W3b, R1-R6.
 
 **A1.14 Re-enable the centre-of-mass step in `ED_profrot` before the fold-in.**
 [deliberate, must be reverted] **REFUTED 2026-12-04 (spec 32 §4): no code change.**
@@ -684,7 +699,12 @@ upstream. **`requirements.txt` cannot be installed** (found 2026-12-04, spec 32)
 it pins `xraydb==4.5.4`, which requires `SQLAlchemy>=2.0.1`, next to `SQLAlchemy==1.4.32`.
 Fixed here with the one line `xraydb==4.4.7`; offer upstream the same line (or
 SQLAlchemy 2, untested). Its unpinned `greenlet` also resolves to a source-only release
-on Python 3.9 / Windows; pinned in the fork's `requirements_fork.txt`. `xraydb/` contains only `__pycache__` with seven orphan `.pyc` and no
+on Python 3.9 / Windows; pinned in the fork's `requirements_fork.txt`. **Upstream's
+own PDB readers lose atoms the way A1.19 did** (found 2026-12-07): the ASAXS model
+`Functions/ASAXS/ForMol_Uniform_Edep.readPDB`, whose default template is `Data/Pr4.pdb`,
+and `utils.pdb2xyz` both parse through a plain `Bio.PDB.PDBParser`, so `Pr4` reads as
+2 atoms of 69 there and `Nd9` as 5 of 131. Not changed here (upstream-owned files);
+offer upstream `pdb_cache.parse_structure`, or its builder. `xraydb/` contains only `__pycache__` with seven orphan `.pyc` and no
 `__init__.py`; `xraydb_bak/` is 10.3 MB, tracked upstream, referenced by nothing.
 
 **B13. A PDB preparation step for the XLayersPDB family.**

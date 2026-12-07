@@ -24,6 +24,18 @@ except ImportError:
 
 from numba import njit
 
+# The template parser that keeps every ATOM/HETATM record (fix-list A1.19). The one
+# exception to the self-containment below: without pdb_cache this falls back to plain
+# Bio.PDB, which drops atoms repeating a name in one residue (e.g. Data/Nd9.pdb).
+try:
+    from Functions.pdb_cache import parse_structure
+except ImportError:
+    try:
+        from pdb_cache import parse_structure
+    except ImportError:
+        def parse_structure(source):
+            return Bio.PDB.PDBParser(QUIET=True).get_structure('struct', source)
+
 # ---------------------------------------------------------------------------
 # This file is deliberately self-contained: the Parratt recursion, the erf
 # profile builder, the sphere/slab overlap, the projected-area quadrature and
@@ -383,7 +395,8 @@ def _read_template(key):
         except NameError:
             ptable = get_table('elements')[['symbol', 'atomic_number', 'vdw_radius', 'atomic_weight']]
         atominfo = ptable.set_index('symbol').T.to_dict('list')
-        struct = Bio.PDB.PDBParser(QUIET=True).get_structure('struct', fname)
+        # every record is an atom (fix-list A1.19): the shared template parser
+        struct = parse_structure(fname)
         atoms = list(struct.get_atoms())
         n = len(atoms)
         radius = np.zeros(n); electrons = np.zeros(n); mass = np.zeros(n)

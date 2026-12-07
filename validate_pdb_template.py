@@ -6,6 +6,11 @@ Spec 32 (handoff/32-spec-wrong-results-and-setup.md):
   W1-W7  A1.13: crystallographic waters are dropped from a PROTEIN structure, in
          Functions/pdb_cache.pdbread and in the text the 3-D viewer sends, while
          ions, ligands and all-HETATM clusters (Data/Nd9.pdb, Data/Pr4.pdb) are kept.
+  R1-R6  A1.19: every ATOM/HETATM record is read as an atom -- Bio.PDB's residue model
+         used to discard atoms repeating a name inside one residue and every atom of
+         a hetero residue re-entered after another residue -- while altlocs still
+         count once and every template that read correctly reads the same.
+  T0-T2  A1.14: the disabled centring step changes nothing.
 
 Fixtures are written to a temp directory from Data/1ubq.pdb; nothing is written into
 the repo.
@@ -50,10 +55,10 @@ UBQ = os.path.join(ROOT, "Data", "1ubq.pdb")
 TMP = tempfile.mkdtemp(prefix="xmf_pdbtpl_")
 
 
-def _rec(kind, serial, name, resname, chain, resseq, x, y, z, elem):
+def _rec(kind, serial, name, resname, chain, resseq, x, y, z, elem, altloc=" ", occ=1.0):
     """One ATOM/HETATM record; resname occupies columns 18-21 (4-char names fit)."""
-    return ("%-6s%5d %-4s %-4s%1s%4d    %8.3f%8.3f%8.3f%6.2f%6.2f          %2s\n"
-            % (kind, serial, name, resname, chain, resseq, x, y, z, 1.0, 0.0, elem))
+    return ("%-6s%5d %-4s%1s%-4s%1s%4d    %8.3f%8.3f%8.3f%6.2f%6.2f          %2s\n"
+            % (kind, serial, name, altloc, resname, chain, resseq, x, y, z, occ, 0.0, elem))
 
 
 def _anisou(serial, name, resname, chain, resseq, elem):
@@ -103,11 +108,8 @@ check("W2 exactly one water warning, naming 3 atoms",
       len(msgs) == 1 and "dropped 3" in msgs[0], repr(msgs))
 
 # --- W3: all-HETATM clusters untouched, no warning ------------------------------
-# The water rule must keep all 131 / 69 records (W3a). What pdbread then returns is
-# "exactly as before" (W3b): Bio.PDB collapses atoms sharing a name inside the one
-# UNL residue these files use, so today it yields 5 / 2 atoms -- a separate,
-# pre-existing defect (fix-list A1.19), deliberately not changed here.
-_BEFORE = {"Nd9.pdb": 5, "Pr4.pdb": 2}
+# The water rule keeps all 131 / 69 records (W3a), and pdbread reads every one of them
+# (W3b; before fix-list A1.19 Bio.PDB's residue model collapsed them to 5 / 2 atoms).
 for name, n_rec in (("Nd9.pdb", 131), ("Pr4.pdb", 69)):
     path = os.path.join(ROOT, "Data", name)
     with open(path) as fh:
@@ -115,9 +117,90 @@ for name, n_rec in (("Nd9.pdb", 131), ("Pr4.pdb", 69)):
     check("W3a %s: water rule keeps all %d records" % (name, n_rec),
           n == 0 and _n_atoms(kept) == n_rec, "dropped=%d kept=%d" % (n, _n_atoms(kept)))
     arrays, msgs = _read_recording(path)
-    check("W3b %s: pdbread unchanged (%d atoms), no water warning" % (name, _BEFORE[name]),
-          len(arrays[0]) == _BEFORE[name] and not msgs,
+    check("W3b %s: pdbread reads all %d atoms, no water warning" % (name, n_rec),
+          len(arrays[0]) == n_rec and not msgs,
           "n=%d msgs=%r" % (len(arrays[0]), msgs))
+
+
+# --- R1-R6: every record is an atom (fix-list A1.19) -----------------------------
+def _record_xyz(text):
+    return np.array(sorted((float(ln[30:38]), float(ln[38:46]), float(ln[46:54]))
+                           for ln in text.splitlines()
+                           if ln.startswith(("ATOM  ", "HETATM"))))
+
+
+def _read_xyz(arrays):
+    return np.array(sorted(zip(*(np.round(a, 3) for a in arrays[:3]))))
+
+
+# Nd9: 80 C, 42 O, 9 Nd -> 80*6 + 42*8 + 9*60; Pr4: 43 C, 22 O, 4 Pr -> 43*6 + 22*8 + 4*59
+for name, n_el in (("Nd9.pdb", 1356), ("Pr4.pdb", 670)):
+    path = os.path.join(ROOT, "Data", name)
+    arrays = pc.pdbread(path)
+    with open(path) as fh:
+        want = _record_xyz(fh.read())
+    got = _read_xyz(arrays)
+    check("R1 %s: the atoms read are exactly the file's records, %d electrons" % (name, n_el),
+          got.shape == want.shape and np.allclose(got, want, atol=1e-3)
+          and float(np.sum(arrays[3])) == n_el,
+          "n=%d electrons=%g" % (len(arrays[0]), float(np.sum(arrays[3]))))
+
+# R2: a ligand repeating atom names in one residue, blank element columns (the element
+# is still guessed from the original name) and two CAL atoms (the calcium override).
+lig = [_rec("HETATM", 603 + k, " C1", "LIG", "A", 301, 2.0 * k, 0.0, ztop + 12.0, "")
+       for k in range(3)]
+lig += [_rec("HETATM", 606 + k, "CAL", "LIG", "A", 301, 2.0 * k, 3.0, ztop + 12.0, "")
+        for k in range(2)]
+arrays = pc.pdbread(_with_extra(lig, "dupnames"))
+check("R2 repeated names in one residue: 602 + 5 atoms, electrons 6,6,6,20,20",
+      len(arrays[0]) == 607 and list(arrays[3][-5:]) == [6, 6, 6, 20, 20],
+      "n=%d last=%s" % (len(arrays[0]), list(arrays[3][-5:])))
+
+# R3: a hetero residue re-entered after another residue keeps its later atoms.
+reent = [_rec("HETATM", 603, " O1", "LIG", "A", 302, 0.0, 0.0, ztop + 14.0, "O"),
+         _rec("HETATM", 604, " O1", "LIG", "A", 303, 2.0, 0.0, ztop + 14.0, "O"),
+         _rec("HETATM", 605, " O2", "LIG", "A", 302, 4.0, 0.0, ztop + 14.0, "O"),
+         _rec("HETATM", 606, " O1", "LIG", "A", 302, 6.0, 0.0, ztop + 14.0, "O")]
+arrays = pc.pdbread(_with_extra(reent, "reentry"))
+check("R3 a re-entered hetero residue: 602 + 4 atoms",
+      len(arrays[0]) == 606, "n=%d" % len(arrays[0]))
+
+# R4: alternate locations still count once, at the higher-occupancy position.
+alt = [_rec("HETATM", 603, " N1", "LIG", "A", 304, 0.0, 0.0, ztop + 16.0, "N", "A", 0.4),
+       _rec("HETATM", 604, " N1", "LIG", "A", 304, 1.0, 0.0, ztop + 16.0, "N", "B", 0.6)]
+arrays = pc.pdbread(_with_extra(alt, "altloc"))
+check("R4 an A/B altloc pair is one atom, at the 0.6-occupancy position",
+      len(arrays[0]) == 603 and arrays[0][-1] == np.float32(1.0),
+      "n=%d x=%s" % (len(arrays[0]), arrays[0][-1]))
+
+# R5: every other template in Data/ reads exactly as a plain Bio.PDB parse of its text.
+import glob  # noqa: E402
+import io  # noqa: E402
+import Bio.PDB  # noqa: E402
+
+bad = []
+others = [f for f in sorted(glob.glob(os.path.join(ROOT, "Data", "*.pdb")))
+          if os.path.basename(f) not in ("Nd9.pdb", "Pr4.pdb")]
+for f in others:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        arrays = pc.pdbread(f)
+        plain = Bio.PDB.PDBParser(QUIET=True).get_structure("s", io.StringIO(pc.pdb_text(f)[0]))
+    xyz = np.array([a.coord for a in plain.get_atoms()])
+    if not (xyz.shape[0] == len(arrays[0]) and np.array_equal(xyz[:, 0], arrays[0])
+            and np.array_equal(xyz[:, 1], arrays[1]) and np.array_equal(xyz[:, 2], arrays[2])):
+        bad.append(os.path.basename(f))
+check("R5 the %d other Data/*.pdb templates read as before" % len(others),
+      len(others) > 0 and not bad, repr(bad))
+
+# R6: XLayersPDB_dev_smooth reads its template through the same parser.
+from Functions.XRR import XLayersPDB_dev_smooth as _DS  # noqa: E402
+
+nd9 = os.path.join(ROOT, "Data", "Nd9.pdb")
+tpl = _DS._read_template(_DS._stamp(nd9))
+check("R6 XLayersPDB_dev_smooth reads Nd9 as 131 atoms, 1356 electrons",
+      len(tpl[0]) == 131 and float(np.sum(tpl[3])) == 1356,
+      "n=%d electrons=%g" % (len(tpl[0]), float(np.sum(tpl[3]))))
 
 # --- W4: a bound HETATM calcium is kept -----------------------------------------
 f_ca = _with_extra([_rec("HETATM", 603, "CA", "CA", "A", 101, 0.0, 0.0, 0.0, "CA")], "ca")

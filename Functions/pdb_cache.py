@@ -32,6 +32,8 @@ from functools import lru_cache
 
 import numpy as np
 import Bio.PDB
+from Bio.PDB.PDBExceptions import PDBConstructionException
+from Bio.PDB.StructureBuilder import StructureBuilder
 
 # Residue names treated as water (compared on the stripped name, PDB columns 18-21,
 # so the 4-character MD names fit). Spec 32 §2 / fix-list A1.13.
@@ -75,6 +77,63 @@ def filter_waters(text):
     if n == 0:
         return text, 0
     return ''.join(kept), n
+
+
+class _EveryRecordBuilder(StructureBuilder):
+    """Bio.PDB's builder, except that no ATOM/HETATM record is thrown away.
+
+    Fix-list A1.19. Bio.PDB's residue model discards, under ``PERMISSIVE`` (and
+    ``QUIET`` hides the warning), two kinds of record that are real atoms:
+
+      * an atom whose name is already present in its residue, with a blank altloc
+        (Open Babel writes clusters as one ``UNL`` residue with every carbon ``C``);
+      * every atom of a HETERO residue whose records resume after another residue's,
+        because the re-entered residue is built anew, refused by the chain, and
+        filled while detached.
+
+    ``Data/Nd9.pdb`` (131 records) and ``Data/Pr4.pdb`` (69) hit both and read as 5
+    and 2 atoms. Here a repeated name is kept under a unique internal id (``name``,
+    hence the element guess and the ``CAL`` override, is untouched), and a re-entered
+    hetero residue is resumed, as Bio.PDB already does for a standard residue.
+    Everything Bio.PDB does not discard -- altlocs, which still count once at the
+    highest occupancy, disordered residues, models -- goes through it unchanged.
+    """
+
+    def init_residue(self, resname, field, resseq, icode):
+        if field != " ":
+            res_id = ("H_" + resname if field == "H" else field, resseq, icode)
+            if self.chain is not None and self.chain.has_id(res_id):
+                self.residue = self.chain[res_id]
+                return
+        super().init_residue(resname, field, resseq, icode)
+
+    def init_atom(self, name, coord, b_factor, occupancy, altloc, fullname, *args, **kw):
+        try:
+            super().init_atom(name, coord, b_factor, occupancy, altloc, fullname,
+                              *args, **kw)
+        except PDBConstructionException:
+            # Only the blank-altloc ``residue.add`` refusing a repeated name is
+            # rescued; ``self.atom`` is then the atom just built and not yet added.
+            residue, atom = self.residue, self.atom
+            if (altloc != " " or residue is None or atom is None
+                    or not residue.has_id(atom.get_id())
+                    or residue[atom.get_id()] is atom):
+                raise
+            k = 2
+            while residue.has_id("%s#%d" % (atom.get_id(), k)):
+                k += 1
+            atom.id = "%s#%d" % (atom.get_id(), k)
+            residue.add(atom)
+
+
+def parse_structure(source):
+    """Bio.PDB structure of ``source`` (a path or a text stream), every record kept.
+
+    The one parser for templates (``pdbread`` and ``XLayersPDB_dev_smooth``); see
+    :class:`_EveryRecordBuilder`.
+    """
+    parser = Bio.PDB.PDBParser(QUIET=True, structure_builder=_EveryRecordBuilder())
+    return parser.get_structure('struct', source)
 
 
 @lru_cache(maxsize=32)
@@ -156,19 +215,20 @@ def pdbread(fname):
     Crystallographic waters of a protein structure are not read (spec 32, fix-list
     A1.13; the rule is :func:`filter_waters`), and a warning names how many were
     dropped. A file with nothing to drop is parsed from disk exactly as before.
+
+    Every other ATOM/HETATM record is an atom, including names repeated inside one
+    residue and re-entered hetero residues (fix-list A1.19, :func:`parse_structure`).
     """
     atominfo = _element_table()
-    pdbcode = 'struct'
 
-    pdbparser = Bio.PDB.PDBParser(QUIET=True)
     kept, n_dropped = pdb_text(fname)
     if n_dropped:
         warnings.warn("%s: dropped %d water atom(s) from a protein structure "
                       "(crystallographic solvent is not protein); ions and ligands "
                       "are kept" % (fname, n_dropped))
-        struct = pdbparser.get_structure(pdbcode, io.StringIO(kept))
+        struct = parse_structure(io.StringIO(kept))
     else:
-        struct = pdbparser.get_structure(pdbcode, fname)
+        struct = parse_structure(fname)
 
     radius = np.zeros(len(list(struct.get_atoms())))
     electrons = np.zeros(len(list(struct.get_atoms())))
