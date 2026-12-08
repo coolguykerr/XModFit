@@ -247,14 +247,15 @@ def build_orientation_grid(thetares=10):
 def seed_thetaphi_from_costmap(cells, phires, thetares, cell_chi2, ndata, ndof,
                                nwalkers, rng, temperature=SEED_TEMPERATURE,
                                uniform_frac=SEED_UNIFORM_FRAC,
-                               walkers_per_basin=WALKERS_PER_BASIN):
+                               walkers_per_basin=WALKERS_PER_BASIN, return_basins=False):
     """Turn an orientation cost map into per-walker (theta, phi) draws.
 
     Composes the pure seed helpers exactly as ``Minimizer.emcee``'s single-pair
     block does (area-weighted tempered categorical + inverse-CDF + guaranteed
     basin walkers + intra-cell jitter). ``cell_chi2`` is aligned to ``cells``
     (least_squares cost == chi^2/2). Returns ``(theta_draw, phi_draw)`` arrays of
-    length ``nwalkers``. Reused by the joint per-dataset seeder."""
+    length ``nwalkers`` (and the number of detected basins with ``return_basins``).
+    Reused by the joint per-dataset seeder."""
     cell_ti = np.array([c[0] for c in cells])
     cell_pi = np.array([c[1] for c in cells])
     cell_theta = np.array([c[2] for c in cells], dtype=float)
@@ -282,6 +283,8 @@ def seed_thetaphi_from_costmap(cells, phires, thetares, cell_chi2, ndata, ndof,
         ci = int(walker_cells[w])
         theta_draw[w] = float(np.clip(cell_theta[ci] + (rng.rand() - 0.5) * thetares, 0.0, 180.0))
         phi_draw[w] = float((cell_phi[ci] + (rng.rand() - 0.5) * cell_dphi[ci]) % 360.0)
+    if return_basins:
+        return theta_draw, phi_draw, len(basins)
     return theta_draw, phi_draw
 
 
@@ -2014,6 +2017,7 @@ class Minimizer:
                                                     cell_phi, cell_chi2,
                                                     len(thetameshrange),
                                                     rel_tol=SEED_BASIN_REL_TOL)
+                self._seed_basins = len(basins)     # WS6 (spec 34 5.7): read by JointFit
                 if basins:
                     per = max(int(walkers_per_basin), 1)
                     forced = []

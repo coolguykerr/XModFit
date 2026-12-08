@@ -41,6 +41,7 @@ plain Python for validation.
 import contextlib
 import numpy as np
 from lmfit import fit_report, Minimizer, Parameters
+from lmfit.minimizer import SEED_UNIFORM_FRAC, WALKERS_PER_BASIN, SEED_BASIN_REL_TOL
 from Fit_Routines import _window_indices   # one definition of the x window
 
 try:
@@ -1183,6 +1184,8 @@ class JointFit(QObject):
                                col[d['phi']] if d['phi'] is not None else None))
 
         thetameshrange, phires, phimeshrange, cells = _mz.build_orientation_grid(thetares=10)
+        ufrac, kpb = getattr(self, '_seed_knobs', (SEED_UNIFORM_FRAC, WALKERS_PER_BASIN))
+        nbasins = []
 
         # per-dataset cost maps M_i (single-model scans, shared structure pinned)
         Mi, ndata_i, ndof_i = {}, {}, {}
@@ -1216,11 +1219,13 @@ class JointFit(QObject):
         if lay['both_shared']:
             tcol = col[ds[0]['theta']]; pcol = col[ds[0]['phi']]
             combined = np.sum([Mi[i] for i in Mi], axis=0)
-            th, ph = _mz.seed_thetaphi_from_costmap(
+            th, ph, nb = _mz.seed_thetaphi_from_costmap(
                 cells, phires, 10, combined,
                 ndata=sum(ndata_i.values()), ndof=sum(ndof_i.values()),
-                nwalkers=nwalkers, rng=rng, temperature=temperature)
+                nwalkers=nwalkers, rng=rng, temperature=temperature,
+                uniform_frac=ufrac, walkers_per_basin=kpb, return_basins=True)
             p0[:, tcol] = th; p0[:, pcol] = ph
+            self._seed_basins = int(nb)
             return p0, angleindex, anglepairs
 
         theta_members, phi_members = {}, {}
@@ -1238,9 +1243,11 @@ class JointFit(QObject):
                 continue
             tcol, pcol = col[tk], col[pk]
             if len(theta_members[tcol]) == 1 and len(phi_members[pcol]) == 1:
-                th, ph = _mz.seed_thetaphi_from_costmap(
+                th, ph, nb = _mz.seed_thetaphi_from_costmap(
                     cells, phires, 10, Mi[i], ndata_i[i], ndof_i[i],
-                    nwalkers, rng, temperature)
+                    nwalkers, rng, temperature, uniform_frac=ufrac,
+                    walkers_per_basin=kpb, return_basins=True)
+                nbasins.append(int(nb))
                 p0[:, tcol] = th; p0[:, pcol] = ph
                 done_t.add(tcol); done_p.add(pcol)
 
@@ -1248,22 +1255,26 @@ class JointFit(QObject):
         for tcol, members in theta_members.items():
             if tcol in done_t or len(members) < 2:
                 continue
-            self._seed_shared_axis(
+            nbasins.append(self._seed_shared_axis(
                 p0, members, ds, col, Mi, ndata_i, ndof_i, thetameshrange, phires,
                 phimeshrange, cells, nwalkers, rng, temperature, shared='theta',
-                shared_col=tcol, done_other=done_p)
+                shared_col=tcol, done_other=done_p, seed_uniform_frac=ufrac,
+                walkers_per_basin=kpb))
             done_t.add(tcol)
 
         # (3) shared phi + per-dataset theta (mixed): marginal phi + conditional theta_i
         for pcol, members in phi_members.items():
             if pcol in done_p or len(members) < 2:
                 continue
-            self._seed_shared_axis(
+            nbasins.append(self._seed_shared_axis(
                 p0, members, ds, col, Mi, ndata_i, ndof_i, thetameshrange, phires,
                 phimeshrange, cells, nwalkers, rng, temperature, shared='phi',
-                shared_col=pcol, done_other=done_t)
+                shared_col=pcol, done_other=done_t, seed_uniform_frac=ufrac,
+                walkers_per_basin=kpb))
             done_p.add(pcol)
 
+        # the largest count over the seeded angle pairs / shared axes (spec 34 5.7)
+        self._seed_basins = max(nbasins) if nbasins else None
         return p0, angleindex, anglepairs
 
     def _resample_regular(self, chi2, thetameshrange, phires, phimeshrange, cells, nphi=72):
@@ -1284,9 +1295,16 @@ class JointFit(QObject):
 
     def _seed_shared_axis(self, p0, members, ds, col, Mi, ndata_i, ndof_i,
                           thetameshrange, phires, phimeshrange, cells, nwalkers, rng,
-                          temperature, shared, shared_col, done_other, nphi=72):
+                          temperature, shared, shared_col, done_other, nphi=72,
+                          seed_uniform_frac=SEED_UNIFORM_FRAC,
+                          walkers_per_basin=WALKERS_PER_BASIN):
         """Seed a SHARED angle (marginalized over the other, summed across members)
-        and each member's per-dataset OTHER angle conditional on the shared draw."""
+        and each member's per-dataset OTHER angle conditional on the shared draw.
+
+        B7 (spec 34 5.6): basins are detected on the summed shared-axis cost (a 1-D
+        detector, ``_axis_basins``) and each gets ``walkers_per_basin`` walkers, capped at
+        half the walkers, as the in-emcee block does for a (theta, phi) pair. Returns the
+        number of detected basins."""
         from lmfit import minimizer as _mz
         nt = len(thetameshrange)
         # regular maps per member: rows=theta, cols=phi
@@ -1312,8 +1330,16 @@ class JointFit(QObject):
             svals, sres = phivals, 360.0 / nphi
 
         chimin = np.min(c_shared) / max(ndata_sum - ndof_sum, 1)
-        probs = _mz._seed_cell_probs(c_shared, area, chimin, temperature=temperature)
+        probs = _mz._seed_cell_probs(c_shared, area, chimin, temperature=temperature,
+                                     uniform_frac=seed_uniform_frac)
         sidx = _mz._inverse_cdf_draw(probs, nwalkers, rng)
+        basins = self._axis_basins(c_shared, svals, wrap=(shared == 'phi'),
+                                   merge=15.0 if shared == 'theta' else 25.0)
+        if basins:
+            per = max(int(walkers_per_basin), 1)
+            forced = [b for b in basins for _ in range(per)][:max(nwalkers // 2, 1)]
+            sidx = np.array(sidx)
+            sidx[:len(forced)] = forced
         sdraw = svals[sidx] + (rng.random_sample(nwalkers) - 0.5) * sres
         sdraw = np.clip(sdraw, 0, 180) if shared == 'theta' else (sdraw % 360.0)
         p0[:, shared_col] = sdraw
@@ -1337,6 +1363,40 @@ class JointFit(QObject):
             odraw = (odraw % 360.0) if shared == 'theta' else np.clip(odraw, 0, 180)
             p0[:, ocol] = odraw
             done_other.add(ocol)
+        return len(basins)
+
+    @staticmethod
+    def _axis_basins(cost, vals, wrap, merge, rel_tol=SEED_BASIN_REL_TOL):
+        """Indices of the basins of a 1-D orientation cost (lmfit.minimizer.
+        _detect_orientation_basins on one axis): a finite point no higher than its
+        neighbours (wrapped for phi) whose relative excess over the global minimum is
+        <= ``rel_tol``; minima within ``merge`` degrees are one basin, keeping the
+        lowest."""
+        c = np.asarray(cost, dtype=float)
+        v = np.asarray(vals, dtype=float)
+        n = len(c)
+        fin = np.isfinite(c)
+        if not fin.any():
+            return []
+        gmin = float(np.min(c[fin]))
+        cand = []
+        for k in range(n):
+            if not fin[k]:
+                continue
+            if wrap:
+                nb = [c[(k - 1) % n], c[(k + 1) % n]] if n > 1 else []
+            else:
+                nb = ([c[k - 1]] if k > 0 else []) + ([c[k + 1]] if k < n - 1 else [])
+            if nb and c[k] <= np.min(nb) + 1e-12 \
+                    and (c[k] - gmin) / (abs(gmin) + 1e-12) <= rel_tol:
+                cand.append(k)
+        kept = []
+        for k in sorted(cand, key=lambda i: c[i]):
+            d = [abs(((v[k] - v[j] + 180.0) % 360.0) - 180.0) if wrap else abs(v[k] - v[j])
+                 for j in kept]
+            if all(x > merge for x in d):
+                kept.append(k)
+        return kept
 
     _FALLBACK_WARNING = ("parallel MCMC setup failed (traceback above); sampling ran "
                          "serial on one core")
@@ -1468,7 +1528,9 @@ class JointFit(QObject):
 
     def set_emcee_minimizer(self, fit_scale='Linear', emcee_walkers=100, emcee_steps=100,
                             emcee_cores=1, emcee_burn=0, reuse_sampler=False, emcee_thin=1,
-                            backend=None, seed_temperature=1.0, seed_mode='joint'):
+                            backend=None, seed_temperature=1.0, seed_mode='joint',
+                            seed_uniform_frac=SEED_UNIFORM_FRAC,
+                            walkers_per_basin=WALKERS_PER_BASIN):
         """Build a Minimizer configured for emcee on the JOINT objective.
 
         Samples the global master_params via the whitened/concatenated joint residual.
@@ -1479,6 +1541,10 @@ class JointFit(QObject):
         (so theta/phi wrap -- else phi random-walks unbounded). That path is SERIAL.
         Otherwise the generic sampler path is used; the no-covariance branch may run
         parallel via a picklable JointLogProb."""
+        # the seeding knobs (B7, spec 34 5.6) for the precomputed seeds; perform_fit
+        # passes them to Minimizer.emcee for the in-emcee joint scan
+        self._seed_knobs = (float(seed_uniform_frac), int(walkers_per_basin))
+        self._seed_basins = None
         # no prior fit (e.g. a reopened fit whose data were not all found): sample from
         # the current values; perform_fit has already said C is the data-based one
         self.emcee_params = (self.result.params if self.result is not None
@@ -1597,7 +1663,8 @@ class JointFit(QObject):
                     maxiter=1000, emcee_walkers=100, emcee_steps=100, emcee_burn=0,
                     emcee_cores=1, reuse_sampler=False, emcee_thin=1, backend=None,
                     ranges=None, seed_temperature=1.0, seed_mode='joint',
-                    covariance_mode=None, **fit_kws):
+                    covariance_mode=None, seed_uniform_frac=SEED_UNIFORM_FRAC,
+                    walkers_per_basin=WALKERS_PER_BASIN, **fit_kws):
         """Run a joint fit. Least-squares family as before; emcee samples the
         joint objective, in PARALLEL across ``emcee_cores`` when >1 (a picklable
         JointLogProb attached by set_emcee_minimizer; under the covariance it carries
@@ -1736,7 +1803,8 @@ class JointFit(QObject):
                     fit_scale=fit_scale, emcee_walkers=emcee_walkers, emcee_steps=emcee_steps,
                     emcee_cores=emcee_cores, emcee_burn=emcee_burn, reuse_sampler=reuse_sampler,
                     emcee_thin=emcee_thin, backend=backend, seed_temperature=seed_temperature,
-                    seed_mode=seed_mode)
+                    seed_mode=seed_mode, seed_uniform_frac=seed_uniform_frac,
+                    walkers_per_basin=walkers_per_basin)
                 # Parallel whenever set_emcee_minimizer attached the picklable objective
                 # (with or without the covariance, spec 34 5.3); else serial.
                 _workers = emcee_cores if (isinstance(emcee_cores, int) and emcee_cores > 1
@@ -1744,7 +1812,10 @@ class JointFit(QObject):
                 self.result = self.fitter.minimize(
                     method='emcee', params=self.emcee_params, burn=0, steps=emcee_steps,
                     thin=emcee_thin, is_weighted=('w/o' not in fit_scale), nwalkers=emcee_walkers,
-                    workers=_workers, reuse_sampler=reuse_sampler)
+                    workers=_workers, reuse_sampler=reuse_sampler,
+                    seed_uniform_frac=seed_uniform_frac, walkers_per_basin=walkers_per_basin)
+                if getattr(self.fitter, '_seed_basins', None) is not None:
+                    self._seed_basins = int(self.fitter._seed_basins)   # the in-emcee scan
                 ok = not (self.fit_abort or getattr(self.result, 'aborted', False))
             finally:
                 self._close_mcmc_pool(ok)           # also on an abort or an exception

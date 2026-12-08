@@ -348,8 +348,159 @@ def section_C():
           'iteration %d' % CustomHDFBackend(path).iteration)
 
 
+def two_well(theta, phi, wells=((40.0, 90.0), (130.0, 270.0))):
+    """Synthetic orientation cost with two equal-depth wells."""
+    out = []
+    for (t0, p0) in wells:
+        dp = ((phi - p0 + 180.0) % 360.0) - 180.0
+        out.append(10.0 * ((theta - t0) / 20.0) ** 2 + 10.0 * (dp / 40.0) ** 2)
+    return 50.0 + min(out)
+
+
+def b1_shared_axis(k=3, nwalkers=20):
+    """_seed_shared_axis on a synthetic shared-theta map (minima at theta 40 and 130)."""
+    from lmfit import minimizer as MZ
+    jf = make_prot_jf('mixed')
+    tm, phires, pm, cells = MZ.build_orientation_grid(thetares=10)
+    Mi = {i: np.array([two_well(c[2], c[3]) for c in cells]) for i in (0, 1)}
+    ds = [{'theta': 'theta', 'phi': 'd0_phi'}, {'theta': 'theta', 'phi': 'd1_phi'}]
+    col = {'theta': 0, 'd0_phi': 1, 'd1_phi': 2}
+    p0 = np.zeros((nwalkers, 3))
+    out = jf._seed_shared_axis(p0, [0, 1], ds, col, Mi, {0: 60, 1: 60}, {0: 3, 1: 3}, tm, phires,
+                               pm, cells, nwalkers, np.random.RandomState(0), 1.0,
+                               shared='theta', shared_col=0, done_other=set(),
+                               seed_uniform_frac=0.1, walkers_per_basin=k)
+    return out, p0
+
+
+def capture_p0(jf, run):
+    """p0 handed to the sampler (custom_run_mcmc intercepted), then stop."""
+    import lmfit.customsampler as CS
+    orig = CS.CustomSampler.custom_run_mcmc
+    rec = {}
+
+    def stop(sampler, p0, *a, **k):
+        rec['p0'] = np.array(p0, float)
+        raise _Stop()
+
+    CS.CustomSampler.custom_run_mcmc = stop
+    try:
+        run()
+    except _Stop:
+        pass
+    finally:
+        CS.CustomSampler.custom_run_mcmc = orig
+    return rec.get('p0')
+
+
+def synthetic_maps():
+    """Patch both scan workers to return the two-well map (no model evaluation)."""
+    import pdb_seed_worker as PSW
+    import pdb_joint_seed_worker as PJS
+    o1, o2 = PSW.map_cell_costs, PJS.map_cell_costs
+    PSW.map_cell_costs = lambda cells, *a, **k: [(c[0], c[1], two_well(c[2], c[3])) for c in cells]
+    PJS.map_cell_costs = lambda cells, *a, **k: [(c[0], c[1], two_well(c[2], c[3])) for c in cells]
+
+    def restore():
+        PSW.map_cell_costs, PJS.map_cell_costs = o1, o2
+    return restore
+
+
 def section_B():
-    check('B0 section B implemented (Task 7)', False)
+    import lmfit.minimizer as MZ
+    out, p0 = b1_shared_axis()
+    n = out if isinstance(out, int) else None
+    check('B1 two basins detected on the shared axis', n == 2, 'returned %r' % (out,))
+    th = p0[:, 0]
+    counts = [int(np.sum(np.abs(th - t0) <= 7.5)) for t0 in (40.0, 130.0)]
+    check('B1b each basin has >= k walkers', all(c >= 3 for c in counts), 'counts %s' % counts)
+
+    # B2: the knobs reach Minimizer.emcee on the both-shared joint path
+    jf = make_prot_jf('both-shared')
+    jf.perform_fit(XP[0], XP[-1], fit_scale='Linear', fit_method='leastsq')
+    orig = MZ.Minimizer.emcee
+    got = {}
+
+    def em(self, *a, **k):
+        got.update(k)
+        raise _Stop()
+
+    MZ.Minimizer.emcee = em
+    try:
+        try:
+            run_emcee(jf, 1, walkers_per_basin=4, seed_uniform_frac=0.37)
+        except _Stop:
+            pass
+    except TypeError as e:
+        got['error'] = str(e)
+    finally:
+        MZ.Minimizer.emcee = orig
+    check('B2 knobs reach Minimizer.emcee (both-shared joint)',
+          (got.get('walkers_per_basin'), got.get('seed_uniform_frac')) == (4, 0.37), repr(got))
+
+    # B2b: the knobs reach the precomputed seeders (per-dataset pairs and a shared axis)
+    seen = []
+    o_seed, o_axis = MZ.seed_thetaphi_from_costmap, type(jf)._seed_shared_axis
+
+    def seed(*a, **k):
+        seen.append(('pair', k.get('walkers_per_basin'), k.get('uniform_frac')))
+        return o_seed(*a, **k)
+
+    def axis(self, *a, **k):
+        seen.append(('axis', k.get('walkers_per_basin'), k.get('seed_uniform_frac')))
+        return o_axis(self, *a, **k)
+
+    restore = synthetic_maps()
+    MZ.seed_thetaphi_from_costmap, type(jf)._seed_shared_axis = seed, axis
+    try:
+        for layout in ('per-dataset', 'mixed'):
+            j = make_prot_jf(layout)
+            j.perform_fit(XP[0], XP[-1], fit_scale='Linear', fit_method='leastsq')
+            try:
+                capture_p0(j, lambda: run_emcee(j, 1, walkers_per_basin=4,
+                                                seed_uniform_frac=0.37))
+            except TypeError as e:
+                seen.append(('error', str(e), None))
+    finally:
+        MZ.seed_thetaphi_from_costmap, type(jf)._seed_shared_axis = o_seed, o_axis
+        restore()
+    kinds = {s[0] for s in seen}
+    check('B2b knobs reach the precomputed seeders',
+          {'pair', 'axis'} <= kinds and all(s[1:] == (4, 0.37) for s in seen), repr(seen))
+
+    # B2c: the seeds change with the knobs (per-dataset layout, same random seed)
+    restore = synthetic_maps()
+    try:
+        ps = []
+        for (k, u) in ((1, 0.0), (4, 0.5)):
+            j = make_prot_jf('per-dataset')
+            j.perform_fit(XP[0], XP[-1], fit_scale='Linear', fit_method='leastsq')
+            np.random.seed(99)
+            try:
+                ps.append(capture_p0(j, lambda: run_emcee(j, 1, walkers_per_basin=k,
+                                                          seed_uniform_frac=u)))
+            except TypeError:
+                ps.append(None)
+    finally:
+        restore()
+    check('B2c seeds change with the knobs',
+          all(p is not None for p in ps) and not np.allclose(ps[0], ps[1]))
+
+    # B3: the basin count is recorded, precomputed (mixed) and in-emcee (both-shared)
+    restore = synthetic_maps()
+    try:
+        j = make_prot_jf('mixed')
+        j.perform_fit(XP[0], XP[-1], fit_scale='Linear', fit_method='leastsq')
+        capture_p0(j, lambda: run_emcee(j, 1))
+        mixed_n = getattr(j, '_seed_basins', None)
+        j = make_prot_jf('both-shared')
+        j.perform_fit(XP[0], XP[-1], fit_scale='Linear', fit_method='leastsq')
+        run_emcee(j, 4, steps=2)
+        both_n = (getattr(j, '_seed_basins', None), getattr(j.fitter, '_seed_basins', None))
+    finally:
+        restore()
+    check('B3 basin count recorded', mixed_n == 2 and both_n == (2, 2),
+          'mixed %r, both-shared (jf, fitter) %r' % (mixed_n, both_n))
 
 
 if __name__ == '__main__':
