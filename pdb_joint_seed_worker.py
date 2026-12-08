@@ -120,11 +120,48 @@ def cell_cost(cell):
     return (ti, pi, cost)
 
 
-def map_cell_costs(cells, scan, models, datas, workers):
+def _chunk_costs(task):
+    """task = (scan, cells) -> [(ti, pi, cost), ...]. The scan travels with each chunk
+    (it pickles small); the models are the worker's, from ``init_worker``."""
+    scan, cells = task
+    start = scan.start_vals()
+    out = []
+    for (ti, pi, theta, phi) in cells:
+        try:
+            ret = least_squares(scan.residual, start, args=(float(theta), float(phi)))
+            cost = float(ret.cost)
+            if not np.isfinite(cost):
+                cost = np.inf
+        except Exception:
+            cost = np.inf
+        out.append((ti, pi, cost))
+    return out
+
+
+def walker_refit(task):
+    """task = (scan, theta, phi, start_vals) -> dict(x, jac, fun, cost): the per-walker
+    profile refit of the joint seeding (spec 34 5.4), the same ``least_squares`` as a scan
+    cell, started at ``start_vals``."""
+    scan, theta, phi, start = task
+    ret = least_squares(scan.residual, np.asarray(start, dtype=float),
+                        args=(float(theta), float(phi)))
+    return {'x': np.asarray(ret.x), 'jac': np.asarray(ret.jac), 'fun': np.asarray(ret.fun),
+            'cost': float(ret.cost)}
+
+
+def map_cell_costs(cells, scan, models, datas, workers, pool=None):
     """Return [(ti, pi, cost), ...] aligned to ``cells``. Spawn Pool when workers>1.
 
     ``datas`` entries are ``(x, y, e)`` or ``(x, y, e, imask, yfit_masked)``; see
-    ``_prepare``."""
+    ``_prepare``. ``pool``: a joint MCMC run's pool (workers initialised by
+    ``pdb_joint_logprob.init_worker``); chunks of ``(scan, cells)`` are mapped over it,
+    about four per worker, and the pool is left open."""
+    if pool is not None:
+        nproc = max(1, int(getattr(pool, '_processes', None) or workers or 1))
+        size = max(1, -(-len(cells) // (4 * nproc)))
+        chunks = [cells[i:i + size] for i in range(0, len(cells), size)]
+        parts = pool.map(_chunk_costs, [(scan, ch) for ch in chunks])
+        return [c for part in parts for c in part]
     if workers is None or workers <= 1:
         _init(scan, models, datas)
         return [cell_cost(c) for c in cells]

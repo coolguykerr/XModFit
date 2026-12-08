@@ -196,6 +196,7 @@ class JointFit(QObject):
         self._lik = None              # covariance_core.FrozenGaussian; _L is its L
         self._mcmc_cov = False        # the cov_on of the last perform_fit (MCMC decisions)
         self._mcmc_lik = None         # (stamp, lik, cov_mask, frozen) of the last cov MCMC
+        self._mcmc_pool = None        # the one spawn pool of a running MCMC (spec 34 5.5)
         self._cov_mask = None
         self._jitter = 0.0
         self._cov_scale = None        # fit scale _L was assembled for
@@ -1204,7 +1205,8 @@ class JointFit(QObject):
             im = self.objectives[i].get("imask")
             ym = im is not None and bool(getattr(func, "__masked_x__", False))
             costs = _psw.map_cell_costs(cells, func, xs, ys, es, fit_scale, nuis, start, workers,
-                                        mask=im, yfit_masked=ym)
+                                        mask=im, yfit_masked=ym,
+                                        pool=getattr(self, '_mcmc_pool', None), index=i)
             Mi[i] = np.array([c[2] for c in costs], dtype=float)
             ndata_i[i] = len(xs) if im is None else int(np.count_nonzero(im[:len(xs)]))
             ndof_i[i] = len(nuis) + 2
@@ -1357,6 +1359,60 @@ class JointFit(QObject):
                  for obj in self.objectives]
         return models, datas
 
+    def joint_seed_scan(self, var_names, params, fit_scale):
+        """The picklable joint orientation cost-scan objective (pdb_joint_seed_worker.
+        JointSeedScan) over ``var_names``, at ``params`` (copied), with this fit's priors.
+        Minimizer.emcee builds the both-shared joint scan and the per-walker refits from
+        it."""
+        import pdb_joint_seed_worker as _pjs
+        return _pjs.JointSeedScan(list(var_names), self.param_map, fit_scale, params.copy(),
+                                  dict(self._priors or {}), theta_key='theta', phi_key='phi')
+
+    def _open_mcmc_pool(self, fit_scale, emcee_cores):
+        """Spec 34 5.5: the one spawn pool of an MCMC run. Its initializer
+        (``pdb_joint_logprob.init_worker``) ships every model and dataset in their current
+        (pushed) state, plus the frozen likelihood and mask under the covariance. It serves
+        the per-dataset and joint seed scans, the per-walker refits and the sampling, and
+        ``perform_fit`` closes it. Returns the pool, or None for one core or on failure
+        (traceback printed, fallback warning added: the run goes serial)."""
+        self._mcmc_pool = None
+        if not (isinstance(emcee_cores, int) and emcee_cores > 1):
+            return None
+        try:
+            import multiprocessing as mp
+            import pdb_joint_logprob as _pjl
+            models, datas = self.worker_payload()
+            cov = bool(getattr(self, '_mcmc_cov', False))
+            lik, cmask = (self._lik, self._cov_mask) if cov else (None, None)
+            # pickle here first: spawn starts a worker before pickling its arguments, so
+            # an unpicklable model would otherwise also kill a half-started child
+            import pickle
+            pickle.dumps((models, datas, lik, cmask))
+            self._mcmc_pool = mp.get_context('spawn').Pool(
+                int(emcee_cores), initializer=_pjl.init_worker,
+                initargs=(models, datas, lik, cmask))
+            return self._mcmc_pool
+        except Exception:
+            import traceback; traceback.print_exc()
+            self._add_fallback_warning()
+            self._mcmc_pool = None
+            return None
+
+    def _close_mcmc_pool(self, ok):
+        """Close (``ok``) or terminate (an exception or an abort) the run's pool."""
+        pool, self._mcmc_pool = getattr(self, '_mcmc_pool', None), None
+        if pool is None:
+            return
+        try:
+            if ok:
+                pool.close()
+                pool.join()
+            else:
+                pool.terminate()
+                pool.join()
+        except Exception:                         # noqa: BLE001 -- never mask the run
+            import traceback; traceback.print_exc()
+
     def _attach_joint_parallel(self, fitter, fit_scale, is_weighted, emcee_cores):
         """Attach a picklable ``JointLogProb`` + spawn-Pool initializer so the emcee
         SAMPLING runs across ``emcee_cores`` processes.
@@ -1422,6 +1478,14 @@ class JointFit(QObject):
         else:
             is_weighted = True
 
+        # One pool per run (spec 34 5.5), created with the models pinned at the start
+        # values (the per-dataset scans hold the shared parameters there). If it cannot
+        # be created the whole run -- scans and sampling -- goes serial.
+        self.push_params(self.emcee_params)
+        pool = self._open_mcmc_pool(fit_scale, emcee_cores)
+        if pool is None:
+            emcee_cores = 1
+
         # Orientation seeding/wrapping. Classify the theta/phi sharing layout.
         _pdb = any(self._is_protein(i) for i in range(len(self.objectives)))
         lay = self.orientation_layout(self.emcee_params)
@@ -1435,6 +1499,8 @@ class JointFit(QObject):
                            funcname='JointFit', nwalkers=emcee_walkers, workers=workers,
                            reuse_sampler=reuse_sampler, run_mcmc_kwargs={'store': True},
                            seed_temperature=seed_temperature)
+        if pool is not None:
+            fitter._ext_pool = pool
 
         if both_shared:
             fitter._orient_seed = True
@@ -1652,19 +1718,24 @@ class JointFit(QObject):
                 self._mcmc_lik = (stamp, self._lik, self._cov_mask, frozen)
 
         if fit_method == "emcee":
-            self.fitter = self.set_emcee_minimizer(
-                fit_scale=fit_scale, emcee_walkers=emcee_walkers, emcee_steps=emcee_steps,
-                emcee_cores=emcee_cores, emcee_burn=emcee_burn, reuse_sampler=reuse_sampler,
-                emcee_thin=emcee_thin, backend=backend, seed_temperature=seed_temperature,
-                seed_mode=seed_mode)
-            # Parallel whenever set_emcee_minimizer attached the picklable objective
-            # (with or without the covariance, spec 34 5.3); else serial.
-            _workers = emcee_cores if (isinstance(emcee_cores, int) and emcee_cores > 1
-                                       and getattr(self.fitter, '_ext_objective', None) is not None) else 1
-            self.result = self.fitter.minimize(
-                method='emcee', params=self.emcee_params, burn=0, steps=emcee_steps,
-                thin=emcee_thin, is_weighted=('w/o' not in fit_scale), nwalkers=emcee_walkers,
-                workers=_workers, reuse_sampler=reuse_sampler)
+            ok = False
+            try:
+                self.fitter = self.set_emcee_minimizer(
+                    fit_scale=fit_scale, emcee_walkers=emcee_walkers, emcee_steps=emcee_steps,
+                    emcee_cores=emcee_cores, emcee_burn=emcee_burn, reuse_sampler=reuse_sampler,
+                    emcee_thin=emcee_thin, backend=backend, seed_temperature=seed_temperature,
+                    seed_mode=seed_mode)
+                # Parallel whenever set_emcee_minimizer attached the picklable objective
+                # (with or without the covariance, spec 34 5.3); else serial.
+                _workers = emcee_cores if (isinstance(emcee_cores, int) and emcee_cores > 1
+                                           and getattr(self.fitter, '_ext_objective', None) is not None) else 1
+                self.result = self.fitter.minimize(
+                    method='emcee', params=self.emcee_params, burn=0, steps=emcee_steps,
+                    thin=emcee_thin, is_weighted=('w/o' not in fit_scale), nwalkers=emcee_walkers,
+                    workers=_workers, reuse_sampler=reuse_sampler)
+                ok = not (self.fit_abort or getattr(self.result, 'aborted', False))
+            finally:
+                self._close_mcmc_pool(ok)           # also on an abort or an exception
             if getattr(self.fitter, '_ext_fallback', False):
                 self._add_fallback_warning()
             if cov_on:

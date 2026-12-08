@@ -96,14 +96,48 @@ def cell_cost(cell):
     return (ti, pi, cost)
 
 
+def _bind_pooled(index, fit_scale, nuisance_names, start_vals):
+    """In a joint MCMC pool worker (spec 34 5.5): scan dataset ``index``'s shipped model.
+    ``pdb_joint_logprob.init_worker`` already evaluated the window mask exactly as
+    ``_init`` does (``prepare_datas`` == ``apply_mask``) and set the model's x and
+    ``__fit__``; rebind only when the task's dataset or start differ from the last."""
+    from pdb_joint_logprob import _W
+    key = (int(index), tuple(nuisance_names),
+           tuple(float(v) for v in np.asarray(start_vals, dtype=float)), fit_scale)
+    if _G.get('_key') == key:
+        return
+    x, y, err = _W['datas'][index]
+    fitsel = (_W.get('fitsel') or [None] * len(_W['datas']))[index]
+    _G.update(func=_W['models'][index], y=y, err=err, fitsel=fitsel, fit_scale=fit_scale,
+              nuisance_names=list(nuisance_names),
+              start_vals=np.asarray(start_vals, dtype=float), _key=key)
+
+
+def pooled_cell_cost(task):
+    """task = (index, fit_scale, nuisance_names, start_vals, cell) -> (ti, pi, cost)."""
+    index, fit_scale, nuisance_names, start_vals, cell = task
+    _bind_pooled(index, fit_scale, nuisance_names, start_vals)
+    return cell_cost(cell)
+
+
 def map_cell_costs(cells, func, x, y, err, fit_scale, nuisance_names, start_vals, workers,
-                   mask=None, yfit_masked=False):
+                   mask=None, yfit_masked=False, pool=None, index=None):
     """Return a list of (ti, pi, cost). Uses a spawn Pool when workers > 1.
 
     x/y/err are the [imin, imax+1] window. ``mask`` is the window-restricted frozen
     column mask (``Fit.imask_for()`` / a joint objective's ``imask``) or None;
     ``yfit_masked`` says the model is a ``__masked_x__`` one that is evaluated on
-    the active points only. mask=None is the unmasked scan, unchanged."""
+    the active points only. mask=None is the unmasked scan, unchanged.
+
+    ``pool`` (a joint MCMC run's pool, whose workers hold every dataset's model via
+    ``pdb_joint_logprob.init_worker``) with ``index`` (the dataset) evaluates that
+    shipped model instead of spawning a pool here; the caller pinned the models'
+    shared parameters before the pool was created."""
+    if pool is not None:
+        tasks = [(int(index), fit_scale, list(nuisance_names),
+                  [float(v) for v in start_vals], c) for c in cells]
+        nproc = max(1, int(getattr(pool, '_processes', None) or workers or 1))
+        return pool.map(pooled_cell_cost, tasks, chunksize=max(1, len(cells) // (nproc * 4)))
     if workers is None or workers <= 1:
         _init(func, x, y, err, fit_scale, nuisance_names, start_vals, mask, yfit_masked)
         return [cell_cost(c) for c in cells]

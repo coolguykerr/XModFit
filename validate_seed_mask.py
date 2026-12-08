@@ -378,6 +378,8 @@ def capture_joint_logprob(jf):
     jf._L = None
     fitter = jf.set_emcee_minimizer(fit_scale=SCALE, emcee_walkers=10, emcee_steps=1,
                                     emcee_cores=2)
+    # WS6: set_emcee_minimizer opens the run's pool, which perform_fit closes
+    getattr(jf, '_close_mcmc_pool', lambda ok: None)(True)
     init = getattr(fitter, '_ext_obj_init', (None, ()))
     return getattr(fitter, '_ext_objective', None), init[0], init[1]
 
@@ -486,7 +488,7 @@ def check_sampling(x, y, e, imin, n, masks_joint):
     d = rel_list(inp, off)
     check("(i) joint: mask-on lnprob differs from mask-off",
           np.isfinite(d) and d > 1e-6, 'max rel diff %.3e' % d)
-    models, datas = jargs0
+    models, datas = jargs0[:2]          # WS6: initargs are (models, datas, lik, cov_mask)
     check("(j) joint, mask=None: every datas entry carries mask None",
           all(len(dd) == 3 or dd[3] is None for dd in datas), '%d datasets' % len(datas))
     parent_ref_check("(j) joint, mask=None: lnprob == frozen parent-commit JointLogProb",
