@@ -952,28 +952,9 @@ class JointFit(QObject):
             # ---- Axis-2 / combined: whitened residual over concatenation ----
             # absolute units (no max-normalisation): whitened (d - f) is
             # scale-invariant. 'w/o error' scales take the no-covariance branch.
-            d, f = [], []
-            for obj, fit in zip(self.objectives, yfits):
-                i0, i1 = obj["imin"], obj["imax"] + 1
-                data = obj["y"][i0:i1]
-                im = obj.get("imask")
-                fit = np.asarray(fit)
-                if im is None:
-                    d.append(data); f.append(fit)
-                else:                            # see _build_chol on the order
-                    if not obj.get("yfit_masked"):
-                        fit = fit[im]            # else evaluate() already masked it
-                    d.append(data[im]); f.append(fit)
-            d, f = np.concatenate(d), np.concatenate(f)
             if self._lik is None or self._cov_scale != fit_scale:
                 self._build_chol(fit_scale)
-            if len(d) != len(self._cov_mask):
-                raise RuntimeError(
-                    "joint residual length %d != covariance mask length %d: the "
-                    "column mask was applied inconsistently between _build_chol "
-                    "and residual" % (len(d), len(self._cov_mask)))
-            # drop the masked rows BEFORE any log (Log: y <= 0 rows are masked)
-            d, f = d[self._cov_mask], f[self._cov_mask]
+            d, f = self._cov_rows(yfits)
             r = d - f if fit_scale == 'Linear' else np.log(d) - np.log(f)
             if self.rescale_s is not None:
                 # C -> S C S: chol(S C S) = S L, so divide by s_i BEFORE whitening
@@ -1020,6 +1001,30 @@ class JointFit(QObject):
         if self._priors:
             y = np.concatenate([y, self.prior_rows(params)])
         return y
+
+    def _cov_rows(self, yfits):
+        """The data and model rows of the covariance residual: window, imask (the fit side
+        only when ``evaluate()`` did not already apply it), concatenate, then the frozen
+        ``_cov_mask`` -- dropped BEFORE any log (Log: y <= 0 rows are masked)."""
+        d, f = [], []
+        for obj, fit in zip(self.objectives, yfits):
+            i0, i1 = obj["imin"], obj["imax"] + 1
+            data = obj["y"][i0:i1]
+            im = obj.get("imask")
+            fit = np.asarray(fit)
+            if im is None:
+                d.append(data); f.append(fit)
+            else:                            # see _build_chol on the order
+                if not obj.get("yfit_masked"):
+                    fit = fit[im]            # else evaluate() already masked it
+                d.append(data[im]); f.append(fit)
+        d, f = np.concatenate(d), np.concatenate(f)
+        if len(d) != len(self._cov_mask):
+            raise RuntimeError(
+                "joint residual length %d != covariance mask length %d: the "
+                "column mask was applied inconsistently between _build_chol "
+                "and residual" % (len(d), len(self._cov_mask)))
+        return d[self._cov_mask], f[self._cov_mask]
 
     def _rescale_rows(self):
         """The per-row error factor on the covariance path: ``rescale_s[i]`` repeated over
@@ -1673,7 +1678,7 @@ class JointFit(QObject):
                     emcee_cores=1, reuse_sampler=False, emcee_thin=1, backend=None,
                     ranges=None, seed_temperature=1.0, seed_mode='joint',
                     covariance_mode=None, seed_uniform_frac=SEED_UNIFORM_FRAC,
-                    walkers_per_basin=WALKERS_PER_BASIN, **fit_kws):
+                    walkers_per_basin=WALKERS_PER_BASIN, n_check=50, **fit_kws):
         """Run a joint fit. Least-squares family as before; emcee samples the
         joint objective, in PARALLEL across ``emcee_cores`` when >1 (a picklable
         JointLogProb attached by set_emcee_minimizer; under the covariance it carries
@@ -1840,6 +1845,17 @@ class JointFit(QObject):
             except Exception as e:                  # noqa: BLE001 -- degrade, report
                 self.mcmc_summary = None
                 self._add_run_warning('MCMC summary unavailable: %s' % e)
+            # spec 34 5.9: does C(theta) move across the posterior? Only when model mode
+            # was asked for and C depends on the intensity (the data-frozen downgrade too)
+            if self.mcmc_summary is not None and cov_on and needs and n_check and n_check > 0:
+                try:
+                    v = self._frozen_c_check(
+                        self.fitter.sampler.get_chain(discard=int(emcee_burn or 0)),
+                        fit_scale, int(n_check))
+                    if v is not None:
+                        self.mcmc_summary['frozen_c_check'] = v
+                except Exception as e:              # noqa: BLE001 -- degrade, report
+                    self._add_run_warning('frozen-covariance check unavailable: %s' % e)
             if cov_on:
                 self._finish_cov(mode, fit_scale, 0, True, mcmc_frozen=frozen)
             self._take_snapshot()
@@ -1921,9 +1937,11 @@ class JointFit(QObject):
         self._cov_scale = fit_scale
         self._cov_ready = True
 
-    _NTAU_WARN = ("chain is N/\u03c4 = %.3g long; emcee advises \u2265 50: the posterior "
+    # spec 34 5.7/5.9 wording in ASCII (tau, >=, -2 ln L, section): warnings get printed,
+    # and a cp1252 console or redirected stream cannot encode the Greek letters
+    _NTAU_WARN = ("chain is N/tau = %.3g long; emcee advises >= 50: the posterior "
                   "widths are not reliable yet")
-    _BASIN_WARN = ("; walkers were seeded in %d orientation basins, so a long \u03c4 can mean "
+    _BASIN_WARN = ("; walkers were seeded in %d orientation basins, so a long tau can mean "
                    "the ensemble has not mixed between them")
     _ACC_WARN = "low acceptance (%.3g): walkers in separate basins or a poorly scaled start"
 
@@ -2016,6 +2034,59 @@ class JointFit(QObject):
                          'jackknife_sd': float((n - 1) / np.sqrt(n) * spread) if n else None,
                          'n': int(n)})
         return rows
+
+    _FROZEN_WARN = ("the covariance changes across the posterior (sd of -2 ln L "
+                    "difference %.3g); the frozen C may misstate the widths: see spec 34 section 3")
+
+    def _frozen_c_check(self, chain, fit_scale, n_check):
+        """Spec 34 5.9: on ``n_check`` rows of the post-burn ``chain`` (drawn with
+        RandomState(0)), Delta_s = [r C(f_s)^-1 r + ln det C(f_s)] - [r C_frozen^-1 r +
+        ln det C_frozen], with C(f_s) assembled densely from ``model_blocks``. Returns
+        sd(Delta) (ddof 1), or None with fewer than two usable draws; warns above 1.
+        Runs inside ``quiet()``; ``result.params`` is pushed back afterwards. The draws and
+        their Delta are kept as ``_frozen_c_draws`` (the test oracle of a future exact
+        likelihood, spec 34 5.11)."""
+        chain = np.asarray(chain, float)
+        names = [k for k in self.emcee_params if self.emcee_params[k].vary]
+        flat = chain.reshape(-1, chain.shape[-1]) if chain.size else np.zeros((0, len(names)))
+        self._frozen_c_draws = None
+        if flat.shape[0] < 2 or flat.shape[1] != len(names):
+            return None
+        rs = np.random.RandomState(0)
+        idx = rs.choice(flat.shape[0], size=min(int(n_check), flat.shape[0]), replace=False)
+        scale = 'Log' if fit_scale == 'Log' else 'Linear'
+        lik = self._lik
+        ld0 = 2.0 * float(np.sum(np.log(np.diag(lik.L))))
+        deltas = []
+        try:
+            with self.quiet():
+                for i in idx:
+                    p = self.emcee_params.copy()
+                    for k, v in zip(names, flat[i]):
+                        p[k].value = v
+                    p.update_constraints()
+                    self.push_params(p)
+                    yfits = self.evaluate()
+                    flags = [o.get("yfit_masked") for o in self.objectives]
+                    d, f = self._cov_rows(yfits)
+                    r = d - f if scale == 'Linear' else np.log(d) - np.log(f)
+                    blocks, _ = self.model_blocks(p, fit_scale, evaluated=(yfits, flags))
+                    C, _ = cc.assemble(blocks, scale)
+                    L, _ = cc.factorize(C)
+                    q1 = float(np.sum(cc.whiten(L, r) ** 2)) + 2.0 * float(np.sum(np.log(np.diag(L))))
+                    q0 = lik.neg2loglike(r, f) + ld0
+                    deltas.append(q1 - q0)
+        finally:
+            if self.result is not None:
+                self.push_params(self.result.params)
+        self._frozen_c_draws = ([int(i) for i in idx], [float(x) for x in deltas])
+        good = [x for x in deltas if np.isfinite(x)]
+        if len(good) < 2:
+            return None
+        sd = float(np.std(good, ddof=1))
+        if sd > 1.0:
+            self._add_run_warning(self._FROZEN_WARN % sd)
+        return sd
 
     def _shared_masters(self):
         """Varying master keys driving more than one dataset (all varying ones when none

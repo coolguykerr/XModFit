@@ -25,13 +25,6 @@ import numpy as np
 
 from tests.harness import check, finish
 
-# the spec's verbatim warnings carry tau and >= (as joint_fit_stats' text carries Delta)
-for _s in (sys.stdout, sys.stderr):
-    try:
-        _s.reconfigure(encoding='utf-8', errors='replace')
-    except Exception:
-        pass
-
 TABLE_KEYS = {'nwalkers', 'steps', 'burn', 'thin', 'workers', 'frozen_c', 'seeding',
               'acceptance', 'tau', 'n_over_tau_min', 'converged', 'aborted'}
 
@@ -213,8 +206,110 @@ def section_J():
           len(w) == 1 and 'a narrow posterior can be narrow and wrong' in w[0], repr(w))
 
 
+FROZEN_WARN = 'the covariance changes across the posterior'
+
+
+def mult_cov(scale=1.0):
+    from validate_joint_stats import private_cov
+
+    def f(y, k):
+        c = private_cov(y, k)
+        for t in c.terms:
+            t.cov = np.asarray(t.cov, float) * scale
+        return c
+    return f
+
+
+def add_cov(y, k):
+    import covariance_core as cc
+    from validate_joint_stats import X, E
+    return cc.DatasetCovariance(
+        X, E * np.ones_like(X),
+        [cc.CovTerm('offset', 'additive', np.array([[4e-4]]), weights=np.ones((len(X), 1)))], y)
+
+
+def perpoint_cov(var):
+    """A per-point multiplicative term (K = N, identity weights): C(f) = sigma^2 +
+    var diag(f^2). Inflating a single rank-1 term barely moves ln det C(f) over a narrow
+    posterior; this one moves it point by point."""
+    import covariance_core as cc
+    from validate_joint_stats import X, E
+
+    def f(y, k):
+        return cc.DatasetCovariance(
+            X, E * np.ones_like(X),
+            [cc.CovTerm('perpoint', 'multiplicative', var * np.eye(len(X)),
+                        weights=np.eye(len(X)))], y)
+    return f
+
+
+def run_fc(cov, mode='model', steps=60, **kw):
+    jf = line_jf(2, cov=cov)
+    jf.covariance_mode = mode
+    ls(jf)
+    np.random.seed(2)
+    emcee(jf, steps, burn=10, **kw)
+    return jf
+
+
+def oracle_delta(jf, row):
+    """-2 ln L(C(f)) - -2 ln L(C_frozen) at one chain row, dense numpy."""
+    import covariance_core as cc
+    names = [k for k in jf.emcee_params if jf.emcee_params[k].vary]
+    p = jf.emcee_params.copy()
+    for k, v in zip(names, row):
+        p[k].value = v
+    p.update_constraints()
+    with jf.quiet():
+        z = np.asarray(jf.residual(p, 'Linear'), float)
+    z = z[:len(z) - len(jf.prior_rows(p))]
+    L0 = jf._lik.L
+    r = L0 @ z                                   # the raw masked residual
+    blocks, _ = jf.model_blocks(p, 'Linear')
+    C, _ = cc.assemble(blocks, 'Linear')
+    C0 = L0 @ L0.T
+    q1 = float(r @ np.linalg.solve(C, r)) + np.linalg.slogdet(C)[1]
+    q0 = float(r @ np.linalg.solve(C0, r)) + np.linalg.slogdet(C0)[1]
+    return q1 - q0, max(abs(q1), abs(q0))
+
+
 def section_F():
-    check('F0 section F implemented (Task 10)', False)
+    jf = run_fc(mult_cov())
+    s = jf.mcmc_summary or {}
+    v = s.get('frozen_c_check')
+    check('F1 finite on an intensity-dependent fixture', v is not None and np.isfinite(v),
+          repr(v))
+    draws = getattr(jf, '_frozen_c_draws', None)
+    if draws is not None:
+        idx, deltas = draws
+        flat = jf.fitter.sampler.get_chain(discard=10).reshape(-1, len(jf.result.var_names))
+        got = [oracle_delta(jf, flat[i]) for i in idx[:3]]
+        # Delta is a difference of two -2 ln L of order 1e2: its precision is relative to
+        # those, not to Delta itself (cancellation)
+        d = max(abs(a - b) / max(q, 1.0) for a, (b, q) in zip(deltas[:3], got))
+        check('F5 Delta equals a dense numpy oracle (3 draws)', d <= 1e-9,
+              'max |dDelta| / |-2 ln L| %.3g; %s vs %s'
+              % (d, np.round(deltas[:3], 6), np.round([g[0] for g in got], 6)))
+        check('F5b n_check draws from the post-burn chain', len(idx) == 50 and
+              max(idx) < len(flat), '%d draws of %d' % (len(idx), len(flat)))
+    else:
+        check('F5 Delta equals a dense numpy oracle (3 draws)', False, 'no _frozen_c_draws')
+    check('F1b no frozen-C warning at the nominal covariance', not summary_warns(jf, FROZEN_WARN)
+          and v is not None and v <= 1, repr(v))
+
+    jf = run_fc(add_cov)
+    check('F2 absent when C does not depend on intensity',
+          'frozen_c_check' not in (jf.mcmc_summary or {'frozen_c_check': 1}))
+    jf = run_fc(mult_cov(), mode='data')
+    check('F3 absent in data mode', 'frozen_c_check' not in (jf.mcmc_summary or {'frozen_c_check': 1}))
+    jf = run_fc(perpoint_cov(0.01))
+    s = jf.mcmc_summary or {}
+    w = summary_warns(jf, FROZEN_WARN)
+    check('F4 inflated term warns', (s.get('frozen_c_check') or 0) > 1 and len(w) == 1,
+          '%r; %r' % (s.get('frozen_c_check'), w))
+    jf = run_fc(mult_cov(), n_check=0)
+    check('F6 n_check=0 turns it off',
+          'frozen_c_check' not in (jf.mcmc_summary or {'frozen_c_check': 1}))
 
 
 def section_T():
