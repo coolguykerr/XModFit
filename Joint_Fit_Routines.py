@@ -193,6 +193,7 @@ class JointFit(QObject):
         # covariance state: each objective's "cov" is a DatasetCovariance or None
         # (_use_cov / _use_footprint are read-only properties derived from them)
         self._L = None
+        self._lik = None              # covariance_core.FrozenGaussian; _L is its L
         self._cov_mask = None
         self._jitter = 0.0
         self._cov_scale = None        # fit scale _L was assembled for
@@ -347,6 +348,7 @@ class JointFit(QObject):
             self._current = max(0, len(self.objectives) - 1)
         # covariance is a property of the concatenation, which just changed
         self._L = None
+        self._lik = None
         self._cov_ready = False
         # priors are keyed on master names that build_master_params will rebuild
         self._priors = {}
@@ -359,6 +361,7 @@ class JointFit(QObject):
         self.shared = []
         self._current = 0
         self._L = None
+        self._lik = None
         self._cov_mask = None
         self._jitter = 0.0
         self._cov_scale = None
@@ -745,17 +748,14 @@ class JointFit(QObject):
     def _factor_blocks(self, masked, fit_scale):
         """Assemble C from the masked blocks and cache its Cholesky factor (the tail of
         ``_build_chol``; ``restore_from_record`` calls it with stored intensities)."""
-        scale = 'Log' if fit_scale == 'Log' else 'Linear'
         self._last_blocks = masked
-        C, awarn = cc.assemble(masked, scale)
-        self._L, fwarn = cc.factorize(C)
-        self._jitter = 0.0
-        if any('jitter' in w for w in fwarn):
-            self._jitter = float(jcov.cholesky_with_jitter(C)[1])
-        for w in awarn + fwarn:
+        self._lik = cc.FrozenGaussian(masked, fit_scale)
+        self._L = self._lik.L                # read by joint_fit_stats, restore, validators
+        self._jitter = self._lik.jitter
+        for w in self._lik.warnings:
             if w not in self._cov_warnings:
                 self._cov_warnings.append(w)
-        self._cov_factor_warnings = list(fwarn)
+        self._cov_factor_warnings = list(self._lik.factor_warnings)
         self._cov_scale = fit_scale
         self._cov_ready = True
 
@@ -956,7 +956,7 @@ class JointFit(QObject):
                         fit = fit[im]            # else evaluate() already masked it
                     d.append(data[im]); f.append(fit)
             d, f = np.concatenate(d), np.concatenate(f)
-            if self._L is None or self._cov_scale != fit_scale:
+            if self._lik is None or self._cov_scale != fit_scale:
                 self._build_chol(fit_scale)
             if len(d) != len(self._cov_mask):
                 raise RuntimeError(
@@ -971,8 +971,9 @@ class JointFit(QObject):
                 r = r / self._rescale_rows()
             # L is lower-triangular (Cholesky): O(N^2) forward-substitution, NOT
             # a general O(N^3) solve -- this matters a lot at N~10^3 over many
-            # least-squares iterations.
-            y = cc.whiten(self._L, r)
+            # least-squares iterations. The likelihood object is the seam (spec 34
+            # 5.1): the parallel workers and seed scans whiten through the same one.
+            y = self._lik.whitened(r, f)
         else:
             # ---- no covariance: byte-identical to Fit per-curve behaviour ----
             y = []
@@ -1580,6 +1581,7 @@ class JointFit(QObject):
                           'windows': {o["name"]: (int(o["imin"]), int(o["imax"]))
                                       for o in self.objectives}}
         self._L = None                      # force Cholesky rebuild for new range
+        self._lik = None
         self._last_blocks = None
         self._fit_scale, self._fit_method = fit_scale, fit_method
         self._cov_mask = None               # refrozen by the first build below
@@ -1884,6 +1886,7 @@ class JointFit(QObject):
                           'windows': {o["name"]: (int(o["imin"]), int(o["imax"]))
                                       for o in self.objectives}}
         self._L, self._last_blocks, self._cov_mask = None, None, None
+        self._lik = None
         self._cov_ready, self._cov_warnings, self._cov_info_notes = False, [], []
         self.cov_info = {}
         cov_on = bool(self._use_cov and scale in ('Linear', 'Log'))
