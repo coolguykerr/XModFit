@@ -194,6 +194,7 @@ class JointFit(QObject):
         # (_use_cov / _use_footprint are read-only properties derived from them)
         self._L = None
         self._lik = None              # covariance_core.FrozenGaussian; _L is its L
+        self._mcmc_cov = False        # the cov_on of the last perform_fit (MCMC decisions)
         self._cov_mask = None
         self._jitter = 0.0
         self._cov_scale = None        # fit scale _L was assembled for
@@ -1334,9 +1335,30 @@ class JointFit(QObject):
             p0[:, ocol] = odraw
             done_other.add(ocol)
 
+    _FALLBACK_WARNING = ("parallel MCMC setup failed (traceback above); sampling ran "
+                         "serial on one core")
+
+    def _add_fallback_warning(self):
+        if not any(str(w) == self._FALLBACK_WARNING for w in self.warnings):
+            self._add_run_warning(self._FALLBACK_WARNING)
+
+    def worker_payload(self):
+        """``(models, datas)`` shipped to the MCMC pool workers: every objective's model
+        and its ``(x, y, yerr, imask, yfit_masked)`` over the fit window (A1.18: the model
+        is evaluated on the window and the active points selected in the worker)."""
+        models = [obj["func"] for obj in self.objectives]
+        datas = [(obj["x"][obj["imin"]:obj["imax"] + 1],
+                  obj["y"][obj["imin"]:obj["imax"] + 1],
+                  obj["yerr"][obj["imin"]:obj["imax"] + 1],
+                  obj.get("imask"),
+                  obj.get("imask") is not None
+                  and bool(getattr(obj["func"], "__masked_x__", False)))
+                 for obj in self.objectives]
+        return models, datas
+
     def _attach_joint_parallel(self, fitter, fit_scale, is_weighted, emcee_cores):
         """Attach a picklable ``JointLogProb`` + spawn-Pool initializer so the emcee
-        SAMPLING runs across ``emcee_cores`` processes (NO-COVARIANCE branch only).
+        SAMPLING runs across ``emcee_cores`` processes.
 
         Shared by every parallel joint-MCMC path -- the orientation-seeded ones
         (both-shared / per-dataset / mixed, which sample via the angle-aware
@@ -1345,34 +1367,34 @@ class JointFit(QObject):
         pool from ``fitter._ext_obj_init`` and swaps in ``fitter._ext_objective`` when
         ``workers > 1``. Returns True on success.
 
-        Covariance/GLS joint MCMC stays serial: the whitened residual is not in
-        ``JointLogProb`` yet, so this is gated on ``not self._use_cov``."""
-        if not (isinstance(emcee_cores, int) and emcee_cores > 1) or self._use_cov:
+        Under the covariance of this run (``_mcmc_cov``, spec 34 5.3) the objective is
+        ``JointLogProb(cov=True)`` and the workers receive the frozen likelihood
+        ``self._lik`` and mask ``self._cov_mask`` in the initializer; call this only after
+        ``perform_fit`` has frozen C. A failure prints the traceback, adds the fallback
+        run warning and leaves the run serial (error policy: degrade and report)."""
+        if not (isinstance(emcee_cores, int) and emcee_cores > 1):
             return False
         try:
             import pdb_joint_logprob as _pjl
             var_names = [k for k in self.emcee_params if self.emcee_params[k].vary]
             bounds = [(self.emcee_params[k].min, self.emcee_params[k].max) for k in var_names]
-            models = [obj["func"] for obj in self.objectives]
-            # A1.18: + the frozen imask; the model is evaluated on the window and the
-            # active points selected before the per-dataset max-normalisation
-            datas = [(obj["x"][obj["imin"]:obj["imax"] + 1],
-                      obj["y"][obj["imin"]:obj["imax"] + 1],
-                      obj["yerr"][obj["imin"]:obj["imax"] + 1],
-                      obj.get("imask"),
-                      obj.get("imask") is not None
-                      and bool(getattr(obj["func"], "__masked_x__", False)))
-                     for obj in self.objectives]
+            models, datas = self.worker_payload()
             priors = {k: v for k, v in self._priors.items()} if self._priors else {}
+            cov = bool(getattr(self, '_mcmc_cov', False))
+            lik, cmask = (self._lik, self._cov_mask) if cov else (None, None)
+            if cov and lik is None:
+                raise RuntimeError('covariance MCMC without a frozen likelihood')
             obj = _pjl.JointLogProb(var_names, bounds, fit_scale, is_weighted,
                                     self.param_map, priors, self.emcee_params.copy(),
-                                    has_lnsigma=('__lnsigma' in self.emcee_params))
+                                    has_lnsigma=('__lnsigma' in self.emcee_params),
+                                    cov=cov)
             fitter._ext_objective = obj
-            fitter._ext_obj_init = (_pjl.init_worker, (models, datas))
+            fitter._ext_obj_init = (_pjl.init_worker, (models, datas, lik, cmask))
             fitter._ext_workers = int(emcee_cores)
             return True
         except Exception:
             import traceback; traceback.print_exc()
+            self._add_fallback_warning()
             return False
 
     def set_emcee_minimizer(self, fit_scale='Linear', emcee_walkers=100, emcee_steps=100,
@@ -1498,9 +1520,9 @@ class JointFit(QObject):
                     ranges=None, seed_temperature=1.0, seed_mode='joint',
                     covariance_mode=None, **fit_kws):
         """Run a joint fit. Least-squares family as before; emcee samples the
-        joint objective. The no-covariance branch samples in PARALLEL across
-        ``emcee_cores`` when >1 (a picklable JointLogProb attached by
-        set_emcee_minimizer); the covariance/GLS branch stays serial for now.
+        joint objective, in PARALLEL across ``emcee_cores`` when >1 (a picklable
+        JointLogProb attached by set_emcee_minimizer; under the covariance it carries
+        the frozen likelihood, spec 34 5.3).
 
         With a covariance attached and a weighted scale ('Linear' / 'Log'):
         least squares runs with ``scale_covar=False`` (absolute errors, spec
@@ -1543,6 +1565,7 @@ class JointFit(QObject):
             self.warnings.append(w if isinstance(w, _RunWarning) else _RunWarning(w))
         self.pending_warnings = []
         cov_on = self._use_cov and fit_scale in ('Linear', 'Log')
+        self._mcmc_cov = bool(cov_on)       # every covariance decision of the MCMC reads this
         if self._use_cov and not cov_on:
             leg = [o["name"] for o in self.objectives if o.get("legacy_y")]
             self.warnings.append(_Downgrade(
@@ -1607,9 +1630,6 @@ class JointFit(QObject):
                     self.push_params(self.result.params)
                     self._build_chol(fit_scale, model=True)   # frozen for the run
                     frozen = 'model'
-            if fit_method == "emcee" and isinstance(emcee_cores, int) and emcee_cores > 1:
-                self.warnings.append(_Downgrade(
-                    "parallel MCMC requested with a covariance: sampling runs serial"))
 
         if fit_method == "emcee":
             self.fitter = self.set_emcee_minimizer(
@@ -1617,15 +1637,16 @@ class JointFit(QObject):
                 emcee_cores=emcee_cores, emcee_burn=emcee_burn, reuse_sampler=reuse_sampler,
                 emcee_thin=emcee_thin, backend=backend, seed_temperature=seed_temperature,
                 seed_mode=seed_mode)
-            # Parallel only for the no-covariance branch (set_emcee_minimizer attaches a
-            # picklable objective there); covariance/GLS joint MCMC stays serial for now.
+            # Parallel whenever set_emcee_minimizer attached the picklable objective
+            # (with or without the covariance, spec 34 5.3); else serial.
             _workers = emcee_cores if (isinstance(emcee_cores, int) and emcee_cores > 1
-                                       and not self._use_cov
                                        and getattr(self.fitter, '_ext_objective', None) is not None) else 1
             self.result = self.fitter.minimize(
                 method='emcee', params=self.emcee_params, burn=0, steps=emcee_steps,
                 thin=emcee_thin, is_weighted=('w/o' not in fit_scale), nwalkers=emcee_walkers,
                 workers=_workers, reuse_sampler=reuse_sampler)
+            if getattr(self.fitter, '_ext_fallback', False):
+                self._add_fallback_warning()
             if cov_on:
                 self._finish_cov(mode, fit_scale, 0, True, mcmc_frozen=frozen)
             self._take_snapshot()

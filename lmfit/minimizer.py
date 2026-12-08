@@ -2200,6 +2200,10 @@ class Minimizer:
                         pass
                 ext_step_cb = _ext_step
             except Exception:
+                # WS6 (spec 34 6): not silent. Print the traceback and flag it; the
+                # caller (JointFit.perform_fit) turns the flag into a run warning.
+                import traceback; traceback.print_exc()
+                self._ext_fallback = True
                 logprob_fn = self._lnprob
                 sampler_kwargs['pool'] = None
                 ext_step_cb = None

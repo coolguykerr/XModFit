@@ -20,6 +20,7 @@ class SynPDB:
         p = self.params
         return p['scale'].value * (shape(p['theta'].value, p['phi'].value, self.x)
                                    + 0.02 * p['protins'].value * np.cos(6*PI*self.x))
+SynPDB.__name__ = 'XLayersPDB'   # plays a protein model: joint orientation handling is gated on lmfit.minimizer.PDB_FUNCNAMES (spec 34 section 1, fix list A1.20)
 
 def build():
     from Joint_Fit_Routines import JointFit
