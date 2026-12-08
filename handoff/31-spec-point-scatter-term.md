@@ -6,6 +6,12 @@ the alternative to LSS_Reader2's constant counting scale (s = 1.12).
 their results. Neither made the spec obsolete, and both support its form (§7). It stays
 tentative: the owner has not decided whether the producer exports a term (§2), and the
 still-against-moved test (A1) and repeats (A2) are open. Re-read §7 before starting.
+**Updated 2026-12-08: the producer now carries X itself.** The owner changed LSS_Reader2's
+default (#457, 9df4d333): the counting part × 1.08 plus X = 0.135 % of each point's net,
+folded into each point's σ (`TwoDDetector.netROI`), not exported as an `optional_terms`
+entry. So for LSS_Reader2 files reduced from 2026-12-08 on, this term must stay at u = 0:
+adding it counts X twice (§2, §7). The spec keeps its use for older files, other
+producers and sweeps, which is narrower than before. #462 is closed and refuted (§1.1).
 
 **Origin:** doc 29, on branch `claude/counting-excess-source` and not yet in develop; doc
 23 §4.1; doc 30. **Scope:** XModFit only. It is meant as a sensitivity test ("does any
@@ -40,9 +46,16 @@ not seen at a fixed position (S13). Its source is unknown (doc 29 §5–§6).
   - **At a fixed position the excess is fast,** sub-second, from the beam or the sample:
     0.106 % at 2 s. It predicts 36 % (10⁵–10⁶ counts) to 52–66 % (≥ 10⁶) of the scans'
     excess in other beamtimes. The rest is motion or noisier beamtimes.
-- **#462 (open).** For bright PILATUS frames the reader's counting σ is 11–18 % above
-  Poisson where the pixels are Poisson. So part of a measured scale above 1 may sit in the
-  stated σ itself.
+- **#462 (closed 2026-12-08, e936e6a2): refuted.** The reader's box σ is exactly Poisson.
+  The apparent 11–18 % excess was the budget's monitor term (0.04 % per frame); the
+  brightest series had unflagged full counters, now flagged and left out. No part of the
+  scale sits in the stated σ.
+- **#504 (C130) and #507 (C131), closed 2026-12-07/08.** X differs between beamtimes,
+  0–0.47 %, and is not carried by the run cycle (a cycle's beamtimes differ, Δln L 51 for
+  13), the sample height, the time since alignment, the slits or the footprint. So one u
+  per dataset (one beamtime) is the right granularity; one u for all data is not.
+- **The calibrated counting scale** (#457 comments, C130): 1.082 (slab truth) or 1.067
+  (spline truth), as a ratio; C63's 1.12 was never read against replays.
 
 **What this means here.**
 - **The form of §3 fits.** An excess that is fast, independent from point to point and
@@ -63,14 +76,20 @@ u per dataset. It is off (u = 0) by default and never fitted: the user's decisio
 
 ## 2. Relation to the producer's term (read first)
 
-- **The preferred route needs no XModFit change.** #457 suggests that LSS_Reader2, if the
+- **What the producer did (2026-12-08).** Not the route below: X is folded into each
+  point's σ by default (s = 1.08, X = 0.135 %, the median of 17 beamtimes). It reaches
+  XModFit inside the error column and the covariance diagonal, with nothing to switch.
+  By a grep of LSS_Reader2 `2f828eda`, the sidecar does not record the counting scale or
+  X, so XModFit cannot tell from a file whether X is in it (unverified, §8). Record the
+  reader version and its error settings with the data.
+- **The route first suggested, not taken.** #457 suggests that LSS_Reader2, if the
   owner adopts a per-point term, export it as its own `optional_terms` entry (for example
   `point_scatter`: multiplicative, W = I, cov = X² I). XModFit reads that today (spec 27):
   an applied entry is on by default, and leaving it out is reported.
 - **This spec is the fallback.** It covers data from other producers, data exported before
   such a term exists, and a sweep over u for a sensitivity test.
-- **Never count the excess twice.** LSS_Reader2's default error column already carries the
-  1.12. XModFit cannot remove it: the sidecar records neither the counting scale nor the
+- **Never count the excess twice.** LSS_Reader2's default error column carries the scale,
+  and since 2026-12-08 X as well (× 1.12 alone before that). XModFit cannot remove it: the sidecar records neither the counting scale nor the
   split of `sigma_meas` (checked on a c9361761 sidecar: `error_column` names only √diag C).
   Until the sidecar records the scale, the report states the risk (§3.3).
 - **Which counting scale to export with** (revised 2026-12-07 for #457):
@@ -83,8 +102,12 @@ u per dataset. It is off (u = 0) by default and never fitted: the user's decisio
     (c) were fitted with s free, so they are already "on top of a scale".
   - What not to do: fit at scale 1 with the X of #457 model (b) (0.14 %) as if the two were
     the same.
-  - **#462** may lower the measured scale for bright PILATUS data. Record which reader
-    version made the file.
+  - ~~**#462** may lower the measured scale for bright PILATUS data.~~ Refuted
+    (2026-12-08). Record which reader version made the file all the same.
+  - **Since 2026-12-08** the reader's default is already the measured scale (1.08) plus
+    X. Use u only on files reduced with X = 0 (before 12-08, or with the pane's "Excess
+    fraction (%)" at 0), or to test a beamtime's own X against the median: then reduce
+    with X = 0 and set u to that beamtime's X.
 
 ## 3. Required behaviour
 
@@ -215,6 +238,11 @@ Written only when u > 0, so every existing file stays byte-identical:
 - ~~**#457 finds a scale on σ, not a fraction of R**: drop this spec.~~ **Did not happen
   (2026-12-04, C112).** Both are present: a scale of about 1.07–1.08 and X of 0–0.31 % by
   run. s over replay rises with counts in 11 of 17 runs.
+- **LSS_Reader2 carries a measured X: happened 2026-12-08, in a different form.** It is
+  folded into σ by default, not exported as a term (see the status note). The spec stays
+  for older files, other producers, sweeps and per-beamtime tests; the duplicate guard now
+  has nothing to detect, so the report's warning (§3.3) must say that LSS_Reader2 files
+  from 2026-12-08 on already carry X.
 - **LSS_Reader2 exports a measured `point_scatter` term:** spec 27 already covers it. Keep
   this spec only if the sweep (§3.5 phase 2) or non-LSS data still need it, and keep the
   duplicate guard.
@@ -239,5 +267,8 @@ Written only when u > 0, so every existing file stays byte-identical:
 - **Whether `report_block` can carry a per-term note** without a format change was not
   checked.
 - **§1.1 is LSS_Reader2's agent's measurements, read from its summaries;** not re-run here.
-  Its "σ × 1.12 is near the measured counting scale" is about 4 % above its own calibrated
-  1.07–1.08. That is flagged, not resolved.
+  The 1.12 against 1.07–1.08 question it flagged is resolved: the default is now 1.08
+  (#457, 2026-12-08).
+- **Whether the sidecar records the error model** (counting scale, X): a grep of
+  LSS_Reader2 `2f828eda` found no `excess_fraction` in the export code; not traced through
+  a saved sidecar.
