@@ -1076,13 +1076,23 @@ class JointFit(QObject):
     # ----------------------------------------------------------------- #
     #  per-dataset orientation seeding (theta/phi not both-shared)
     # ----------------------------------------------------------------- #
+    def _is_protein(self, i):
+        """True when objective ``i``'s model is one of the protein-orientation models
+        (``lmfit.minimizer.PDB_FUNCNAMES``). Orientation seeding, basin detection and
+        angle wrapping apply to these only (spec 34 section 1; fix list A1.20): a
+        non-protein model's ``theta``/``phi`` (e.g. an ASAXS volume fraction) is an
+        ordinary parameter."""
+        from lmfit.minimizer import PDB_FUNCNAMES
+        return type(self.objectives[i]["func"]).__name__ in PDB_FUNCNAMES
+
     def orientation_layout(self, params=None):
         """Describe the theta/phi columns of a fit for orientation seeding/wrapping.
 
         Uses ``param_map`` to find, per dataset, the master key driving its ``theta``
         and ``phi`` (bare-shared or ``d{i}_theta``/``d{i}_phi``) and that key's
-        column in the varying-parameter order. Returns ``None`` if no theta/phi
-        varies, else a dict with:
+        column in the varying-parameter order. Only protein datasets (``_is_protein``)
+        count; every other dataset gets ``{'theta': None, 'phi': None}``. Returns
+        ``None`` if no protein theta/phi varies, else a dict with:
           ``col``          master_key -> column index (varying params only)
           ``datasets``     per dataset: {'theta': mkey|None, 'phi': mkey|None}
           ``both_shared``  one theta AND one phi, each shared across ALL datasets
@@ -1099,6 +1109,9 @@ class JointFit(QObject):
         datasets = []
         any_angle = False
         for i in range(K):
+            if not self._is_protein(i):
+                datasets.append({'theta': None, 'phi': None})
+                continue
             tk = loc2master.get((i, 'theta'))
             pk = loc2master.get((i, 'phi'))
             tk = tk if tk in col else None
@@ -1108,15 +1121,19 @@ class JointFit(QObject):
             datasets.append({'theta': tk, 'phi': pk})
         if not any_angle:
             return None
-        tkeys = set(d['theta'] for d in datasets if d['theta'] is not None)
-        pkeys = set(d['phi'] for d in datasets if d['phi'] is not None)
+        # the sharing layout is judged over the protein datasets only (a mixed fit's
+        # non-protein datasets carry no orientation)
+        prot = [d for i, d in enumerate(datasets) if self._is_protein(i)]
+        Kp = len(prot)
+        tkeys = set(d['theta'] for d in prot if d['theta'] is not None)
+        pkeys = set(d['phi'] for d in prot if d['phi'] is not None)
         both_shared = (len(tkeys) == 1 and len(pkeys) == 1
-                       and all(d['theta'] is not None and d['phi'] is not None for d in datasets)
-                       and len(self.param_map.get(next(iter(tkeys)), [])) == K
-                       and len(self.param_map.get(next(iter(pkeys)), [])) == K)
-        neither_shared = (all(d['theta'] is not None and d['phi'] is not None for d in datasets)
+                       and all(d['theta'] is not None and d['phi'] is not None for d in prot)
+                       and len(self.param_map.get(next(iter(tkeys)), [])) == Kp
+                       and len(self.param_map.get(next(iter(pkeys)), [])) == Kp)
+        neither_shared = (all(d['theta'] is not None and d['phi'] is not None for d in prot)
                           and all(len(self.param_map.get(d['theta'], [])) == 1 and
-                                  len(self.param_map.get(d['phi'], [])) == 1 for d in datasets))
+                                  len(self.param_map.get(d['phi'], [])) == 1 for d in prot))
         return {'col': col, 'datasets': datasets, 'loc2master': loc2master,
                 'both_shared': both_shared, 'neither_shared': neither_shared}
 
@@ -1382,7 +1399,7 @@ class JointFit(QObject):
             is_weighted = True
 
         # Orientation seeding/wrapping. Classify the theta/phi sharing layout.
-        _pdb = any('XLayersPDB' in type(o["func"]).__name__ for o in self.objectives)
+        _pdb = any(self._is_protein(i) for i in range(len(self.objectives)))
         lay = self.orientation_layout(self.emcee_params)
         both_shared = lay is not None and lay['both_shared']
 
