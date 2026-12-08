@@ -1930,7 +1930,7 @@ class Minimizer:
                 seed_scale = self.userargs[0] if self.userargs else 'Linear'
                 fitobj = getattr(self.userfcn, '__self__', None)
                 parallel_ok = False
-                joint_pool_ok = hasattr(fitobj, 'objectives') and not getattr(fitobj, '_use_cov', False)
+                joint_pool_ok = hasattr(fitobj, 'objectives')   # with or without a covariance
                 if isinstance(seed_workers, int) and seed_workers > 1:
                     try:
                         if (funcname in _PDB_FUNCNAMES) and getattr(fitobj, 'func', None) is not None \

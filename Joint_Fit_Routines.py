@@ -1365,8 +1365,20 @@ class JointFit(QObject):
         Minimizer.emcee builds the both-shared joint scan and the per-walker refits from
         it."""
         import pdb_joint_seed_worker as _pjs
+        cov = bool(getattr(self, '_mcmc_cov', False))
         return _pjs.JointSeedScan(list(var_names), self.param_map, fit_scale, params.copy(),
-                                  dict(self._priors or {}), theta_key='theta', phi_key='phi')
+                                  dict(self._priors or {}), theta_key='theta', phi_key='phi',
+                                  cov=cov, lik=self._lik if cov else None,
+                                  cov_mask=self._cov_mask if cov else None)
+
+    _SEED_NOTE = 'orientation seed maps use per-dataset errors; sampling uses the covariance'
+
+    def _note_per_dataset_seed_maps(self):
+        """Spec 34 5.4: the per-dataset (and mixed, and both-shared 'individual') seed maps
+        place walkers with each dataset's diagonal errors; under the covariance say so."""
+        if getattr(self, '_mcmc_cov', False) and self._SEED_NOTE not in self._cov_info_notes:
+            self._cov_info_notes.append(self._SEED_NOTE)
+            print(self._SEED_NOTE)
 
     def _open_mcmc_pool(self, fit_scale, emcee_cores):
         """Spec 34 5.5: the one spawn pool of an MCMC run. Its initializer
@@ -1524,6 +1536,7 @@ class JointFit(QObject):
                     fitter._angleindex = angleindex
                     fitter._anglepairs = anglepairs
                     fitter._seed_pos = p0
+                    self._note_per_dataset_seed_maps()
                     print('Joint XLayersPDB both-shared: seeding from INDIVIDUAL per-dataset '
                           'landscapes (shared params pinned); sampling is %s.'
                           % ('parallel across %d cores' % emcee_cores if _par else 'serial'))
@@ -1534,14 +1547,12 @@ class JointFit(QObject):
             # parallelizes exactly (pdb_joint_seed_worker) while SAMPLING stays serial
             # (joint objective unpicklable). `_seed_workers` decouples the two.
             if isinstance(emcee_cores, int) and emcee_cores > 1:
-                if not self._use_cov:
-                    fitter._seed_workers = int(emcee_cores)
-                    print('Joint XLayersPDB both-shared: JOINT-landscape grid scan runs across '
-                          '%d cores; sampling is %s.'
-                          % (emcee_cores, 'parallel across the same cores' if _par else 'serial'))
-                else:
-                    print('Joint covariance fit: orientation scan + sampling serial for now '
-                          '(parallel joint-covariance seeding is a follow-up).')
+                # with or without the covariance (spec 34 5.4): the scan residual is the
+                # one the sampler uses
+                fitter._seed_workers = int(emcee_cores)
+                print('Joint XLayersPDB both-shared: JOINT-landscape grid scan runs across '
+                      '%d cores; sampling is %s.'
+                      % (emcee_cores, 'parallel across the same cores' if _par else 'serial'))
             return fitter
 
         # Per-dataset orientations (neither-shared): precompute p0 + angleindex from
@@ -1562,6 +1573,7 @@ class JointFit(QObject):
                 fitter._angleindex = angleindex
                 fitter._anglepairs = anglepairs
                 fitter._seed_pos = p0
+                self._note_per_dataset_seed_maps()
                 # Parallel SAMPLING (no-cov): same picklable joint objective; the
                 # per-dataset angle pairing wraps in the main process each step.
                 _par = self._attach_joint_parallel(fitter, fit_scale, is_weighted, emcee_cores)

@@ -225,6 +225,7 @@ def scan_and_p0(tag, cov=False, mode='model'):
             return r
 
         def mcc(cells, *a, **k):
+            rec['pooled_scan'] = k.get('pool') is not None
             sub = [c for c in cells if (c[0], c[1]) in V.SUBKEY]
             got = {(ti, pi): c for (ti, pi, c) in orig_mcc(sub, *a, **k)}
             costs.update({kk: float(v) for kk, v in got.items()})
@@ -245,8 +246,11 @@ def scan_and_p0(tag, cov=False, mode='model'):
             MZ.least_squares, PJS.map_cell_costs, CS.CustomSampler.custom_run_mcmc = \
                 orig_ls, orig_mcc, orig_run
         if cores == 4:
-            check('%s3c the 4-core scan used the run pool' % tag,
-                  getattr(jf.fitter, '_ext_pool', None) is not None and jf._mcmc_pool is None)
+            check('%s3c the 4-core scan and refits ran in the run pool' % tag,
+                  getattr(jf.fitter, '_ext_pool', None) is not None and jf._mcmc_pool is None
+                  and rec.get('pooled_scan') is True and calls[0] == 0,
+                  'pooled scan %s, serial least_squares calls %d'
+                  % (rec.get('pooled_scan'), calls[0]))
         out.append((costs, rec.get('p0')))
     return out
 
