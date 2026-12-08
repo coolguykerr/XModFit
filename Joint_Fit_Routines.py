@@ -195,6 +195,7 @@ class JointFit(QObject):
         self._L = None
         self._lik = None              # covariance_core.FrozenGaussian; _L is its L
         self._mcmc_cov = False        # the cov_on of the last perform_fit (MCMC decisions)
+        self._mcmc_lik = None         # (stamp, lik, cov_mask, frozen) of the last cov MCMC
         self._cov_mask = None
         self._jitter = 0.0
         self._cov_scale = None        # fit scale _L was assembled for
@@ -1610,12 +1611,24 @@ class JointFit(QObject):
         self._cov_mask = None               # refrozen by the first build below
         self._cov_ready = False
         needs, frozen = False, 'data'
+        # spec 34 5.3: a resumed sampling run keeps the frozen likelihood of the run it
+        # continues (else each segment would sample a C refrozen at the last medians)
+        resume = fit_method == "emcee" and bool(reuse_sampler)
+        prev = getattr(self, '_mcmc_lik', None) if fit_method == "emcee" else None
+        restored = False
+        if fit_method == "emcee" and not cov_on:
+            self._mcmc_lik = None
         if cov_on:
             self._build_chol(fit_scale)     # data-based C (round 0); freezes the mask
             needs = mode == 'model' and cc.needs_intensity(
                 [cc.Block(o["cov"], o["y"], o["yerr"], o["y"]) for o in self.objectives],
                 'Log' if fit_scale == 'Log' else 'Linear')
-            if fit_method == "emcee" and needs:
+            stamp = (self._cov_data_stamp(), fit_scale, mode)
+            if resume and prev is not None and prev[0] == stamp:
+                self._restore_mcmc_lik(prev, fit_scale)
+                frozen = prev[3]
+                restored = True
+            elif fit_method == "emcee" and needs:
                 if self.result is None:
                     self.warnings.append(_Downgrade(
                         "model-based covariance needs a prior fit to freeze C at; "
@@ -1630,6 +1643,13 @@ class JointFit(QObject):
                     self.push_params(self.result.params)
                     self._build_chol(fit_scale, model=True)   # frozen for the run
                     frozen = 'model'
+            if fit_method == "emcee":
+                # no stored target: only a model-based refreeze can differ (a data-based
+                # one of the same data is identical); a stored, mismatched one always does
+                if resume and not restored and (prev is not None or frozen == 'model'):
+                    self._add_run_warning("the covariance was refrozen for this segment; "
+                                          "the chain mixes two targets")
+                self._mcmc_lik = (stamp, self._lik, self._cov_mask, frozen)
 
         if fit_method == "emcee":
             self.fitter = self.set_emcee_minimizer(
@@ -1717,6 +1737,16 @@ class JointFit(QObject):
             self._finish_cov(mode, fit_scale, 0, True)
         self._take_snapshot()
         return self._autosave_to_library(self._report()), self.result.message
+
+    def _restore_mcmc_lik(self, stored, fit_scale):
+        """Put back the frozen likelihood ``_mcmc_lik`` of the run being resumed."""
+        _stamp, lik, cmask, _frozen = stored
+        self._lik, self._L, self._cov_mask = lik, lik.L, cmask
+        self._last_blocks = lik.blocks
+        self._jitter = lik.jitter
+        self._cov_factor_warnings = list(lik.factor_warnings)
+        self._cov_scale = fit_scale
+        self._cov_ready = True
 
     def _autosave_to_library(self, report):
         """WS3 (spec 6.1): with a library attached, store this fit as an autosaved
