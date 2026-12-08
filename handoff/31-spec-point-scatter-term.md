@@ -1,6 +1,15 @@
-# 31 — A user-set per-point scatter term, for sensitivity tests (TENTATIVE)
+# 31 — A user-set per-point scatter term, for sensitivity tests (SHELVED)
 
-**Status: TENTATIVE. Do not implement yet.** Written 2026-12-04 at the user's request, as
+**Status: SHELVED 2026-12-08 by the user. Do not implement.** The paradigm is that all
+reduction, error model included, happens in LSS_Reader2, and XModFit fits the data and
+covariance it is given. LSS_Reader2 now carries the excess itself (× 1.08 plus X = 0.135 %
+folded into σ_meas, #457, 9df4d333), so this term is not needed. A beamtime's own X is set
+in LSS_Reader2's Errors pane ("Excess fraction (%)") at reduction, not here. In linear
+model mode X stays at the data's intensity, as the counting σ does; the difference from
+recomputing it at the model is far below what a fit can see. The text below is kept as
+the record of the design, not as a plan.
+
+**Earlier status: TENTATIVE.** Written 2026-12-04 at the user's request, as
 the alternative to LSS_Reader2's constant counting scale (s = 1.12).
 **Updated 2026-12-07** for LSS_Reader2 #457 (C112) and #456 (C113), both closed; §1.1 has
 their results. Neither made the spec obsolete, and both support its form (§7). It stays
