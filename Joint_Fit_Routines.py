@@ -342,6 +342,7 @@ class JointFit(QObject):
             "legacy_y": legacy is not None,   # y/yerr are a legacy covariance's y_corr
         }
         self.objectives.append(obj)
+        self._mcmc_lik = None           # a stored MCMC target belongs to the old datasets
         return obj
 
     def remove_dataset(self, name_or_index):
@@ -380,6 +381,16 @@ class JointFit(QObject):
         self.cov_info = {}
         self._priors = {}
         self.warnings = []
+        self._reset_mcmc_state()
+
+    def _reset_mcmc_state(self):
+        """Forget the last MCMC run's frozen target, summary and leave-one-out result (the
+        datasets changed; final review I1)."""
+        self._mcmc_lik = None
+        self.mcmc_summary = None
+        self._mcmc_post_sd = {}
+        self._frozen_c_draws = None
+        self.last_loo = None
 
     # ---- warnings bookkeeping ---------------------------------------- #
     # ``self.warnings`` holds build-time entries (reset by build_master_params)
@@ -1475,10 +1486,23 @@ class JointFit(QObject):
             self._mcmc_pool = mp.get_context('spawn').Pool(
                 int(emcee_cores), initializer=_pjl.init_worker,
                 initargs=(models, datas, lik, cmask))
+            # final review M2: a payload that pickles here but cannot be unpickled in a
+            # worker kills every worker at start-up, and a spawn pool then respawns them
+            # forever (the first map would hang). Wait for one worker to come up.
+            t = float(getattr(self, '_pool_start_timeout', 300.0))
+            try:
+                up = self._mcmc_pool.apply_async(_pjl.ping).get(timeout=t)
+            except mp.TimeoutError:
+                up = False
+            if not up:
+                raise RuntimeError('no MCMC pool worker started within %g s (a model that '
+                                   'cannot be unpickled in a worker?)' % t)
             return self._mcmc_pool
         except Exception:
             import traceback; traceback.print_exc()
             self._add_fallback_warning()
+            if self._mcmc_pool is not None:
+                self._mcmc_pool.terminate()
             self._mcmc_pool = None
             return None
 
@@ -1786,7 +1810,7 @@ class JointFit(QObject):
             needs = mode == 'model' and cc.needs_intensity(
                 [cc.Block(o["cov"], o["y"], o["yerr"], o["y"]) for o in self.objectives],
                 'Log' if fit_scale == 'Log' else 'Linear')
-            stamp = (self._cov_data_stamp(), fit_scale, mode)
+            stamp = (self._cov_data_stamp(), self._cov_fingerprint(), fit_scale, mode)
             if resume and prev is not None and prev[0] == stamp:
                 self._restore_mcmc_lik(prev, fit_scale)
                 frozen = prev[3]
@@ -2016,7 +2040,7 @@ class JointFit(QObject):
         shared = tuple(sorted(k for k, t in self.param_map.items()
                               if len(t) >= 2 and k in self.master_params
                               and self.master_params[k].vary))
-        return (self._cov_data_stamp(), windows, shared)
+        return (self._cov_data_stamp(), self._cov_fingerprint(), windows, shared)
 
     def _loo_rows(self):
         """The LOO comparison rows of spec 34 5.8 for the last MCMC run, or None (and the
@@ -2411,6 +2435,28 @@ class JointFit(QObject):
             self.warnings.append(_Downgrade(w))
         for w in self._cov_info_notes:
             self.warnings.append(_RunWarning(w))
+
+    def _cov_fingerprint(self):
+        """Identity of what C is built from besides the data rows (final review I1): every
+        objective's errors over its active rows and its covariance's sigma_meas and terms
+        (name, kind, scope, labels, cov, weights). A resumed run reuses its frozen C only
+        when this, the data stamp, the scale and the mode all match."""
+        import hashlib
+        h = hashlib.sha1()
+        for k, obj in enumerate(self.objectives):
+            idx = self.active_index(k)
+            h.update(np.ascontiguousarray(np.asarray(obj["yerr"], float)[idx]).tobytes())
+            cov = obj.get("cov")
+            if cov is None:
+                h.update(b'no-cov')
+                continue
+            h.update(np.ascontiguousarray(np.asarray(cov.sigma_meas, float)).tobytes())
+            for t in cov.terms:
+                h.update(repr((t.name, t.kind, t.scope, t.labels)).encode())
+                h.update(np.ascontiguousarray(np.asarray(t.cov, float)).tobytes())
+                if t.weights is not None:
+                    h.update(np.ascontiguousarray(np.asarray(t.weights, float)).tobytes())
+        return h.hexdigest()
 
     def _cov_data_stamp(self):
         """Identity of the active rows of every objective (x and y after the current

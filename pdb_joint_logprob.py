@@ -95,6 +95,11 @@ def init_worker(models, datas, lik=None, cov_mask=None):
     _W['cov_mask'] = None if cov_mask is None else np.asarray(cov_mask, bool)
 
 
+def ping(_=None):
+    """True once ``init_worker`` has run in this worker (the MCMC pool's start check)."""
+    return 'models' in _W
+
+
 class JointLogProb:
     """Picklable emcee log-probability for the joint objective (no covariance, or
     ``cov=True``: the frozen covariance likelihood)."""

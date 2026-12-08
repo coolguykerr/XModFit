@@ -264,6 +264,20 @@ def _locked_model():
     return _PointwiseLocked
 
 
+class _PointwiseChildDies(_PW):
+    """Pickles in the main process, but unpickling it in a spawn worker kills the worker
+    at bootstrap (as a class defined in a notebook's __main__ would fail there): the pool
+    respawns workers forever unless the run checks that its workers came up."""
+
+    def __getstate__(self):
+        return dict(self.__dict__, _pickled_in=os.getpid())
+
+    def __setstate__(self, state):
+        if state.get('_pickled_in', os.getpid()) != os.getpid():
+            os._exit(3)                      # in a worker: die silently (no traceback)
+        self.__dict__.update(state)
+
+
 def run_capture_stderr(fn):
     import io
     import contextlib
@@ -369,6 +383,22 @@ def section_P():
     check('P8 MCMC after a rescaled LS fit samples unrescaled',
           rescaled and jf.rescale_s is None and d <= 1e-12, det)
 
+    # P9 (final review M2): workers that never come up fall back to serial, no hang
+    import time
+    jf = make_pw_jf(model_cls=_PointwiseChildDies)
+    jf.perform_fit(pw_x[0], pw_x[1], fit_scale='Linear', fit_method='least_squares')
+    jf._pool_start_timeout = 30.0
+    t0 = time.time()
+    run_capture_stderr(lambda: jf.perform_fit(
+        pw_x[0], pw_x[1], fit_scale='Linear', fit_method='emcee', emcee_walkers=10,
+        emcee_steps=3, emcee_cores=2))
+    ch = jf.fitter.sampler.get_chain()
+    check('P9 workers that cannot start fall back to serial with the warning',
+          ch.shape[0] == 3 and jf._mcmc_pool is None
+          and any(w.startswith('parallel MCMC setup failed') for w in jf.warnings),
+          'chain %s in %.0f s; warnings %r' % (ch.shape, time.time() - t0,
+                                               [w for w in jf.warnings if 'parallel' in w]))
+
 
 MIXES = 'the chain mixes two targets'
 
@@ -446,6 +476,26 @@ def section_R():
     seg(jf3, 5, b, True)
     check('R5 model-mode .h5 resume in a fresh JointFit warns', mixes(jf3),
           repr([w for w in jf3.warnings]))
+    # R6 (final review I1): the covariance changes, the data do not -> refreeze + warn
+    import covariance_core as cc
+    jf = make_pw_jf()
+    jf.covariance_mode = 'data'
+    b = _backend('r6.h5')
+    seg(jf, 10, b, False)
+    old_L = np.array(jf._lik.L)
+    for o in jf.objectives:
+        for t in o['cov'].terms:
+            if t.name == 'footprint':
+                t.cov = np.asarray(t.cov, float) * 100.0
+    seg(jf, 5, b, True)
+    fresh = cc.FrozenGaussian(jf._last_blocks, 'Linear').L
+    check('R6 changed covariance, same data: refrozen with the warning',
+          mixes(jf) and not np.array_equal(jf._lik.L, old_L) and np.array_equal(jf._lik.L, fresh),
+          'mixes %s, L changed %s' % (mixes(jf), not np.array_equal(jf._lik.L, old_L)))
+    jf.clear()
+    check('R6b clear() drops the stored target and the MCMC state',
+          jf._mcmc_lik is None and jf.mcmc_summary is None and jf.last_loo is None
+          and getattr(jf, '_frozen_c_draws', None) is None)
 
 
 if __name__ == '__main__':
