@@ -152,7 +152,8 @@ Rough confidence by category, as recorded by the chats that built each one:
 - **Research-grade, not a user-facing feature:** everything under `julia/` and the
   bake-off harness.
 - **Known incomplete:** GID2D's fit-and-interpret step; every one of the six catalogued
-  structure-viewer improvements; covariance/GLS joint MCMC is still serial.
+  structure-viewer improvements. (Covariance/GLS joint MCMC runs in parallel since WS6,
+  spec 34; its exact model-mode likelihood is deferred.)
 
 ## 5. Conventions that will bite you
 
