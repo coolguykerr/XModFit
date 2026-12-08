@@ -351,6 +351,9 @@ Found by WS1 while fixing A1.3. With a column mask and `emcee_cores>1`, the para
 - **Re-point the fixture generator after A0.6.** DONE 2026-11-20: `tests/fixtures/make_seed_mask_parent_ref.py` pins `PARENT=98618c3`, the rewritten hash of the old `63e984e`. The committed fixture itself is unaffected.
 - Open: the `yfit_masked=True` sampling branch is only tested with synthetic models (no PDB model declares `__masked_x__`); `mask[:len(y)]` truncation hides a length mismatch (inherited convention).
 
+**A1.20 Joint MCMC treats any parameter named `phi` or `theta` as an orientation angle.** [wrong-result, latent] **To be fixed in WS6 (spec 34 §5.6).**
+Found 2026-12-08. `JointFit.orientation_layout` keys only on the parameter names, never on the model. The single-model path gates on `funcname in PDB_FUNCNAMES`, and so does the GUI (`_mcmc_is_pdb`), but the joint engine does not. Sixteen `Functions/ASAXS` models carry a fittable `phi` that is a volume fraction. Probe: a two-dataset joint fit of a non-protein model with a free `phi` (a volume fraction of 0.1) gets `_orient_seed = True` and `_angleindex = [2, 0, 2, 0]`. The per-dataset orientation scan runs over every grid cell, and each cell fails (no `theta`) and costs inf. The sampler then runs as an orientation sampler and wraps the volume fraction modulo 360. For a volume fraction bounded in [0, 0.6] the wrap changes no accepted value, so today's ASAXS results are unaffected. A `phi` that can go negative or above 360 would be silently changed. *Fix:* count a dataset's `theta`/`phi` only when its model's class is in `lmfit.minimizer.PDB_FUNCNAMES`.
+
 ## A1a. Gaps found by the WS0/WS1 audit (2026-11-09)
 
 The independent audit (`.superpowers/review/ws0-ws1-audit.md`, git-ignored) found 12 of 15
