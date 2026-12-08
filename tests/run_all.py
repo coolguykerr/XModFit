@@ -84,13 +84,6 @@ REGISTRY = {
     # bilayer bundle (outside the repo); exits 77 when the TIM3 files are absent.
     'validate_joint_library_real.py': {'external': 'bilayer bundle and TIM3 files',
                                        'slow': True},
-
-    # WS6 (spec 34): joint MCMC under the covariance, pools, seeding, reporting. Each runs
-    # real spawn pools and short emcee chains (several minutes).
-    'validate_ws6_scope.py': {'slow': True, 'timeout': 1500},
-    'validate_ws6_sampling.py': {'slow': True, 'timeout': 1500},
-    'validate_ws6_seeding.py': {'slow': True, 'timeout': 2400},
-    'validate_ws6_reporting.py': {'slow': True, 'timeout': 1500},
 }
 
 DEFAULT_TIMEOUT = 600
