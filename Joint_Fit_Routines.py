@@ -199,6 +199,7 @@ class JointFit(QObject):
         self._mcmc_lik = None         # (stamp, lik, cov_mask, frozen) of the last cov MCMC
         self._mcmc_pool = None        # the one spawn pool of a running MCMC (spec 34 5.5)
         self.mcmc_summary = None      # JSON-able convergence summary of the last emcee run
+        self.last_loo = None          # (stamp, joint_fit_stats.LOOResult) of the last LOO
         self._mcmc_post_sd = {}       # {master: posterior sd} of that run (post-burn)
         self._seeding = None          # 'joint' | 'individual' | 'per-dataset' | 'mixed' | None
         self._seed_basins = None
@@ -1979,7 +1980,42 @@ class JointFit(QObject):
             self._add_run_warning(msg)
         if out['acceptance'] is not None and out['acceptance']['mean'] < 0.1:
             self._add_run_warning(self._ACC_WARN % out['acceptance']['mean'])
+        rows = self._loo_rows()
+        if rows is not None:
+            out['loo'] = rows
         return out
+
+    _NO_LOO_WARN = ("no leave-one-out result for these data and ranges; a narrow posterior "
+                    "can be narrow and wrong. Run joint_fit_stats.leave_one_out to compare")
+
+    def _loo_stamp(self):
+        """Identity of what a leave-one-out result describes (spec 34 5.8): the active
+        rows, the windows and the shared varying masters."""
+        windows = tuple(sorted((o["name"], (int(o["imin"]), int(o["imax"])))
+                               for o in self.objectives))
+        shared = tuple(sorted(k for k, t in self.param_map.items()
+                              if len(t) >= 2 and k in self.master_params
+                              and self.master_params[k].vary))
+        return (self._cov_data_stamp(), windows, shared)
+
+    def _loo_rows(self):
+        """The LOO comparison rows of spec 34 5.8 for the last MCMC run, or None (and the
+        no-LOO run warning) when no leave-one-out result matches these data and ranges."""
+        loo = getattr(self, 'last_loo', None)
+        if loo is None or loo[0] != self._loo_stamp():
+            if len(self.objectives) >= 2:
+                self._add_run_warning(self._NO_LOO_WARN)
+            return None
+        res = loo[1]
+        rows = []
+        for m in res.spread:
+            n = sum(1 for v in res.estimates.get(m, []) if v is not None)
+            spread = float(res.spread[m])
+            rows.append({'master': m, 'posterior_sd': self._mcmc_post_sd.get(m),
+                         'loo_spread': spread,
+                         'jackknife_sd': float((n - 1) / np.sqrt(n) * spread) if n else None,
+                         'n': int(n)})
+        return rows
 
     def _shared_masters(self):
         """Varying master keys driving more than one dataset (all varying ones when none
@@ -2012,8 +2048,20 @@ class JointFit(QObject):
             sd = self._mcmc_post_sd.get(k)
             lines.append('  %-28s %12s %14s' % (k, '%.4g' % t if t is not None else 'n/a',
                                                  '%.4g' % sd if sd is not None else 'n/a'))
+        if s.get('loo'):
+            lines.append('  leave-one-out (%s):' % 'jackknife sd = (n-1)/sqrt(n) x LOO spread; '
+                         'compare it with the posterior sd')
+            lines.append('  %-28s %14s %12s %14s %3s' % ('shared master', 'posterior sd',
+                                                       'LOO spread', 'jackknife sd', 'n'))
+            for r in s['loo']:
+                f = lambda v: '%.4g' % v if v is not None else 'n/a'
+                lines.append('  %-28s %14s %12s %14s %3d' % (
+                    r['master'], f(r['posterior_sd']), f(r['loo_spread']),
+                    f(r['jackknife_sd']), r['n']))
+            lines.append('  note: with few datasets the jackknife sd is crude')
         mw = [w for w in self.warnings if isinstance(w, _RunWarning) and (
-            str(w).startswith('chain is N/') or str(w).startswith('low acceptance'))]
+            str(w).startswith('chain is N/') or str(w).startswith('low acceptance')
+            or str(w).startswith('no leave-one-out'))]
         for w in mw:
             lines.append('  - %s' % w)
         return '\n'.join(lines)
