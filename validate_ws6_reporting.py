@@ -312,8 +312,57 @@ def section_F():
           'frozen_c_check' not in (jf.mcmc_summary or {'frozen_c_check': 1}))
 
 
+def _drop_mcmc(doc):
+    """Remove every result['mcmc'] from a result.json doc (an entry written before WS6)."""
+    n = 0
+    if isinstance(doc, dict):
+        if isinstance(doc.get('result'), dict) and 'mcmc' in doc['result']:
+            del doc['result']['mcmc']
+            n += 1
+        for v in doc.values():
+            n += _drop_mcmc(v)
+    elif isinstance(doc, list):
+        for v in doc:
+            n += _drop_mcmc(v)
+    return n
+
+
 def section_T():
-    check('T0 section T implemented (Task 11)', False)
+    import tempfile
+    import joint_fit_library as jlib
+    import joint_fit_stats as jfs
+    from validate_joint_library import files_jf, CLASSES, X
+    base = tempfile.mkdtemp(prefix='ws6_lib_')
+    data = os.path.join(base, 'data')
+    os.makedirs(data)
+    jf, _paths = files_jf(3, folder=data)
+    jf.perform_fit(X[0], X[-1], fit_scale='Linear', fit_method='leastsq')
+    lib = jlib.FitLibrary(os.path.join(base, 'w.jfits'))
+    i_ls = lib.add(jf, 'ls')
+    check('T3 least-squares records carry no mcmc', 'mcmc' not in (lib.get(i_ls).result or {}))
+    jfs.leave_one_out(jf)
+    jf.perform_fit(X[0], X[-1], fit_scale='Linear', fit_method='emcee', emcee_walkers=8,
+                   emcee_steps=10)
+    i = lib.add(jf, 'mc')
+    rec = lib.get(i)
+    check('T1a the emcee record stores result[mcmc] (with the LOO rows)',
+          (rec.result or {}).get('mcmc') == jf.mcmc_summary and 'loo' in jf.mcmc_summary,
+          repr(sorted((rec.result or {}).get('mcmc') or {})))
+    jf2, rep = lib.live(i, classes=CLASSES)
+    check('T1 round trip', jf2 is not None and jf2.mcmc_summary == jf.mcmc_summary,
+          '%r' % (None if jf2 is None else jf2.mcmc_summary,))
+    # an entry written before WS6: the same record with result['mcmc'] removed
+    path = os.path.join(base, 'w.jfits', i + '.result.json')
+    with open(path, encoding='utf-8') as fh:
+        doc = json.load(fh)
+    n = _drop_mcmc(doc)
+    with open(path, 'w', encoding='utf-8') as fh:
+        json.dump(doc, fh)
+    lib2 = jlib.FitLibrary(os.path.join(base, 'w.jfits'))
+    jf3, rep3 = lib2.live(i, classes=CLASSES)
+    check('T2 an old record without mcmc loads', n >= 1 and jf3 is not None
+          and jf3.result is not None and jf3.mcmc_summary is None,
+          'dropped %d; %r' % (n, rep3))
 
 
 def main():

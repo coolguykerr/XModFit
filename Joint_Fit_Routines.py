@@ -173,6 +173,8 @@ def _library_result(jf, record):
         r.aic = r.bic = float('nan')
     r._cov_stamp = jf._cov_data_stamp()
     r._from_library = record.id
+    mc = res.get('mcmc')                # spec 34 5.10: older records have none
+    jf.mcmc_summary = None if mc is None else dict(mc)
     return r
 
 
