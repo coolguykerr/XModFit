@@ -198,6 +198,10 @@ class JointFit(QObject):
         self._mcmc_cov = False        # the cov_on of the last perform_fit (MCMC decisions)
         self._mcmc_lik = None         # (stamp, lik, cov_mask, frozen) of the last cov MCMC
         self._mcmc_pool = None        # the one spawn pool of a running MCMC (spec 34 5.5)
+        self.mcmc_summary = None      # JSON-able convergence summary of the last emcee run
+        self._mcmc_post_sd = {}       # {master: posterior sd} of that run (post-burn)
+        self._seeding = None          # 'joint' | 'individual' | 'per-dataset' | 'mixed' | None
+        self._seed_basins = None
         self._cov_mask = None
         self._jitter = 0.0
         self._cov_scale = None        # fit scale _L was assembled for
@@ -1545,6 +1549,7 @@ class JointFit(QObject):
         # passes them to Minimizer.emcee for the in-emcee joint scan
         self._seed_knobs = (float(seed_uniform_frac), int(walkers_per_basin))
         self._seed_basins = None
+        self._seeding = None
         # no prior fit (e.g. a reopened fit whose data were not all found): sample from
         # the current values; perform_fit has already said C is the data-based one
         self.emcee_params = (self.result.params if self.result is not None
@@ -1602,6 +1607,7 @@ class JointFit(QObject):
                     fitter._angleindex = angleindex
                     fitter._anglepairs = anglepairs
                     fitter._seed_pos = p0
+                    self._seeding = 'individual'
                     self._note_per_dataset_seed_maps()
                     print('Joint XLayersPDB both-shared: seeding from INDIVIDUAL per-dataset '
                           'landscapes (shared params pinned); sampling is %s.'
@@ -1612,6 +1618,7 @@ class JointFit(QObject):
             # independent and each re-profiles the shared params jointly, so the scan
             # parallelizes exactly (pdb_joint_seed_worker) while SAMPLING stays serial
             # (joint objective unpicklable). `_seed_workers` decouples the two.
+            self._seeding = 'joint'
             if isinstance(emcee_cores, int) and emcee_cores > 1:
                 # with or without the covariance (spec 34 5.4): the scan residual is the
                 # one the sampler uses
@@ -1639,6 +1646,7 @@ class JointFit(QObject):
                 fitter._angleindex = angleindex
                 fitter._anglepairs = anglepairs
                 fitter._seed_pos = p0
+                self._seeding = 'per-dataset' if lay['neither_shared'] else 'mixed'
                 self._note_per_dataset_seed_maps()
                 # Parallel SAMPLING (no-cov): same picklable joint objective; the
                 # per-dataset angle pairing wraps in the main process each step.
@@ -1696,6 +1704,8 @@ class JointFit(QObject):
             fit_kws.setdefault('x_scale', 'jac')
         self.Niter = 0
         self.fit_abort = False
+        self.mcmc_summary = None            # set again only by an emcee run (spec 34 5.7)
+        self._mcmc_post_sd = {}
         self.last_snapshot = None           # never describe a previous fit
         self.last_diagnostics = None
         self._reset_run_warnings()          # build-time warnings stay
@@ -1819,8 +1829,16 @@ class JointFit(QObject):
                 ok = not (self.fit_abort or getattr(self.result, 'aborted', False))
             finally:
                 self._close_mcmc_pool(ok)           # also on an abort or an exception
-            if getattr(self.fitter, '_ext_fallback', False):
+            fallback = bool(getattr(self.fitter, '_ext_fallback', False))
+            if fallback:
                 self._add_fallback_warning()
+            try:                                    # beside the result, never in place of it
+                self.mcmc_summary = self._summarize_mcmc(
+                    emcee_burn, emcee_thin, 1 if fallback else int(_workers),
+                    frozen if cov_on else None, bool(getattr(self.result, 'aborted', False)))
+            except Exception as e:                  # noqa: BLE001 -- degrade, report
+                self.mcmc_summary = None
+                self._add_run_warning('MCMC summary unavailable: %s' % e)
             if cov_on:
                 self._finish_cov(mode, fit_scale, 0, True, mcmc_frozen=frozen)
             self._take_snapshot()
@@ -1901,6 +1919,104 @@ class JointFit(QObject):
         self._cov_factor_warnings = list(lik.factor_warnings)
         self._cov_scale = fit_scale
         self._cov_ready = True
+
+    _NTAU_WARN = ("chain is N/\u03c4 = %.3g long; emcee advises \u2265 50: the posterior "
+                  "widths are not reliable yet")
+    _BASIN_WARN = ("; walkers were seeded in %d orientation basins, so a long \u03c4 can mean "
+                   "the ensemble has not mixed between them")
+    _ACC_WARN = "low acceptance (%.3g): walkers in separate basins or a poorly scaled start"
+
+    def _summarize_mcmc(self, burn, thin, workers, frozen, aborted):
+        """Spec 34 5.7: the convergence summary of the last emcee run, from the whole
+        stored chain (earlier segments of a resumed run included) after discarding
+        ``burn`` steps. Plain Python values only (JSON-able). Adds the N/tau and the
+        low-acceptance run warnings; stores the post-burn posterior sd per varying master
+        as ``_mcmc_post_sd``. Touches neither ``result`` nor the chain."""
+        sampler = self.fitter.sampler
+        names = list(getattr(self.result, 'var_names', None) or
+                     [k for k in self.emcee_params if self.emcee_params[k].vary])
+        burn = int(burn or 0)
+        try:
+            chain = np.asarray(sampler.get_chain(discard=burn), float)
+        except (AttributeError, ValueError):            # nothing stored (aborted at once)
+            chain = np.zeros((0, 0, len(names)))
+        steps, nw = int(chain.shape[0]), int(chain.shape[1]) if chain.ndim == 3 else 0
+        try:
+            acc = np.asarray(sampler.acceptance_fraction, float)
+        except Exception:                               # noqa: BLE001
+            acc = np.zeros(0)
+        tau = None
+        if steps > 1:
+            try:
+                tau = np.asarray(sampler.get_autocorr_time(discard=burn, tol=0), float)
+            except Exception:                           # noqa: BLE001 -- e.g. angle backend
+                try:
+                    import emcee
+                    tau = np.asarray(emcee.autocorr.integrated_time(chain, tol=0), float)
+                except Exception:                       # noqa: BLE001
+                    tau = None
+        tau_d = ({k: (float(t) if np.isfinite(t) else None) for k, t in zip(names, tau)}
+                 if tau is not None and len(tau) == len(names) else {k: None for k in names})
+        fin = [t for t in tau_d.values() if t is not None and t > 0]
+        ntau = float(steps / max(fin)) if (fin and steps) else None
+        basins = getattr(self, '_seed_basins', None)
+        out = {'nwalkers': nw or int(getattr(self, '_emcee_nwalkers_run', 0) or 0),
+               'steps': steps, 'burn': burn, 'thin': int(thin or 1),
+               'workers': int(workers), 'frozen_c': frozen, 'seeding': self._seeding,
+               'acceptance': ({'mean': float(np.mean(acc)), 'min': float(np.min(acc)),
+                               'max': float(np.max(acc))} if acc.size else None),
+               'tau': tau_d, 'n_over_tau_min': ntau,
+               'converged': bool(ntau is not None and ntau >= 50),
+               'aborted': bool(aborted),
+               'basins': None if basins is None else int(basins)}
+        flat = chain.reshape(-1, chain.shape[-1]) if steps else np.zeros((0, len(names)))
+        self._mcmc_post_sd = ({k: float(np.std(flat[:, i], ddof=1)) for i, k in enumerate(names)}
+                              if flat.shape[0] > 1 and flat.shape[1] == len(names) else {})
+        if not out['converged']:
+            msg = self._NTAU_WARN % (ntau if ntau is not None else 0.0)
+            if basins is not None and basins > 1:
+                msg += self._BASIN_WARN % basins
+            self._add_run_warning(msg)
+        if out['acceptance'] is not None and out['acceptance']['mean'] < 0.1:
+            self._add_run_warning(self._ACC_WARN % out['acceptance']['mean'])
+        return out
+
+    def _shared_masters(self):
+        """Varying master keys driving more than one dataset (all varying ones when none
+        are shared, e.g. a single dataset)."""
+        vary = [k for k in self.master_params if self.master_params[k].vary]
+        shared = [k for k in vary if len(self.param_map.get(k, [])) > 1]
+        return shared or vary
+
+    def _mcmc_block(self):
+        """The report's ``MCMC:`` block (spec 34 5.7)."""
+        s = self.mcmc_summary
+        if not s:
+            return ''
+        acc = s.get('acceptance') or {}
+        nt = s.get('n_over_tau_min')
+        lines = ['MCMC:',
+                 '  %d walkers x %d steps after burn %d, %d worker%s; frozen C: %s; seeding: %s'
+                 % (s['nwalkers'], s['steps'], s['burn'], s['workers'],
+                    '' if s['workers'] == 1 else 's', s['frozen_c'] or 'none (no covariance)',
+                    s['seeding'] or 'none'),
+                 '  N/tau = %s (%s); acceptance mean %s (min %s, max %s)'
+                 % ('%.3g' % nt if nt is not None else 'n/a',
+                    'converged' if s['converged'] else 'NOT converged',
+                    *('%.3g' % acc[k] if acc else 'n/a' for k in ('mean', 'min', 'max')))]
+        if s.get('basins'):
+            lines.append('  orientation basins seeded: %d' % s['basins'])
+        lines.append('  %-28s %12s %14s' % ('parameter', 'tau', 'posterior sd'))
+        for k in self._shared_masters():
+            t = (s.get('tau') or {}).get(k)
+            sd = self._mcmc_post_sd.get(k)
+            lines.append('  %-28s %12s %14s' % (k, '%.4g' % t if t is not None else 'n/a',
+                                                 '%.4g' % sd if sd is not None else 'n/a'))
+        mw = [w for w in self.warnings if isinstance(w, _RunWarning) and (
+            str(w).startswith('chain is N/') or str(w).startswith('low acceptance'))]
+        for w in mw:
+            lines.append('  - %s' % w)
+        return '\n'.join(lines)
 
     def _autosave_to_library(self, report):
         """WS3 (spec 6.1): with a library attached, store this fit as an autosaved
@@ -2241,6 +2357,8 @@ class JointFit(QObject):
                 downgrades, self.result)
         if self.rescale_s is not None:
             rep = rep + '\n\n' + self._rescale_block()
+        if self.mcmc_summary:
+            rep = rep + '\n\n' + self._mcmc_block()
         warns = list(self.warnings) + [w for w in downgrades if w not in self.warnings]
         if warns:
             rep = rep + '\n\nJoint-fit warnings:\n' + ''.join(
