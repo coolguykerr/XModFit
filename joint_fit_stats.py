@@ -2157,8 +2157,12 @@ def leave_one_out(jf, workers=1, fit_kws=None):
     if any_raw:
         notes.append('no parameter stderr in the full fit for some masters; their influence '
                      'is the raw shift (units raw)')
-    return LOOResult(omitted=names, estimates=est, spread=spread, influence=influence,
-                     units=units, failures=failures, notes=notes)
+    res = LOOResult(omitted=names, estimates=est, spread=spread, influence=influence,
+                    units=units, failures=failures, notes=notes)
+    # spec 34 5.8: kept on the fit, stamped, so an MCMC report can pair it with the
+    # posterior width of the same data, ranges and shared masters
+    jf.last_loo = (jf._loo_stamp(), res)
+    return res
 
 
 def format_loo(res):

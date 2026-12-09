@@ -247,14 +247,15 @@ def build_orientation_grid(thetares=10):
 def seed_thetaphi_from_costmap(cells, phires, thetares, cell_chi2, ndata, ndof,
                                nwalkers, rng, temperature=SEED_TEMPERATURE,
                                uniform_frac=SEED_UNIFORM_FRAC,
-                               walkers_per_basin=WALKERS_PER_BASIN):
+                               walkers_per_basin=WALKERS_PER_BASIN, return_basins=False):
     """Turn an orientation cost map into per-walker (theta, phi) draws.
 
     Composes the pure seed helpers exactly as ``Minimizer.emcee``'s single-pair
     block does (area-weighted tempered categorical + inverse-CDF + guaranteed
     basin walkers + intra-cell jitter). ``cell_chi2`` is aligned to ``cells``
     (least_squares cost == chi^2/2). Returns ``(theta_draw, phi_draw)`` arrays of
-    length ``nwalkers``. Reused by the joint per-dataset seeder."""
+    length ``nwalkers`` (and the number of detected basins with ``return_basins``).
+    Reused by the joint per-dataset seeder."""
     cell_ti = np.array([c[0] for c in cells])
     cell_pi = np.array([c[1] for c in cells])
     cell_theta = np.array([c[2] for c in cells], dtype=float)
@@ -282,6 +283,8 @@ def seed_thetaphi_from_costmap(cells, phires, thetares, cell_chi2, ndata, ndof,
         ci = int(walker_cells[w])
         theta_draw[w] = float(np.clip(cell_theta[ci] + (rng.rand() - 0.5) * thetares, 0.0, 180.0))
         phi_draw[w] = float((cell_phi[ci] + (rng.rand() - 0.5) * cell_dphi[ci]) % 360.0)
+    if return_basins:
+        return theta_draw, phi_draw, len(basins)
     return theta_draw, phi_draw
 
 
@@ -1789,7 +1792,12 @@ class Minimizer:
         # set up multiprocessing options for the samplers
         auto_pool = None
         sampler_kwargs = {}
-        if isinstance(workers, int) and workers > 1 and HAS_DILL:
+        # WS6 (spec 34 5.5): a caller's pool (JointFit's one pool per MCMC run) serves
+        # the seed scans, the walker refits and the sampling; it is never terminated here
+        ext_pool = getattr(self, '_ext_pool', None)
+        if ext_pool is not None:
+            pass
+        elif isinstance(workers, int) and workers > 1 and HAS_DILL:
             auto_pool = multiprocessing.Pool(workers)
             sampler_kwargs['pool'] = auto_pool
         elif hasattr(workers, 'map'):
@@ -1925,6 +1933,7 @@ class Minimizer:
                 seed_scale = self.userargs[0] if self.userargs else 'Linear'
                 fitobj = getattr(self.userfcn, '__self__', None)
                 parallel_ok = False
+                joint_pool_ok = hasattr(fitobj, 'objectives')   # with or without a covariance
                 if isinstance(seed_workers, int) and seed_workers > 1:
                     try:
                         if (funcname in _PDB_FUNCNAMES) and getattr(fitobj, 'func', None) is not None \
@@ -1944,7 +1953,7 @@ class Minimizer:
                             for (ti, pi, cost) in costs:
                                 chi2mesh[ti][pi] = cost
                             parallel_ok = True
-                        elif hasattr(fitobj, 'objectives') and not getattr(fitobj, '_use_cov', False):
+                        elif joint_pool_ok:
                             # JOINT both-shared: ship ALL models; each cell re-profiles the
                             # shared+local nuisances jointly (exact == the serial scan).
                             import pdb_joint_seed_worker as _pjs
@@ -1955,11 +1964,10 @@ class Minimizer:
                                       o.get("imask"), o.get("imask") is not None and
                                       bool(getattr(o["func"], "__masked_x__", False)))  # A1.3
                                      for o in fitobj.objectives]
-                            priors = dict(getattr(fitobj, '_priors', {}) or {})
-                            scan = _pjs.JointSeedScan(list(result.var_names), fitobj.param_map,
-                                                      seed_scale, result.params.copy(), priors,
-                                                      theta_key='theta', phi_key='phi')
-                            costs = _pjs.map_cell_costs(cells, scan, models, datas, seed_workers)
+                            scan = fitobj.joint_seed_scan(list(result.var_names), result.params,
+                                                          seed_scale)
+                            costs = _pjs.map_cell_costs(cells, scan, models, datas, seed_workers,
+                                                        pool=ext_pool)
                             for (ti, pi, cost) in costs:
                                 chi2mesh[ti][pi] = cost
                             parallel_ok = True
@@ -2009,6 +2017,7 @@ class Minimizer:
                                                     cell_phi, cell_chi2,
                                                     len(thetameshrange),
                                                     rel_tol=SEED_BASIN_REL_TOL)
+                self._seed_basins = len(basins)     # WS6 (spec 34 5.7): read by JointFit
                 if basins:
                     per = max(int(walkers_per_basin), 1)
                     forced = []
@@ -2017,13 +2026,39 @@ class Minimizer:
                     forced = forced[:max(nwalkers // 2, 1)]     # never overrun half the walkers
                     walker_cells[:len(forced)] = forced
 
+                # WS6 (spec 34 5.4): on the joint path every walker's (theta, phi) is
+                # drawn first, so the per-walker profile refits can run as one pool.map
+                # (pdb_joint_seed_worker.walker_refit); serial and pooled runs then
+                # draw in the same order. The single-model path is unchanged.
+                joint_refit = hasattr(fitobj, 'objectives')
+                refits = None
+                if joint_refit:
+                    draws = []
+                    for walkind in range(nwalkers):
+                        ci = int(walker_cells[walkind])
+                        thetarand = float(np.clip(cell_theta[ci] + (rng.rand() - 0.5) * thetares, 0.0, 180.0))
+                        phirand = float((cell_phi[ci] + (rng.rand() - 0.5) * cell_dphi[ci]) % 360.0)
+                        p0[walkind, thetaind] = thetarand
+                        p0[walkind, phiind] = phirand
+                        draws.append((thetarand, phirand))
+                    if ext_pool is not None and joint_pool_ok:
+                        try:
+                            import pdb_joint_seed_worker as _pjs
+                            rscan = fitobj.joint_seed_scan(list(result.var_names), result.params,
+                                                           seed_scale)
+                            refits = ext_pool.map(_pjs.walker_refit,
+                                                  [(rscan, th, ph, start_vals) for th, ph in draws])
+                        except Exception:
+                            import traceback; traceback.print_exc()
+                            refits = None      # fall back to the serial refits below
                 for walkind in range(nwalkers):
-                    # jitter uniformly within the chosen cell (Item 1)
-                    ci = int(walker_cells[walkind])
-                    thetarand = float(np.clip(cell_theta[ci] + (rng.rand() - 0.5) * thetares, 0.0, 180.0))
-                    phirand = float((cell_phi[ci] + (rng.rand() - 0.5) * cell_dphi[ci]) % 360.0)
-                    p0[walkind, thetaind] = thetarand
-                    p0[walkind, phiind] = phirand
+                    if not joint_refit:
+                        # jitter uniformly within the chosen cell (Item 1)
+                        ci = int(walker_cells[walkind])
+                        thetarand = float(np.clip(cell_theta[ci] + (rng.rand() - 0.5) * thetares, 0.0, 180.0))
+                        phirand = float((cell_phi[ci] + (rng.rand() - 0.5) * cell_dphi[ci]) % 360.0)
+                        p0[walkind, thetaind] = thetarand
+                        p0[walkind, phiind] = phirand
 
                     """start_vals = np.delete(var_arr,[thetaind, phiind])"""
                     walker_params = copy.copy(result.params)
@@ -2034,9 +2069,19 @@ class Minimizer:
 
                     result_walker = self.prepare_walker_fit(walker_params)
 
-                    ret = least_squares(self.__walkerresidual, start_vals, args=[result_walker], kwargs=dict(apply_bounds_transformation=False))
-                    result_walker.nfev -= 1
-                    result_walker.residual = self.__walkerresidual(ret.x, result_walker, False)
+                    if refits is not None:
+                        from scipy.optimize import OptimizeResult
+                        rf = refits[walkind]
+                        ret = OptimizeResult(x=rf['x'], jac=rf['jac'], fun=rf['fun'],
+                                             cost=rf['cost'])
+                        for name, val in zip(result_walker.var_names, ret.x):
+                            result_walker.params[name].value = val
+                        result_walker.params.update_constraints()
+                        result_walker.residual = np.asarray(ret.fun)
+                    else:
+                        ret = least_squares(self.__walkerresidual, start_vals, args=[result_walker], kwargs=dict(apply_bounds_transformation=False))
+                        result_walker.nfev -= 1
+                        result_walker.residual = self.__walkerresidual(ret.x, result_walker, False)
                     result_walker._calculate_statistics()
 
                     for attr in ret:
@@ -2172,12 +2217,15 @@ class Minimizer:
         ext_step_cb = None
         if ext_parallel and isinstance(workers, int) and workers > 1:
             try:
-                init_fn, init_args = self._ext_obj_init
-                if auto_pool is not None:
-                    auto_pool.terminate()
-                auto_pool = multiprocessing.get_context('spawn').Pool(
-                    workers, initializer=init_fn, initargs=init_args)
-                sampler_kwargs['pool'] = auto_pool
+                if ext_pool is not None:
+                    sampler_kwargs['pool'] = ext_pool     # the caller closes it
+                else:
+                    init_fn, init_args = self._ext_obj_init
+                    if auto_pool is not None:
+                        auto_pool.terminate()
+                    auto_pool = multiprocessing.get_context('spawn').Pool(
+                        workers, initializer=init_fn, initargs=init_args)
+                    sampler_kwargs['pool'] = auto_pool
                 sampler_kwargs.pop('args', None)
                 sampler_kwargs.pop('kwargs', None)
                 logprob_fn = ext_obj
@@ -2200,6 +2248,10 @@ class Minimizer:
                         pass
                 ext_step_cb = _ext_step
             except Exception:
+                # WS6 (spec 34 6): not silent. Print the traceback and flag it; the
+                # caller (JointFit.perform_fit) turns the flag into a run warning.
+                import traceback; traceback.print_exc()
+                self._ext_fallback = True
                 logprob_fn = self._lnprob
                 sampler_kwargs['pool'] = None
                 ext_step_cb = None

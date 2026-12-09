@@ -198,6 +198,45 @@ block (`2152-2191`) builds the pool; the one-line dispatch at `2218` routes
 an orientation-seeded joint fit sample over the pool *and* wrap angles in the main process.
 (The picklable-objective machinery itself belongs to `02-mcmc-stack.md`.)
 
+### 3.4a WS6 changes (spec 34, built 2026-12-08)
+
+- **Orientation handling is for protein models only (A1.20).** `JointFit._is_protein(i)` is
+  `type(func).__name__ in lmfit.minimizer.PDB_FUNCNAMES`. `orientation_layout` counts a
+  dataset's `theta`/`phi` only when it is a protein dataset (a non-protein dataset gets
+  `{'theta': None, 'phi': None}`; with no protein angle it returns None), and
+  `both_shared`/`neither_shared` are judged over the protein datasets only. Every orientation
+  path (`set_emcee_minimizer`, `_build_orientation_seed`, the GUI's both-shared check, the
+  in-emcee scan via `_orient_seed`) goes through it, and `set_emcee_minimizer`'s `_pdb` uses
+  the same test. An ASAXS-style volume fraction `phi` is now sampled by the generic path, in
+  parallel, unwrapped (`validate_ws6_scope.py`). Synthetic stand-ins in the harnesses declare
+  themselves with `SynPDB.__name__ = 'XLayersPDB'`.
+- **Seeding under the covariance, in parallel.** `JointSeedScan(..., cov=True)` returns
+  `lik.whitened(r, f)` and then the prior rows (the serial residual's covariance branch; `lik`
+  from `_W` in a worker). `JointFit.joint_seed_scan` builds the scan with `cov=_mcmc_cov`;
+  `Minimizer.emcee`'s joint branch no longer requires `not _use_cov`, and
+  `set_emcee_minimizer` sets `_seed_workers` under the covariance too. Pool == serial cell
+  costs and refit `p0`: max relative difference 0 (no covariance and model-frozen covariance,
+  XLayersPDB pair, 16-cell subset; `validate_ws6_seeding.py` O3/O3b/C1/C1b).
+- **Per-dataset and mixed maps keep diagonal errors**; under the covariance the run notes
+  "orientation seed maps use per-dataset errors; sampling uses the covariance" (also for
+  both-shared `seed_mode='individual'`).
+- **One pool.** The per-dataset scans (`pdb_seed_worker.map_cell_costs(..., pool=, index=)`,
+  rebinding `_G` to the shipped model of that index), the joint scan
+  (`pdb_joint_seed_worker.map_cell_costs(..., pool=)`, chunks of `(scan, cells)`), the
+  per-walker refits (`pdb_joint_seed_worker.walker_refit`) and the sampling all run in the
+  run's one pool (`02-mcmc-stack.md` 3.9).
+- **Basins on a shared axis (B7).** `_seed_shared_axis` detects basins on the summed
+  shared-axis cost with a 1-D detector (`JointFit._axis_basins`: no higher than its
+  neighbours, wrapped for phi; relative excess <= `SEED_BASIN_REL_TOL`; merged within 15 deg
+  theta / 25 deg phi) and forces `walkers_per_basin` walkers into each, capped at half the
+  walkers. It returns the basin count.
+- **Knobs (B7).** `JointFit.perform_fit(..., seed_uniform_frac=SEED_UNIFORM_FRAC,
+  walkers_per_basin=WALKERS_PER_BASIN)` reach `Minimizer.emcee` (in-emcee scan) and
+  `seed_thetaphi_from_costmap` / `_seed_shared_axis` (precomputed seeds). No GUI control.
+- **Basin count.** `Minimizer._seed_basins` (in-emcee) and `JointFit._seed_basins` (the largest
+  count over the seeded pairs and shared axes) feed `mcmc_summary['basins']` and the
+  multimodal clause of the N/tau warning.
+
 ### 3.5 Angle wrapping
 
 The fold identity is applied to `state.coords` in the main process after every proposal, inside
@@ -322,19 +361,24 @@ the primary mode from it.
 | `Fit_Routines.py` | `perform_fit`, `set_emcee_minimizer` | `seed_temperature` parameter threaded through | additive |
 | `xmodfit.py` | `__init__`, `confInterval_emcee`, `update_emcee_parameters`, `runFit`, `doFit`, `run_joint_emcee` | two new widgets built programmatically (no `.ui` change), two new state fields, plumbing | additive |
 
+WS6 (spec 34) added these `lmfit/minimizer.py` edits, all listed with line ranges in
+`02-mcmc-stack.md` section 5: the covariance gate of the joint seed branch (`joint_pool_ok`),
+the per-walker refits through the pool (joint path only), pool reuse (`_ext_pool`: no auto
+pool, not terminated), the `seed_thetaphi_from_costmap(return_basins=)` keyword, the
+`self._seed_basins` line, and the ext-block fallback flag (`_ext_fallback`). The seeding knobs
+needed no minimizer edit (`Minimizer.emcee` already took them). In `xmodfit.py` WS6 removed
+only the "runs serially" block of `run_joint_emcee`.
+
 `Joint_Fit_Routines.py`, `pdb_seed_worker.py` and `pdb_joint_seed_worker.py` are wholly new — no
 upstream contact surface.
 
 ## 6. Known limitations, gotchas and TODOs
 
-1. **Covariance/GLS joint fits get no parallelism at all here** — neither the seed scan nor
-   sampling. `pdb_joint_seed_worker` reconstructs only the no-covariance residual (the whitened
-   branch needs the shipped Cholesky), and `_attach_joint_parallel` is gated `not self._use_cov`.
-   A message is printed. Recorded as the remaining follow-up, blocked on having a covariance
-   dataset to validate the whitened residual bit-for-bit.
-2. **Two spawn Pools per run** in the individual-PDB parallel case (one for the seed scan, one for
-   sampling), each paying process spawn plus numba JIT warmup. The notes list unifying them as a
-   deferred optimisation.
+1. **DONE in WS6 (3.4a):** covariance/GLS joint fits seed and sample in parallel; the
+   whitened residual is shipped as the pickled `FrozenGaussian`.
+2. **Two spawn Pools per run** in the *individual*-PDB parallel case (one for the seed scan, one
+   for sampling), each paying process spawn plus numba JIT warmup. Joint runs have one pool since
+   WS6; the single-model path was left as it was (spec 34 non-goal).
 3. **`__main__` guard is mandatory** in any headless script that reaches a spawn Pool — otherwise
    the script re-imports itself and fork-bombs. The GUI is already guarded.
 4. **Three different lists of "PDB function names" exist and they disagree:**
@@ -346,12 +390,11 @@ upstream contact surface.
    `Minimizer.emcee` *does* seed and wrap them; and for `_box`/`_G`/`_H` `fiterr` stays the scalar
    `0`, so the jitter-only fallback at `minimizer.py:2077` (`fiterr[ind]`) would raise `TypeError`
    if only one of theta/phi varies.
-5. **`_seed_shared_axis` skips basin detection.** The mixed/shared-axis path applies only the
-   tempered categorical (`Joint_Fit_Routines.py:829`); it never calls
-   `_detect_orientation_basins`, so the "guaranteed walkers per basin" property that motivated
-   the whole scheme does not hold on that path.
-6. **`SEED_UNIFORM_FRAC` and `WALKERS_PER_BASIN` are unreachable from the GUI**, and
-   `_build_orientation_seed` never forwards `walkers_per_basin` either — defaults only.
+5. **DONE in WS6 (B7, 3.4a):** `_seed_shared_axis` detects basins on the shared axis and
+   guarantees `walkers_per_basin` walkers in each.
+6. **`SEED_UNIFORM_FRAC` and `WALKERS_PER_BASIN` are still unreachable from the GUI**, but since
+   WS6 they are `JointFit.perform_fit` keywords and reach every seeder (the single-model `Fit`
+   path still uses the defaults).
 7. **Sampler move mix is untuned.** `_pdb_sampler_moves()` is deliberately the pre-existing
    default, kept "pending live tuning"; item 4 of the original four-item plan (find a mix that
    lifts the low acceptance / high tau on this multimodal target) was never done.
@@ -401,6 +444,10 @@ upstream contact surface.
 | 18 | Model pickles in ~25 KB and carries no Qt signal | `pdb_seed_worker.py` docstring | `len(pickle.dumps(fit.func))`. |
 | 19 | The GUI seeding path has been exercised live at cores > 1 | flagged "GUI path not yet live-tested at cores>1" in `pdb-mcmc-seeding`; later notes claim headless-only for joint | Click through: individual PDB at cores=8, then a 2-dataset joint at cores=4, both seed modes. |
 | 20 | Joint seeding correctly pins the shared structure (only basins consistent with it survive) | `multimodal-seeding-plan` | Verify `push_params` before the scans changes the per-dataset maps vs not pinning, on a 2-dataset shared-`protins` case. |
+| 21 | **Confirmed 2026-12-08 (WS6):** a non-protein joint model with a free `phi` gets no orientation handling (A1.20) | spec 34 section 1 | `validate_ws6_scope.py` S1-S6 |
+| 22 | **Confirmed 2026-12-08 (WS6):** pooled joint scan and per-walker refits equal the serial ones (max rel 0), with and without the covariance | spec 34 7.3b | `validate_ws6_seeding.py` O3/O3b/C1/C1b (16-cell subset) |
+| 23 | The shared-axis 1-D basin detector finds the wells of a real mixed-layout map (only a synthetic two-well map is tested) | WS6 Task 7 | Run a mixed-layout TIM fit; compare `jf._seed_basins` with the basins of the 2-D map |
+| 24 | The GUI joint-MCMC window drives the covariance path in parallel live (headless only so far) | WS6 | Click through a covariance joint XLayersPDB fit at cores > 1 |
 
 ## 8. Consolidation candidates
 

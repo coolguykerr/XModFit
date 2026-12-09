@@ -602,6 +602,51 @@ def whiten_jac(L, J):
     return solve_triangular(L, J, lower=True, check_finite=False)
 
 
+class FrozenGaussian:
+    """Gaussian likelihood with C assembled once from masked blocks (spec 34 5.1).
+
+    The one place the joint engine whitens a covariance residual: the serial residual,
+    the parallel MCMC workers and the orientation seed scans all call it, so they agree
+    by construction. ``r`` is the masked raw residual (d - f, or ln d - ln f) and ``f``
+    the masked model on the same rows. ``f`` is unused here; every caller passes it
+    because an exact likelihood (C rebuilt at f, plus ln det C; spec 34 5.11) needs it.
+
+    Pickling keeps ``blocks`` and ``scale`` and drops ``L`` (and C): unpickling
+    reassembles and refactorises with the same calls, so the factor, its warnings and
+    the jitter come out the same in a worker."""
+    kind = 'frozen'
+
+    def __init__(self, blocks, scale):
+        self.blocks = list(blocks)
+        self.scale = 'Log' if scale == 'Log' else 'Linear'
+        self._factor()
+
+    def _factor(self):
+        C, awarn = assemble(self.blocks, self.scale)
+        self.L, fwarn = factorize(C)
+        self.jitter = 0.0
+        if any('jitter' in w for w in fwarn):
+            self.jitter = float(cholesky_with_jitter(C)[1])
+        self.warnings = list(awarn) + list(fwarn)
+        self.factor_warnings = list(fwarn)
+
+    def __getstate__(self):
+        return {'blocks': self.blocks, 'scale': self.scale}
+
+    def __setstate__(self, state):
+        self.blocks = state['blocks']
+        self.scale = state['scale']
+        self._factor()
+
+    def whitened(self, r, f=None):
+        """L^-1 r: the least-squares residual."""
+        return whiten(self.L, r)
+
+    def neg2loglike(self, r, f=None):
+        """||L^-1 r||^2; ln det C is constant for a frozen C and is dropped."""
+        return float(np.sum(self.whitened(r, f) ** 2))
+
+
 def _moved(old, new, tol):
     """True if any varying parameter changed by >= tol x the newer stderr."""
     for name, p in new.params.items():

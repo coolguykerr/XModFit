@@ -1536,6 +1536,11 @@ def _build_entry(jf, name, notes, kind, parent, sources, base, eid, created):
               'ndata': int(snap.ndata), 'nvarys': int(snap.nvarys),
               'label': terms[1].get('objective_label'), 'fit_label': snap.label,
               'warnings': [str(w) for w in snap.warnings]}
+    mcmc = getattr(jf, 'mcmc_summary', None)
+    if snap.method == 'emcee' and mcmc:
+        # spec 34 5.10: the convergence summary (with frozen_c_check and the LOO rows when
+        # they were shown); a plain dict, so FORMAT stays 1 and older readers ignore it
+        result['mcmc'] = json.loads(json.dumps(mcmc))
     rec = FitRecord(
         id=eid, name=str(name), kind=kind, created=created, notes=str(notes or ''),
         parent=parent, format=FORMAT, datasets=refs, settings=settings,

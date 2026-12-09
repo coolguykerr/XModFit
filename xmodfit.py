@@ -7655,10 +7655,6 @@ class XModFit(QWidget, FitLibraryGuiMixin):
                                 'Run a joint least-squares fit first, then calculate the '
                                 'MCMC confidence interval.', QMessageBox.Ok)
             return
-        if isinstance(emcee_cores, int) and emcee_cores > 1 and getattr(self.fit, '_use_cov', False):
-            # Covariance/GLS joint MCMC stays serial until the whitened residual is
-            # validated against a covariance dataset; the no-cov branch runs parallel.
-            print('Covariance joint MCMC runs serially for now; ignoring cores=%d.' % emcee_cores)
         self.fit_method = 'emcee'
         self.fit_scale = self.fitScaleComboBox.currentText()
         # scalar q-range from the Xrange box (joint fits don't use the per-file dicts)

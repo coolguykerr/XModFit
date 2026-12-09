@@ -12,8 +12,9 @@ the SAME chi^2 map as the serial in-``Minimizer.emcee`` joint scan -- just faste
 This mirrors ``pdb_seed_worker`` (single model) but ships ALL per-dataset models +
 data and reconstructs ``JointFit.residual``'s PLAIN (no-covariance) branch, reusing
 the picklable machinery from ``pdb_joint_logprob`` (init_worker + per-curve
-max-normalised residual). Covariance/GLS joint seeding stays serial (the whitened
-residual needs the shipped Cholesky), matching the parallel-joint-sampling gating.
+max-normalised residual). Under the covariance (``cov=True``, spec 34 5.4) the scan
+residual is the covariance branch instead: ``lik.whitened(r, f)`` of the frozen
+``covariance_core.FrozenGaussian``, then the prior rows, as in JointFit.residual.
 """
 import os
 import sys
@@ -37,7 +38,8 @@ class JointSeedScan:
     rest. Models/data are shipped separately via ``init_worker`` (dropped on pickle)."""
 
     def __init__(self, var_names, param_map, fit_scale, master_params, priors,
-                 theta_key='theta', phi_key='phi', models=None, datas=None):
+                 theta_key='theta', phi_key='phi', models=None, datas=None,
+                 cov=False, lik=None, cov_mask=None):
         self.var_names = list(var_names)
         self.param_map = {k: list(v) for k, v in param_map.items()}
         self.fit_scale = fit_scale
@@ -47,19 +49,30 @@ class JointSeedScan:
         self.phi_key = phi_key
         # profiled = every varying master param except the fixed shared theta/phi
         self.prof_names = [k for k in self.var_names if k not in (theta_key, phi_key)]
+        self.cov = bool(cov)
         self._models = models
         self._datas = None
         self._fitsel = None
+        # serial use: the likelihood + frozen mask (dropped on pickle; a worker reads _W)
+        self._lik = lik
+        self._cov_mask = None if cov_mask is None else np.asarray(cov_mask, bool)
         if models is not None:
             self._datas, self._fitsel = _prepare(datas)
-            init_worker(models, datas)
+            init_worker(models, datas, lik, cov_mask)
 
     def __getstate__(self):
         st = self.__dict__.copy()
         st['_models'] = None
         st['_datas'] = None
         st['_fitsel'] = None
+        st['_lik'] = None
+        st['_cov_mask'] = None
         return st
+
+    def _resolve_cov(self):
+        if self._lik is not None:
+            return self._lik, self._cov_mask
+        return _W.get('lik'), _W.get('cov_mask')
 
     def _resolve(self):
         if self._models is not None:
@@ -87,21 +100,38 @@ class JointSeedScan:
                 if lp.expr:
                     lp.expr = None
                 lp.value = v
-        parts = []
-        for mdl, (x, y, e), sel in zip(models, datas, fitsel):
-            fit = np.asarray(mdl.y()).ravel()
-            if sel is not None:
-                fit = fit[sel]
-            parts.append(_scale_residual_norm(y, fit, e, self.fit_scale))
-        resid = np.concatenate(parts)
+        if self.cov:
+            # JointFit._assemble_residual's covariance branch: window, imask, concatenate,
+            # frozen cov_mask, then (Log) the log, then whitening; priors after
+            lik, m = self._resolve_cov()
+            d, f = [], []
+            for mdl, (x, y, e), sel in zip(models, datas, fitsel):
+                fit = np.asarray(mdl.y(), dtype=float).ravel()
+                if sel is not None:
+                    fit = fit[sel]
+                d.append(np.asarray(y, dtype=float))
+                f.append(fit)
+            d, f = np.concatenate(d), np.concatenate(f)
+            if m is not None:
+                d, f = d[m], f[m]
+            r = d - f if self.fit_scale == 'Linear' else np.log(d) - np.log(f)
+            resid = lik.whitened(r, f)
+        else:
+            parts = []
+            for mdl, (x, y, e), sel in zip(models, datas, fitsel):
+                fit = np.asarray(mdl.y()).ravel()
+                if sel is not None:
+                    fit = fit[sel]
+                parts.append(_scale_residual_norm(y, fit, e, self.fit_scale))
+            resid = np.concatenate(parts)
         if self.priors:
             extra = [(p[k].value - mu) / sig for k, (mu, sig) in self.priors.items()]
             resid = np.concatenate([resid, np.asarray(extra, dtype=float)])
         return resid
 
 
-def _init(scan, models, datas):
-    init_worker(models, datas)              # applies imask (prepare_datas)
+def _init(scan, models, datas, lik=None, cov_mask=None):
+    init_worker(models, datas, lik, cov_mask)   # applies imask (prepare_datas)
     _G['scan'] = scan
     _G['start'] = scan.start_vals()
 
@@ -120,16 +150,55 @@ def cell_cost(cell):
     return (ti, pi, cost)
 
 
-def map_cell_costs(cells, scan, models, datas, workers):
+def _chunk_costs(task):
+    """task = (scan, cells) -> [(ti, pi, cost), ...]. The scan travels with each chunk
+    (it pickles small); the models are the worker's, from ``init_worker``."""
+    scan, cells = task
+    start = scan.start_vals()
+    out = []
+    for (ti, pi, theta, phi) in cells:
+        try:
+            ret = least_squares(scan.residual, start, args=(float(theta), float(phi)))
+            cost = float(ret.cost)
+            if not np.isfinite(cost):
+                cost = np.inf
+        except Exception:
+            cost = np.inf
+        out.append((ti, pi, cost))
+    return out
+
+
+def walker_refit(task):
+    """task = (scan, theta, phi, start_vals) -> dict(x, jac, fun, cost): the per-walker
+    profile refit of the joint seeding (spec 34 5.4), the same ``least_squares`` as a scan
+    cell, started at ``start_vals``."""
+    scan, theta, phi, start = task
+    ret = least_squares(scan.residual, np.asarray(start, dtype=float),
+                        args=(float(theta), float(phi)))
+    return {'x': np.asarray(ret.x), 'jac': np.asarray(ret.jac), 'fun': np.asarray(ret.fun),
+            'cost': float(ret.cost)}
+
+
+def map_cell_costs(cells, scan, models, datas, workers, pool=None):
     """Return [(ti, pi, cost), ...] aligned to ``cells``. Spawn Pool when workers>1.
 
     ``datas`` entries are ``(x, y, e)`` or ``(x, y, e, imask, yfit_masked)``; see
-    ``_prepare``."""
+    ``_prepare``. ``pool``: a joint MCMC run's pool (workers initialised by
+    ``pdb_joint_logprob.init_worker``); chunks of ``(scan, cells)`` are mapped over it,
+    about four per worker, and the pool is left open."""
+    if pool is not None:
+        nproc = max(1, int(getattr(pool, '_processes', None) or workers or 1))
+        size = max(1, -(-len(cells) // (4 * nproc)))
+        chunks = [cells[i:i + size] for i in range(0, len(cells), size)]
+        parts = pool.map(_chunk_costs, [(scan, ch) for ch in chunks])
+        return [c for part in parts for c in part]
+    lik, cmask = getattr(scan, '_lik', None), getattr(scan, '_cov_mask', None)
     if workers is None or workers <= 1:
-        _init(scan, models, datas)
+        _init(scan, models, datas, lik, cmask)
         return [cell_cost(c) for c in cells]
     import multiprocessing as mp
     ctx = mp.get_context('spawn')
     chunk = max(1, len(cells) // (workers * 4))
-    with ctx.Pool(workers, initializer=_init, initargs=(scan, models, datas)) as pool:
+    with ctx.Pool(workers, initializer=_init,
+                  initargs=(scan, models, datas, lik, cmask)) as pool:
         return pool.map(cell_cost, cells, chunksize=chunk)

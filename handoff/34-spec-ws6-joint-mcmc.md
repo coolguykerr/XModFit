@@ -1,7 +1,11 @@
 # Spec 34: WS6 — parallel covariance joint MCMC, seeding completeness, MCMC reporting
 
 **Written 2026-12-07. Status: approved 2026-12-08 under the two scope conditions in §1
-("Scope").** Design for roadmap §WS6
+("Scope"); implemented 2026-12-08 on branch `claude/ws6-joint-mcmc-bfc163`, commits
+`56e0283` (Task 1) to the docs commit of plan 35 Task 12, not yet merged into `develop`.**
+The design as built is in `02-mcmc-stack.md` §3.9 and `03-orientation-seeding.md` §3.4a;
+the decisions the build made where this spec was silent are the "Ruling" lines of the
+plan-35 ledger, reported with the branch. Design for roadmap §WS6
 (`handoff/14-roadmap.md`). The plan will be `handoff/35-plan-ws6-joint-mcmc.md`.
 The measurement behind §3 is `handoff/34-measure-scale-choice.py`.
 
@@ -536,10 +540,31 @@ WS6 does not add `'exact'` to `covariance_mode`: no dead switch.
 - Whether the pool's initializer lives in `pdb_joint_logprob` or a small new root module.
   Not in `Functions/<category>/` (rule 1).
 
-## 9. Unverified
+## 9. Unverified → measured (2026-12-08)
 
-- Speed-up. Expected to follow the no-covariance parallel path (about 5× on real
-  XLayersPDB, per the 2026-08 notes), since a triangular solve at N ~ 1,350 is small
-  next to a model evaluation. Measure on the bilayer set once built.
-- Whether `Block` / `DatasetCovariance` pickle as they are (provenance fields). If not,
-  `FrozenGaussian.__getstate__` reduces them to arrays.
+- **Speed-up, measured** with `handoff/34-measure-ws6-speedup.py` (a record, not a test):
+  32 walkers, 50 steps, `covariance_mode='model'`, `emcee_cores` 1 vs 16, this machine.
+
+  | benchmark | cores | wall | setup + seeding | sampling | per-worker peak RSS |
+  |---|---|---|---|---|---|
+  | bilayer: 12 sets, N = 1,239, 6 free, attenuator + footprint C | 1 | 530.4 s | 0.6 s | 529.8 s | (main 272 MB) |
+  |  | 16 | 84.9 s | 21.6 s (pool spawn) | 63.2 s | ≤ 203 MB (main 284 MB) |
+  | XLayersPDB pair under C, both-shared joint seeding | 1 | 93.4 s | 82.9 s | 10.5 s | (main 231 MB) |
+  |  | 16 | 15.9 s | 11.8 s | 4.1 s | ≤ 195 MB (main 221 MB) |
+
+  - Bilayer: ×6.25 wall, ×8.4 sampling. The 13th set, El_Cat_Si_1_Air, has no
+    footprint covariance file, so 12 sets; every model is DOPC-shaped at
+    El_Cat_Si_2_DOPC's values (a timing fixture, not the bilayer fit).
+  - XLayersPDB: ×5.9 wall, ×7.0 setup + seeding (the full joint scan and the refits),
+    ×2.6 sampling (a cheap model: 50 steps at 1 core take 10.5 s, so IPC shows).
+  - Per-worker memory is far below §4's dense estimate (~33 MB per worker for L at
+    N = 1,239 is inside the 203 MB, most of which is the imported stack).
+  - The frozen-C check fired on both benchmarks (sd Δ 107-118 bilayer, 16-63 XLayersPDB).
+    Not a defect: Δ is exactly 0 at the freeze point, and it grows with misfit, because
+    r'C(f)⁻¹r scales with r. Both fixtures misfit badly (the XLayersPDB pair has
+    −2 ln L ≈ 6,500 on N = 152), so a ~0.5% change of C(f) across the posterior moves the
+    quadratic form by tens. §3's simulation was of well-fitting models. So on real data
+    the check also reports misfit: a large value on a poor fit says the frozen C is not
+    to be trusted *there*, which is the point of the guard.
+- **`Block` / `DatasetCovariance` pickle as they are, measured:** the refactorised `L` of
+  an unpickled `FrozenGaussian` is bit-identical (`validate_ws6_sampling.py` L3b).

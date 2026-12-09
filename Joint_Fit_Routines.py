@@ -41,6 +41,7 @@ plain Python for validation.
 import contextlib
 import numpy as np
 from lmfit import fit_report, Minimizer, Parameters
+from lmfit.minimizer import SEED_UNIFORM_FRAC, WALKERS_PER_BASIN, SEED_BASIN_REL_TOL
 from Fit_Routines import _window_indices   # one definition of the x window
 
 try:
@@ -172,6 +173,8 @@ def _library_result(jf, record):
         r.aic = r.bic = float('nan')
     r._cov_stamp = jf._cov_data_stamp()
     r._from_library = record.id
+    mc = res.get('mcmc')                # spec 34 5.10: older records have none
+    jf.mcmc_summary = None if mc is None else dict(mc)
     return r
 
 
@@ -193,6 +196,15 @@ class JointFit(QObject):
         # covariance state: each objective's "cov" is a DatasetCovariance or None
         # (_use_cov / _use_footprint are read-only properties derived from them)
         self._L = None
+        self._lik = None              # covariance_core.FrozenGaussian; _L is its L
+        self._mcmc_cov = False        # the cov_on of the last perform_fit (MCMC decisions)
+        self._mcmc_lik = None         # (stamp, lik, cov_mask, frozen) of the last cov MCMC
+        self._mcmc_pool = None        # the one spawn pool of a running MCMC (spec 34 5.5)
+        self.mcmc_summary = None      # JSON-able convergence summary of the last emcee run
+        self.last_loo = None          # (stamp, joint_fit_stats.LOOResult) of the last LOO
+        self._mcmc_post_sd = {}       # {master: posterior sd} of that run (post-burn)
+        self._seeding = None          # 'joint' | 'individual' | 'per-dataset' | 'mixed' | None
+        self._seed_basins = None
         self._cov_mask = None
         self._jitter = 0.0
         self._cov_scale = None        # fit scale _L was assembled for
@@ -330,6 +342,7 @@ class JointFit(QObject):
             "legacy_y": legacy is not None,   # y/yerr are a legacy covariance's y_corr
         }
         self.objectives.append(obj)
+        self._mcmc_lik = None           # a stored MCMC target belongs to the old datasets
         return obj
 
     def remove_dataset(self, name_or_index):
@@ -347,6 +360,7 @@ class JointFit(QObject):
             self._current = max(0, len(self.objectives) - 1)
         # covariance is a property of the concatenation, which just changed
         self._L = None
+        self._lik = None
         self._cov_ready = False
         # priors are keyed on master names that build_master_params will rebuild
         self._priors = {}
@@ -359,6 +373,7 @@ class JointFit(QObject):
         self.shared = []
         self._current = 0
         self._L = None
+        self._lik = None
         self._cov_mask = None
         self._jitter = 0.0
         self._cov_scale = None
@@ -366,6 +381,16 @@ class JointFit(QObject):
         self.cov_info = {}
         self._priors = {}
         self.warnings = []
+        self._reset_mcmc_state()
+
+    def _reset_mcmc_state(self):
+        """Forget the last MCMC run's frozen target, summary and leave-one-out result (the
+        datasets changed; final review I1)."""
+        self._mcmc_lik = None
+        self.mcmc_summary = None
+        self._mcmc_post_sd = {}
+        self._frozen_c_draws = None
+        self.last_loo = None
 
     # ---- warnings bookkeeping ---------------------------------------- #
     # ``self.warnings`` holds build-time entries (reset by build_master_params)
@@ -745,17 +770,14 @@ class JointFit(QObject):
     def _factor_blocks(self, masked, fit_scale):
         """Assemble C from the masked blocks and cache its Cholesky factor (the tail of
         ``_build_chol``; ``restore_from_record`` calls it with stored intensities)."""
-        scale = 'Log' if fit_scale == 'Log' else 'Linear'
         self._last_blocks = masked
-        C, awarn = cc.assemble(masked, scale)
-        self._L, fwarn = cc.factorize(C)
-        self._jitter = 0.0
-        if any('jitter' in w for w in fwarn):
-            self._jitter = float(jcov.cholesky_with_jitter(C)[1])
-        for w in awarn + fwarn:
+        self._lik = cc.FrozenGaussian(masked, fit_scale)
+        self._L = self._lik.L                # read by joint_fit_stats, restore, validators
+        self._jitter = self._lik.jitter
+        for w in self._lik.warnings:
             if w not in self._cov_warnings:
                 self._cov_warnings.append(w)
-        self._cov_factor_warnings = list(fwarn)
+        self._cov_factor_warnings = list(self._lik.factor_warnings)
         self._cov_scale = fit_scale
         self._cov_ready = True
 
@@ -943,36 +965,18 @@ class JointFit(QObject):
             # ---- Axis-2 / combined: whitened residual over concatenation ----
             # absolute units (no max-normalisation): whitened (d - f) is
             # scale-invariant. 'w/o error' scales take the no-covariance branch.
-            d, f = [], []
-            for obj, fit in zip(self.objectives, yfits):
-                i0, i1 = obj["imin"], obj["imax"] + 1
-                data = obj["y"][i0:i1]
-                im = obj.get("imask")
-                fit = np.asarray(fit)
-                if im is None:
-                    d.append(data); f.append(fit)
-                else:                            # see _build_chol on the order
-                    if not obj.get("yfit_masked"):
-                        fit = fit[im]            # else evaluate() already masked it
-                    d.append(data[im]); f.append(fit)
-            d, f = np.concatenate(d), np.concatenate(f)
-            if self._L is None or self._cov_scale != fit_scale:
+            if self._lik is None or self._cov_scale != fit_scale:
                 self._build_chol(fit_scale)
-            if len(d) != len(self._cov_mask):
-                raise RuntimeError(
-                    "joint residual length %d != covariance mask length %d: the "
-                    "column mask was applied inconsistently between _build_chol "
-                    "and residual" % (len(d), len(self._cov_mask)))
-            # drop the masked rows BEFORE any log (Log: y <= 0 rows are masked)
-            d, f = d[self._cov_mask], f[self._cov_mask]
+            d, f = self._cov_rows(yfits)
             r = d - f if fit_scale == 'Linear' else np.log(d) - np.log(f)
             if self.rescale_s is not None:
                 # C -> S C S: chol(S C S) = S L, so divide by s_i BEFORE whitening
                 r = r / self._rescale_rows()
             # L is lower-triangular (Cholesky): O(N^2) forward-substitution, NOT
             # a general O(N^3) solve -- this matters a lot at N~10^3 over many
-            # least-squares iterations.
-            y = cc.whiten(self._L, r)
+            # least-squares iterations. The likelihood object is the seam (spec 34
+            # 5.1): the parallel workers and seed scans whiten through the same one.
+            y = self._lik.whitened(r, f)
         else:
             # ---- no covariance: byte-identical to Fit per-curve behaviour ----
             y = []
@@ -1010,6 +1014,30 @@ class JointFit(QObject):
         if self._priors:
             y = np.concatenate([y, self.prior_rows(params)])
         return y
+
+    def _cov_rows(self, yfits):
+        """The data and model rows of the covariance residual: window, imask (the fit side
+        only when ``evaluate()`` did not already apply it), concatenate, then the frozen
+        ``_cov_mask`` -- dropped BEFORE any log (Log: y <= 0 rows are masked)."""
+        d, f = [], []
+        for obj, fit in zip(self.objectives, yfits):
+            i0, i1 = obj["imin"], obj["imax"] + 1
+            data = obj["y"][i0:i1]
+            im = obj.get("imask")
+            fit = np.asarray(fit)
+            if im is None:
+                d.append(data); f.append(fit)
+            else:                            # see _build_chol on the order
+                if not obj.get("yfit_masked"):
+                    fit = fit[im]            # else evaluate() already masked it
+                d.append(data[im]); f.append(fit)
+        d, f = np.concatenate(d), np.concatenate(f)
+        if len(d) != len(self._cov_mask):
+            raise RuntimeError(
+                "joint residual length %d != covariance mask length %d: the "
+                "column mask was applied inconsistently between _build_chol "
+                "and residual" % (len(d), len(self._cov_mask)))
+        return d[self._cov_mask], f[self._cov_mask]
 
     def _rescale_rows(self):
         """The per-row error factor on the covariance path: ``rescale_s[i]`` repeated over
@@ -1076,13 +1104,23 @@ class JointFit(QObject):
     # ----------------------------------------------------------------- #
     #  per-dataset orientation seeding (theta/phi not both-shared)
     # ----------------------------------------------------------------- #
+    def _is_protein(self, i):
+        """True when objective ``i``'s model is one of the protein-orientation models
+        (``lmfit.minimizer.PDB_FUNCNAMES``). Orientation seeding, basin detection and
+        angle wrapping apply to these only (spec 34 section 1; fix list A1.20): a
+        non-protein model's ``theta``/``phi`` (e.g. an ASAXS volume fraction) is an
+        ordinary parameter."""
+        from lmfit.minimizer import PDB_FUNCNAMES
+        return type(self.objectives[i]["func"]).__name__ in PDB_FUNCNAMES
+
     def orientation_layout(self, params=None):
         """Describe the theta/phi columns of a fit for orientation seeding/wrapping.
 
         Uses ``param_map`` to find, per dataset, the master key driving its ``theta``
         and ``phi`` (bare-shared or ``d{i}_theta``/``d{i}_phi``) and that key's
-        column in the varying-parameter order. Returns ``None`` if no theta/phi
-        varies, else a dict with:
+        column in the varying-parameter order. Only protein datasets (``_is_protein``)
+        count; every other dataset gets ``{'theta': None, 'phi': None}``. Returns
+        ``None`` if no protein theta/phi varies, else a dict with:
           ``col``          master_key -> column index (varying params only)
           ``datasets``     per dataset: {'theta': mkey|None, 'phi': mkey|None}
           ``both_shared``  one theta AND one phi, each shared across ALL datasets
@@ -1099,6 +1137,9 @@ class JointFit(QObject):
         datasets = []
         any_angle = False
         for i in range(K):
+            if not self._is_protein(i):
+                datasets.append({'theta': None, 'phi': None})
+                continue
             tk = loc2master.get((i, 'theta'))
             pk = loc2master.get((i, 'phi'))
             tk = tk if tk in col else None
@@ -1108,15 +1149,19 @@ class JointFit(QObject):
             datasets.append({'theta': tk, 'phi': pk})
         if not any_angle:
             return None
-        tkeys = set(d['theta'] for d in datasets if d['theta'] is not None)
-        pkeys = set(d['phi'] for d in datasets if d['phi'] is not None)
+        # the sharing layout is judged over the protein datasets only (a mixed fit's
+        # non-protein datasets carry no orientation)
+        prot = [d for i, d in enumerate(datasets) if self._is_protein(i)]
+        Kp = len(prot)
+        tkeys = set(d['theta'] for d in prot if d['theta'] is not None)
+        pkeys = set(d['phi'] for d in prot if d['phi'] is not None)
         both_shared = (len(tkeys) == 1 and len(pkeys) == 1
-                       and all(d['theta'] is not None and d['phi'] is not None for d in datasets)
-                       and len(self.param_map.get(next(iter(tkeys)), [])) == K
-                       and len(self.param_map.get(next(iter(pkeys)), [])) == K)
-        neither_shared = (all(d['theta'] is not None and d['phi'] is not None for d in datasets)
+                       and all(d['theta'] is not None and d['phi'] is not None for d in prot)
+                       and len(self.param_map.get(next(iter(tkeys)), [])) == Kp
+                       and len(self.param_map.get(next(iter(pkeys)), [])) == Kp)
+        neither_shared = (all(d['theta'] is not None and d['phi'] is not None for d in prot)
                           and all(len(self.param_map.get(d['theta'], [])) == 1 and
-                                  len(self.param_map.get(d['phi'], [])) == 1 for d in datasets))
+                                  len(self.param_map.get(d['phi'], [])) == 1 for d in prot))
         return {'col': col, 'datasets': datasets, 'loc2master': loc2master,
                 'both_shared': both_shared, 'neither_shared': neither_shared}
 
@@ -1162,6 +1207,8 @@ class JointFit(QObject):
                                col[d['phi']] if d['phi'] is not None else None))
 
         thetameshrange, phires, phimeshrange, cells = _mz.build_orientation_grid(thetares=10)
+        ufrac, kpb = getattr(self, '_seed_knobs', (SEED_UNIFORM_FRAC, WALKERS_PER_BASIN))
+        nbasins = []
 
         # per-dataset cost maps M_i (single-model scans, shared structure pinned)
         Mi, ndata_i, ndof_i = {}, {}, {}
@@ -1184,7 +1231,8 @@ class JointFit(QObject):
             im = self.objectives[i].get("imask")
             ym = im is not None and bool(getattr(func, "__masked_x__", False))
             costs = _psw.map_cell_costs(cells, func, xs, ys, es, fit_scale, nuis, start, workers,
-                                        mask=im, yfit_masked=ym)
+                                        mask=im, yfit_masked=ym,
+                                        pool=getattr(self, '_mcmc_pool', None), index=i)
             Mi[i] = np.array([c[2] for c in costs], dtype=float)
             ndata_i[i] = len(xs) if im is None else int(np.count_nonzero(im[:len(xs)]))
             ndof_i[i] = len(nuis) + 2
@@ -1194,11 +1242,13 @@ class JointFit(QObject):
         if lay['both_shared']:
             tcol = col[ds[0]['theta']]; pcol = col[ds[0]['phi']]
             combined = np.sum([Mi[i] for i in Mi], axis=0)
-            th, ph = _mz.seed_thetaphi_from_costmap(
+            th, ph, nb = _mz.seed_thetaphi_from_costmap(
                 cells, phires, 10, combined,
                 ndata=sum(ndata_i.values()), ndof=sum(ndof_i.values()),
-                nwalkers=nwalkers, rng=rng, temperature=temperature)
+                nwalkers=nwalkers, rng=rng, temperature=temperature,
+                uniform_frac=ufrac, walkers_per_basin=kpb, return_basins=True)
             p0[:, tcol] = th; p0[:, pcol] = ph
+            self._seed_basins = int(nb)
             return p0, angleindex, anglepairs
 
         theta_members, phi_members = {}, {}
@@ -1216,9 +1266,11 @@ class JointFit(QObject):
                 continue
             tcol, pcol = col[tk], col[pk]
             if len(theta_members[tcol]) == 1 and len(phi_members[pcol]) == 1:
-                th, ph = _mz.seed_thetaphi_from_costmap(
+                th, ph, nb = _mz.seed_thetaphi_from_costmap(
                     cells, phires, 10, Mi[i], ndata_i[i], ndof_i[i],
-                    nwalkers, rng, temperature)
+                    nwalkers, rng, temperature, uniform_frac=ufrac,
+                    walkers_per_basin=kpb, return_basins=True)
+                nbasins.append(int(nb))
                 p0[:, tcol] = th; p0[:, pcol] = ph
                 done_t.add(tcol); done_p.add(pcol)
 
@@ -1226,22 +1278,26 @@ class JointFit(QObject):
         for tcol, members in theta_members.items():
             if tcol in done_t or len(members) < 2:
                 continue
-            self._seed_shared_axis(
+            nbasins.append(self._seed_shared_axis(
                 p0, members, ds, col, Mi, ndata_i, ndof_i, thetameshrange, phires,
                 phimeshrange, cells, nwalkers, rng, temperature, shared='theta',
-                shared_col=tcol, done_other=done_p)
+                shared_col=tcol, done_other=done_p, seed_uniform_frac=ufrac,
+                walkers_per_basin=kpb))
             done_t.add(tcol)
 
         # (3) shared phi + per-dataset theta (mixed): marginal phi + conditional theta_i
         for pcol, members in phi_members.items():
             if pcol in done_p or len(members) < 2:
                 continue
-            self._seed_shared_axis(
+            nbasins.append(self._seed_shared_axis(
                 p0, members, ds, col, Mi, ndata_i, ndof_i, thetameshrange, phires,
                 phimeshrange, cells, nwalkers, rng, temperature, shared='phi',
-                shared_col=pcol, done_other=done_t)
+                shared_col=pcol, done_other=done_t, seed_uniform_frac=ufrac,
+                walkers_per_basin=kpb))
             done_p.add(pcol)
 
+        # the largest count over the seeded angle pairs / shared axes (spec 34 5.7)
+        self._seed_basins = max(nbasins) if nbasins else None
         return p0, angleindex, anglepairs
 
     def _resample_regular(self, chi2, thetameshrange, phires, phimeshrange, cells, nphi=72):
@@ -1262,9 +1318,16 @@ class JointFit(QObject):
 
     def _seed_shared_axis(self, p0, members, ds, col, Mi, ndata_i, ndof_i,
                           thetameshrange, phires, phimeshrange, cells, nwalkers, rng,
-                          temperature, shared, shared_col, done_other, nphi=72):
+                          temperature, shared, shared_col, done_other, nphi=72,
+                          seed_uniform_frac=SEED_UNIFORM_FRAC,
+                          walkers_per_basin=WALKERS_PER_BASIN):
         """Seed a SHARED angle (marginalized over the other, summed across members)
-        and each member's per-dataset OTHER angle conditional on the shared draw."""
+        and each member's per-dataset OTHER angle conditional on the shared draw.
+
+        B7 (spec 34 5.6): basins are detected on the summed shared-axis cost (a 1-D
+        detector, ``_axis_basins``) and each gets ``walkers_per_basin`` walkers, capped at
+        half the walkers, as the in-emcee block does for a (theta, phi) pair. Returns the
+        number of detected basins."""
         from lmfit import minimizer as _mz
         nt = len(thetameshrange)
         # regular maps per member: rows=theta, cols=phi
@@ -1290,8 +1353,16 @@ class JointFit(QObject):
             svals, sres = phivals, 360.0 / nphi
 
         chimin = np.min(c_shared) / max(ndata_sum - ndof_sum, 1)
-        probs = _mz._seed_cell_probs(c_shared, area, chimin, temperature=temperature)
+        probs = _mz._seed_cell_probs(c_shared, area, chimin, temperature=temperature,
+                                     uniform_frac=seed_uniform_frac)
         sidx = _mz._inverse_cdf_draw(probs, nwalkers, rng)
+        basins = self._axis_basins(c_shared, svals, wrap=(shared == 'phi'),
+                                   merge=15.0 if shared == 'theta' else 25.0)
+        if basins:
+            per = max(int(walkers_per_basin), 1)
+            forced = [b for b in basins for _ in range(per)][:max(nwalkers // 2, 1)]
+            sidx = np.array(sidx)
+            sidx[:len(forced)] = forced
         sdraw = svals[sidx] + (rng.random_sample(nwalkers) - 0.5) * sres
         sdraw = np.clip(sdraw, 0, 180) if shared == 'theta' else (sdraw % 360.0)
         p0[:, shared_col] = sdraw
@@ -1315,10 +1386,144 @@ class JointFit(QObject):
             odraw = (odraw % 360.0) if shared == 'theta' else np.clip(odraw, 0, 180)
             p0[:, ocol] = odraw
             done_other.add(ocol)
+        return len(basins)
+
+    @staticmethod
+    def _axis_basins(cost, vals, wrap, merge, rel_tol=SEED_BASIN_REL_TOL):
+        """Indices of the basins of a 1-D orientation cost (lmfit.minimizer.
+        _detect_orientation_basins on one axis): a finite point no higher than its
+        neighbours (wrapped for phi) whose relative excess over the global minimum is
+        <= ``rel_tol``; minima within ``merge`` degrees are one basin, keeping the
+        lowest."""
+        c = np.asarray(cost, dtype=float)
+        v = np.asarray(vals, dtype=float)
+        n = len(c)
+        fin = np.isfinite(c)
+        if not fin.any():
+            return []
+        gmin = float(np.min(c[fin]))
+        cand = []
+        for k in range(n):
+            if not fin[k]:
+                continue
+            if wrap:
+                nb = [c[(k - 1) % n], c[(k + 1) % n]] if n > 1 else []
+            else:
+                nb = ([c[k - 1]] if k > 0 else []) + ([c[k + 1]] if k < n - 1 else [])
+            if nb and c[k] <= np.min(nb) + 1e-12 \
+                    and (c[k] - gmin) / (abs(gmin) + 1e-12) <= rel_tol:
+                cand.append(k)
+        kept = []
+        for k in sorted(cand, key=lambda i: c[i]):
+            d = [abs(((v[k] - v[j] + 180.0) % 360.0) - 180.0) if wrap else abs(v[k] - v[j])
+                 for j in kept]
+            if all(x > merge for x in d):
+                kept.append(k)
+        return kept
+
+    _FALLBACK_WARNING = ("parallel MCMC setup failed (traceback above); sampling ran "
+                         "serial on one core")
+
+    def _add_fallback_warning(self):
+        if not any(str(w) == self._FALLBACK_WARNING for w in self.warnings):
+            self._add_run_warning(self._FALLBACK_WARNING)
+
+    def worker_payload(self):
+        """``(models, datas)`` shipped to the MCMC pool workers: every objective's model
+        and its ``(x, y, yerr, imask, yfit_masked)`` over the fit window (A1.18: the model
+        is evaluated on the window and the active points selected in the worker)."""
+        models = [obj["func"] for obj in self.objectives]
+        datas = [(obj["x"][obj["imin"]:obj["imax"] + 1],
+                  obj["y"][obj["imin"]:obj["imax"] + 1],
+                  obj["yerr"][obj["imin"]:obj["imax"] + 1],
+                  obj.get("imask"),
+                  obj.get("imask") is not None
+                  and bool(getattr(obj["func"], "__masked_x__", False)))
+                 for obj in self.objectives]
+        return models, datas
+
+    def joint_seed_scan(self, var_names, params, fit_scale):
+        """The picklable joint orientation cost-scan objective (pdb_joint_seed_worker.
+        JointSeedScan) over ``var_names``, at ``params`` (copied), with this fit's priors.
+        Minimizer.emcee builds the both-shared joint scan and the per-walker refits from
+        it."""
+        import pdb_joint_seed_worker as _pjs
+        cov = bool(getattr(self, '_mcmc_cov', False))
+        return _pjs.JointSeedScan(list(var_names), self.param_map, fit_scale, params.copy(),
+                                  dict(self._priors or {}), theta_key='theta', phi_key='phi',
+                                  cov=cov, lik=self._lik if cov else None,
+                                  cov_mask=self._cov_mask if cov else None)
+
+    _SEED_NOTE = 'orientation seed maps use per-dataset errors; sampling uses the covariance'
+
+    def _note_per_dataset_seed_maps(self):
+        """Spec 34 5.4: the per-dataset (and mixed, and both-shared 'individual') seed maps
+        place walkers with each dataset's diagonal errors; under the covariance say so."""
+        if getattr(self, '_mcmc_cov', False) and self._SEED_NOTE not in self._cov_info_notes:
+            self._cov_info_notes.append(self._SEED_NOTE)
+            print(self._SEED_NOTE)
+
+    def _open_mcmc_pool(self, fit_scale, emcee_cores):
+        """Spec 34 5.5: the one spawn pool of an MCMC run. Its initializer
+        (``pdb_joint_logprob.init_worker``) ships every model and dataset in their current
+        (pushed) state, plus the frozen likelihood and mask under the covariance. It serves
+        the per-dataset and joint seed scans, the per-walker refits and the sampling, and
+        ``perform_fit`` closes it. Returns the pool, or None for one core or on failure
+        (traceback printed, fallback warning added: the run goes serial)."""
+        self._mcmc_pool = None
+        if not (isinstance(emcee_cores, int) and emcee_cores > 1):
+            return None
+        try:
+            import multiprocessing as mp
+            import pdb_joint_logprob as _pjl
+            models, datas = self.worker_payload()
+            cov = bool(getattr(self, '_mcmc_cov', False))
+            lik, cmask = (self._lik, self._cov_mask) if cov else (None, None)
+            # pickle here first: spawn starts a worker before pickling its arguments, so
+            # an unpicklable model would otherwise also kill a half-started child
+            import pickle
+            pickle.dumps((models, datas, lik, cmask))
+            self._mcmc_pool = mp.get_context('spawn').Pool(
+                int(emcee_cores), initializer=_pjl.init_worker,
+                initargs=(models, datas, lik, cmask))
+            # final review M2: a payload that pickles here but cannot be unpickled in a
+            # worker kills every worker at start-up, and a spawn pool then respawns them
+            # forever (the first map would hang). Wait for one worker to come up.
+            t = float(getattr(self, '_pool_start_timeout', 300.0))
+            try:
+                up = self._mcmc_pool.apply_async(_pjl.ping).get(timeout=t)
+            except mp.TimeoutError:
+                up = False
+            if not up:
+                raise RuntimeError('no MCMC pool worker started within %g s (a model that '
+                                   'cannot be unpickled in a worker?)' % t)
+            return self._mcmc_pool
+        except Exception:
+            import traceback; traceback.print_exc()
+            self._add_fallback_warning()
+            if self._mcmc_pool is not None:
+                self._mcmc_pool.terminate()
+            self._mcmc_pool = None
+            return None
+
+    def _close_mcmc_pool(self, ok):
+        """Close (``ok``) or terminate (an exception or an abort) the run's pool."""
+        pool, self._mcmc_pool = getattr(self, '_mcmc_pool', None), None
+        if pool is None:
+            return
+        try:
+            if ok:
+                pool.close()
+                pool.join()
+            else:
+                pool.terminate()
+                pool.join()
+        except Exception:                         # noqa: BLE001 -- never mask the run
+            import traceback; traceback.print_exc()
 
     def _attach_joint_parallel(self, fitter, fit_scale, is_weighted, emcee_cores):
         """Attach a picklable ``JointLogProb`` + spawn-Pool initializer so the emcee
-        SAMPLING runs across ``emcee_cores`` processes (NO-COVARIANCE branch only).
+        SAMPLING runs across ``emcee_cores`` processes.
 
         Shared by every parallel joint-MCMC path -- the orientation-seeded ones
         (both-shared / per-dataset / mixed, which sample via the angle-aware
@@ -1327,39 +1532,41 @@ class JointFit(QObject):
         pool from ``fitter._ext_obj_init`` and swaps in ``fitter._ext_objective`` when
         ``workers > 1``. Returns True on success.
 
-        Covariance/GLS joint MCMC stays serial: the whitened residual is not in
-        ``JointLogProb`` yet, so this is gated on ``not self._use_cov``."""
-        if not (isinstance(emcee_cores, int) and emcee_cores > 1) or self._use_cov:
+        Under the covariance of this run (``_mcmc_cov``, spec 34 5.3) the objective is
+        ``JointLogProb(cov=True)`` and the workers receive the frozen likelihood
+        ``self._lik`` and mask ``self._cov_mask`` in the initializer; call this only after
+        ``perform_fit`` has frozen C. A failure prints the traceback, adds the fallback
+        run warning and leaves the run serial (error policy: degrade and report)."""
+        if not (isinstance(emcee_cores, int) and emcee_cores > 1):
             return False
         try:
             import pdb_joint_logprob as _pjl
             var_names = [k for k in self.emcee_params if self.emcee_params[k].vary]
             bounds = [(self.emcee_params[k].min, self.emcee_params[k].max) for k in var_names]
-            models = [obj["func"] for obj in self.objectives]
-            # A1.18: + the frozen imask; the model is evaluated on the window and the
-            # active points selected before the per-dataset max-normalisation
-            datas = [(obj["x"][obj["imin"]:obj["imax"] + 1],
-                      obj["y"][obj["imin"]:obj["imax"] + 1],
-                      obj["yerr"][obj["imin"]:obj["imax"] + 1],
-                      obj.get("imask"),
-                      obj.get("imask") is not None
-                      and bool(getattr(obj["func"], "__masked_x__", False)))
-                     for obj in self.objectives]
+            models, datas = self.worker_payload()
             priors = {k: v for k, v in self._priors.items()} if self._priors else {}
+            cov = bool(getattr(self, '_mcmc_cov', False))
+            lik, cmask = (self._lik, self._cov_mask) if cov else (None, None)
+            if cov and lik is None:
+                raise RuntimeError('covariance MCMC without a frozen likelihood')
             obj = _pjl.JointLogProb(var_names, bounds, fit_scale, is_weighted,
                                     self.param_map, priors, self.emcee_params.copy(),
-                                    has_lnsigma=('__lnsigma' in self.emcee_params))
+                                    has_lnsigma=('__lnsigma' in self.emcee_params),
+                                    cov=cov)
             fitter._ext_objective = obj
-            fitter._ext_obj_init = (_pjl.init_worker, (models, datas))
+            fitter._ext_obj_init = (_pjl.init_worker, (models, datas, lik, cmask))
             fitter._ext_workers = int(emcee_cores)
             return True
         except Exception:
             import traceback; traceback.print_exc()
+            self._add_fallback_warning()
             return False
 
     def set_emcee_minimizer(self, fit_scale='Linear', emcee_walkers=100, emcee_steps=100,
                             emcee_cores=1, emcee_burn=0, reuse_sampler=False, emcee_thin=1,
-                            backend=None, seed_temperature=1.0, seed_mode='joint'):
+                            backend=None, seed_temperature=1.0, seed_mode='joint',
+                            seed_uniform_frac=SEED_UNIFORM_FRAC,
+                            walkers_per_basin=WALKERS_PER_BASIN):
         """Build a Minimizer configured for emcee on the JOINT objective.
 
         Samples the global master_params via the whitened/concatenated joint residual.
@@ -1370,6 +1577,11 @@ class JointFit(QObject):
         (so theta/phi wrap -- else phi random-walks unbounded). That path is SERIAL.
         Otherwise the generic sampler path is used; the no-covariance branch may run
         parallel via a picklable JointLogProb."""
+        # the seeding knobs (B7, spec 34 5.6) for the precomputed seeds; perform_fit
+        # passes them to Minimizer.emcee for the in-emcee joint scan
+        self._seed_knobs = (float(seed_uniform_frac), int(walkers_per_basin))
+        self._seed_basins = None
+        self._seeding = None
         # no prior fit (e.g. a reopened fit whose data were not all found): sample from
         # the current values; perform_fit has already said C is the data-based one
         self.emcee_params = (self.result.params if self.result is not None
@@ -1381,8 +1593,16 @@ class JointFit(QObject):
         else:
             is_weighted = True
 
+        # One pool per run (spec 34 5.5), created with the models pinned at the start
+        # values (the per-dataset scans hold the shared parameters there). If it cannot
+        # be created the whole run -- scans and sampling -- goes serial.
+        self.push_params(self.emcee_params)
+        pool = self._open_mcmc_pool(fit_scale, emcee_cores)
+        if pool is None:
+            emcee_cores = 1
+
         # Orientation seeding/wrapping. Classify the theta/phi sharing layout.
-        _pdb = any('XLayersPDB' in type(o["func"]).__name__ for o in self.objectives)
+        _pdb = any(self._is_protein(i) for i in range(len(self.objectives)))
         lay = self.orientation_layout(self.emcee_params)
         both_shared = lay is not None and lay['both_shared']
 
@@ -1394,6 +1614,8 @@ class JointFit(QObject):
                            funcname='JointFit', nwalkers=emcee_walkers, workers=workers,
                            reuse_sampler=reuse_sampler, run_mcmc_kwargs={'store': True},
                            seed_temperature=seed_temperature)
+        if pool is not None:
+            fitter._ext_pool = pool
 
         if both_shared:
             fitter._orient_seed = True
@@ -1417,6 +1639,8 @@ class JointFit(QObject):
                     fitter._angleindex = angleindex
                     fitter._anglepairs = anglepairs
                     fitter._seed_pos = p0
+                    self._seeding = 'individual'
+                    self._note_per_dataset_seed_maps()
                     print('Joint XLayersPDB both-shared: seeding from INDIVIDUAL per-dataset '
                           'landscapes (shared params pinned); sampling is %s.'
                           % ('parallel across %d cores' % emcee_cores if _par else 'serial'))
@@ -1426,15 +1650,14 @@ class JointFit(QObject):
             # independent and each re-profiles the shared params jointly, so the scan
             # parallelizes exactly (pdb_joint_seed_worker) while SAMPLING stays serial
             # (joint objective unpicklable). `_seed_workers` decouples the two.
+            self._seeding = 'joint'
             if isinstance(emcee_cores, int) and emcee_cores > 1:
-                if not self._use_cov:
-                    fitter._seed_workers = int(emcee_cores)
-                    print('Joint XLayersPDB both-shared: JOINT-landscape grid scan runs across '
-                          '%d cores; sampling is %s.'
-                          % (emcee_cores, 'parallel across the same cores' if _par else 'serial'))
-                else:
-                    print('Joint covariance fit: orientation scan + sampling serial for now '
-                          '(parallel joint-covariance seeding is a follow-up).')
+                # with or without the covariance (spec 34 5.4): the scan residual is the
+                # one the sampler uses
+                fitter._seed_workers = int(emcee_cores)
+                print('Joint XLayersPDB both-shared: JOINT-landscape grid scan runs across '
+                      '%d cores; sampling is %s.'
+                      % (emcee_cores, 'parallel across the same cores' if _par else 'serial'))
             return fitter
 
         # Per-dataset orientations (neither-shared): precompute p0 + angleindex from
@@ -1455,6 +1678,8 @@ class JointFit(QObject):
                 fitter._angleindex = angleindex
                 fitter._anglepairs = anglepairs
                 fitter._seed_pos = p0
+                self._seeding = 'per-dataset' if lay['neither_shared'] else 'mixed'
+                self._note_per_dataset_seed_maps()
                 # Parallel SAMPLING (no-cov): same picklable joint objective; the
                 # per-dataset angle pairing wraps in the main process each step.
                 _par = self._attach_joint_parallel(fitter, fit_scale, is_weighted, emcee_cores)
@@ -1478,11 +1703,12 @@ class JointFit(QObject):
                     maxiter=1000, emcee_walkers=100, emcee_steps=100, emcee_burn=0,
                     emcee_cores=1, reuse_sampler=False, emcee_thin=1, backend=None,
                     ranges=None, seed_temperature=1.0, seed_mode='joint',
-                    covariance_mode=None, **fit_kws):
+                    covariance_mode=None, seed_uniform_frac=SEED_UNIFORM_FRAC,
+                    walkers_per_basin=WALKERS_PER_BASIN, n_check=50, **fit_kws):
         """Run a joint fit. Least-squares family as before; emcee samples the
-        joint objective. The no-covariance branch samples in PARALLEL across
-        ``emcee_cores`` when >1 (a picklable JointLogProb attached by
-        set_emcee_minimizer); the covariance/GLS branch stays serial for now.
+        joint objective, in PARALLEL across ``emcee_cores`` when >1 (a picklable
+        JointLogProb attached by set_emcee_minimizer; under the covariance it carries
+        the frozen likelihood, spec 34 5.3).
 
         With a covariance attached and a weighted scale ('Linear' / 'Log'):
         least squares runs with ``scale_covar=False`` (absolute errors, spec
@@ -1510,6 +1736,8 @@ class JointFit(QObject):
             fit_kws.setdefault('x_scale', 'jac')
         self.Niter = 0
         self.fit_abort = False
+        self.mcmc_summary = None            # set again only by an emcee run (spec 34 5.7)
+        self._mcmc_post_sd = {}
         self.last_snapshot = None           # never describe a previous fit
         self.last_diagnostics = None
         self._reset_run_warnings()          # build-time warnings stay
@@ -1525,6 +1753,7 @@ class JointFit(QObject):
             self.warnings.append(w if isinstance(w, _RunWarning) else _RunWarning(w))
         self.pending_warnings = []
         cov_on = self._use_cov and fit_scale in ('Linear', 'Log')
+        self._mcmc_cov = bool(cov_on)       # every covariance decision of the MCMC reads this
         if self._use_cov and not cov_on:
             leg = [o["name"] for o in self.objectives if o.get("legacy_y")]
             self.warnings.append(_Downgrade(
@@ -1563,17 +1792,30 @@ class JointFit(QObject):
                           'windows': {o["name"]: (int(o["imin"]), int(o["imax"]))
                                       for o in self.objectives}}
         self._L = None                      # force Cholesky rebuild for new range
+        self._lik = None
         self._last_blocks = None
         self._fit_scale, self._fit_method = fit_scale, fit_method
         self._cov_mask = None               # refrozen by the first build below
         self._cov_ready = False
         needs, frozen = False, 'data'
+        # spec 34 5.3: a resumed sampling run keeps the frozen likelihood of the run it
+        # continues (else each segment would sample a C refrozen at the last medians)
+        resume = fit_method == "emcee" and bool(reuse_sampler)
+        prev = getattr(self, '_mcmc_lik', None) if fit_method == "emcee" else None
+        restored = False
+        if fit_method == "emcee" and not cov_on:
+            self._mcmc_lik = None
         if cov_on:
             self._build_chol(fit_scale)     # data-based C (round 0); freezes the mask
             needs = mode == 'model' and cc.needs_intensity(
                 [cc.Block(o["cov"], o["y"], o["yerr"], o["y"]) for o in self.objectives],
                 'Log' if fit_scale == 'Log' else 'Linear')
-            if fit_method == "emcee" and needs:
+            stamp = (self._cov_data_stamp(), self._cov_fingerprint(), fit_scale, mode)
+            if resume and prev is not None and prev[0] == stamp:
+                self._restore_mcmc_lik(prev, fit_scale)
+                frozen = prev[3]
+                restored = True
+            elif fit_method == "emcee" and needs:
                 if self.result is None:
                     self.warnings.append(_Downgrade(
                         "model-based covariance needs a prior fit to freeze C at; "
@@ -1588,25 +1830,58 @@ class JointFit(QObject):
                     self.push_params(self.result.params)
                     self._build_chol(fit_scale, model=True)   # frozen for the run
                     frozen = 'model'
-            if fit_method == "emcee" and isinstance(emcee_cores, int) and emcee_cores > 1:
-                self.warnings.append(_Downgrade(
-                    "parallel MCMC requested with a covariance: sampling runs serial"))
+            if fit_method == "emcee":
+                # no stored target: only a model-based refreeze can differ (a data-based
+                # one of the same data is identical); a stored, mismatched one always does
+                if resume and not restored and (prev is not None or frozen == 'model'):
+                    self._add_run_warning("the covariance was refrozen for this segment; "
+                                          "the chain mixes two targets")
+                self._mcmc_lik = (stamp, self._lik, self._cov_mask, frozen)
 
         if fit_method == "emcee":
-            self.fitter = self.set_emcee_minimizer(
-                fit_scale=fit_scale, emcee_walkers=emcee_walkers, emcee_steps=emcee_steps,
-                emcee_cores=emcee_cores, emcee_burn=emcee_burn, reuse_sampler=reuse_sampler,
-                emcee_thin=emcee_thin, backend=backend, seed_temperature=seed_temperature,
-                seed_mode=seed_mode)
-            # Parallel only for the no-covariance branch (set_emcee_minimizer attaches a
-            # picklable objective there); covariance/GLS joint MCMC stays serial for now.
-            _workers = emcee_cores if (isinstance(emcee_cores, int) and emcee_cores > 1
-                                       and not self._use_cov
-                                       and getattr(self.fitter, '_ext_objective', None) is not None) else 1
-            self.result = self.fitter.minimize(
-                method='emcee', params=self.emcee_params, burn=0, steps=emcee_steps,
-                thin=emcee_thin, is_weighted=('w/o' not in fit_scale), nwalkers=emcee_walkers,
-                workers=_workers, reuse_sampler=reuse_sampler)
+            ok = False
+            try:
+                self.fitter = self.set_emcee_minimizer(
+                    fit_scale=fit_scale, emcee_walkers=emcee_walkers, emcee_steps=emcee_steps,
+                    emcee_cores=emcee_cores, emcee_burn=emcee_burn, reuse_sampler=reuse_sampler,
+                    emcee_thin=emcee_thin, backend=backend, seed_temperature=seed_temperature,
+                    seed_mode=seed_mode, seed_uniform_frac=seed_uniform_frac,
+                    walkers_per_basin=walkers_per_basin)
+                # Parallel whenever set_emcee_minimizer attached the picklable objective
+                # (with or without the covariance, spec 34 5.3); else serial.
+                _workers = emcee_cores if (isinstance(emcee_cores, int) and emcee_cores > 1
+                                           and getattr(self.fitter, '_ext_objective', None) is not None) else 1
+                self.result = self.fitter.minimize(
+                    method='emcee', params=self.emcee_params, burn=0, steps=emcee_steps,
+                    thin=emcee_thin, is_weighted=('w/o' not in fit_scale), nwalkers=emcee_walkers,
+                    workers=_workers, reuse_sampler=reuse_sampler,
+                    seed_uniform_frac=seed_uniform_frac, walkers_per_basin=walkers_per_basin)
+                if getattr(self.fitter, '_seed_basins', None) is not None:
+                    self._seed_basins = int(self.fitter._seed_basins)   # the in-emcee scan
+                ok = not (self.fit_abort or getattr(self.result, 'aborted', False))
+            finally:
+                self._close_mcmc_pool(ok)           # also on an abort or an exception
+            fallback = bool(getattr(self.fitter, '_ext_fallback', False))
+            if fallback:
+                self._add_fallback_warning()
+            try:                                    # beside the result, never in place of it
+                self.mcmc_summary = self._summarize_mcmc(
+                    emcee_burn, emcee_thin, 1 if fallback else int(_workers),
+                    frozen if cov_on else None, bool(getattr(self.result, 'aborted', False)))
+            except Exception as e:                  # noqa: BLE001 -- degrade, report
+                self.mcmc_summary = None
+                self._add_run_warning('MCMC summary unavailable: %s' % e)
+            # spec 34 5.9: does C(theta) move across the posterior? Only when model mode
+            # was asked for and C depends on the intensity (the data-frozen downgrade too)
+            if self.mcmc_summary is not None and cov_on and needs and n_check and n_check > 0:
+                try:
+                    v = self._frozen_c_check(
+                        self.fitter.sampler.get_chain(discard=int(emcee_burn or 0)),
+                        fit_scale, int(n_check))
+                    if v is not None:
+                        self.mcmc_summary['frozen_c_check'] = v
+                except Exception as e:              # noqa: BLE001 -- degrade, report
+                    self._add_run_warning('frozen-covariance check unavailable: %s' % e)
             if cov_on:
                 self._finish_cov(mode, fit_scale, 0, True, mcmc_frozen=frozen)
             self._take_snapshot()
@@ -1677,6 +1952,216 @@ class JointFit(QObject):
             self._finish_cov(mode, fit_scale, 0, True)
         self._take_snapshot()
         return self._autosave_to_library(self._report()), self.result.message
+
+    def _restore_mcmc_lik(self, stored, fit_scale):
+        """Put back the frozen likelihood ``_mcmc_lik`` of the run being resumed."""
+        _stamp, lik, cmask, _frozen = stored
+        self._lik, self._L, self._cov_mask = lik, lik.L, cmask
+        self._last_blocks = lik.blocks
+        self._jitter = lik.jitter
+        self._cov_factor_warnings = list(lik.factor_warnings)
+        self._cov_scale = fit_scale
+        self._cov_ready = True
+
+    # spec 34 5.7/5.9 wording in ASCII (tau, >=, -2 ln L, section): warnings get printed,
+    # and a cp1252 console or redirected stream cannot encode the Greek letters
+    _NTAU_WARN = ("chain is N/tau = %.3g long; emcee advises >= 50: the posterior "
+                  "widths are not reliable yet")
+    _BASIN_WARN = ("; walkers were seeded in %d orientation basins, so a long tau can mean "
+                   "the ensemble has not mixed between them")
+    _ACC_WARN = "low acceptance (%.3g): walkers in separate basins or a poorly scaled start"
+
+    def _summarize_mcmc(self, burn, thin, workers, frozen, aborted):
+        """Spec 34 5.7: the convergence summary of the last emcee run, from the whole
+        stored chain (earlier segments of a resumed run included) after discarding
+        ``burn`` steps. Plain Python values only (JSON-able). Adds the N/tau and the
+        low-acceptance run warnings; stores the post-burn posterior sd per varying master
+        as ``_mcmc_post_sd``. Touches neither ``result`` nor the chain."""
+        sampler = self.fitter.sampler
+        names = list(getattr(self.result, 'var_names', None) or
+                     [k for k in self.emcee_params if self.emcee_params[k].vary])
+        burn = int(burn or 0)
+        try:
+            chain = np.asarray(sampler.get_chain(discard=burn), float)
+        except (AttributeError, ValueError):            # nothing stored (aborted at once)
+            chain = np.zeros((0, 0, len(names)))
+        steps, nw = int(chain.shape[0]), int(chain.shape[1]) if chain.ndim == 3 else 0
+        try:
+            acc = np.asarray(sampler.acceptance_fraction, float)
+        except Exception:                               # noqa: BLE001
+            acc = np.zeros(0)
+        tau = None
+        if steps > 1:
+            try:
+                tau = np.asarray(sampler.get_autocorr_time(discard=burn, tol=0), float)
+            except Exception:                           # noqa: BLE001 -- e.g. angle backend
+                try:
+                    import emcee
+                    tau = np.asarray(emcee.autocorr.integrated_time(chain, tol=0), float)
+                except Exception:                       # noqa: BLE001
+                    tau = None
+        tau_d = ({k: (float(t) if np.isfinite(t) else None) for k, t in zip(names, tau)}
+                 if tau is not None and len(tau) == len(names) else {k: None for k in names})
+        fin = [t for t in tau_d.values() if t is not None and t > 0]
+        ntau = float(steps / max(fin)) if (fin and steps) else None
+        basins = getattr(self, '_seed_basins', None)
+        out = {'nwalkers': nw or int(getattr(self, '_emcee_nwalkers_run', 0) or 0),
+               'steps': steps, 'burn': burn, 'thin': int(thin or 1),
+               'workers': int(workers), 'frozen_c': frozen, 'seeding': self._seeding,
+               'acceptance': ({'mean': float(np.mean(acc)), 'min': float(np.min(acc)),
+                               'max': float(np.max(acc))} if acc.size else None),
+               'tau': tau_d, 'n_over_tau_min': ntau,
+               'converged': bool(ntau is not None and ntau >= 50),
+               'aborted': bool(aborted),
+               'basins': None if basins is None else int(basins)}
+        flat = chain.reshape(-1, chain.shape[-1]) if steps else np.zeros((0, len(names)))
+        self._mcmc_post_sd = ({k: float(np.std(flat[:, i], ddof=1)) for i, k in enumerate(names)}
+                              if flat.shape[0] > 1 and flat.shape[1] == len(names) else {})
+        if not out['converged']:
+            msg = self._NTAU_WARN % (ntau if ntau is not None else 0.0)
+            if basins is not None and basins > 1:
+                msg += self._BASIN_WARN % basins
+            self._add_run_warning(msg)
+        if out['acceptance'] is not None and out['acceptance']['mean'] < 0.1:
+            self._add_run_warning(self._ACC_WARN % out['acceptance']['mean'])
+        rows = self._loo_rows()
+        if rows is not None:
+            out['loo'] = rows
+        return out
+
+    _NO_LOO_WARN = ("no leave-one-out result for these data and ranges; a narrow posterior "
+                    "can be narrow and wrong. Run joint_fit_stats.leave_one_out to compare")
+
+    def _loo_stamp(self):
+        """Identity of what a leave-one-out result describes (spec 34 5.8): the active
+        rows, the windows and the shared varying masters."""
+        windows = tuple(sorted((o["name"], (int(o["imin"]), int(o["imax"])))
+                               for o in self.objectives))
+        shared = tuple(sorted(k for k, t in self.param_map.items()
+                              if len(t) >= 2 and k in self.master_params
+                              and self.master_params[k].vary))
+        return (self._cov_data_stamp(), self._cov_fingerprint(), windows, shared)
+
+    def _loo_rows(self):
+        """The LOO comparison rows of spec 34 5.8 for the last MCMC run, or None (and the
+        no-LOO run warning) when no leave-one-out result matches these data and ranges."""
+        loo = getattr(self, 'last_loo', None)
+        if loo is None or loo[0] != self._loo_stamp():
+            if len(self.objectives) >= 2:
+                self._add_run_warning(self._NO_LOO_WARN)
+            return None
+        res = loo[1]
+        rows = []
+        for m in res.spread:
+            n = sum(1 for v in res.estimates.get(m, []) if v is not None)
+            spread = float(res.spread[m])
+            rows.append({'master': m, 'posterior_sd': self._mcmc_post_sd.get(m),
+                         'loo_spread': spread,
+                         'jackknife_sd': float((n - 1) / np.sqrt(n) * spread) if n else None,
+                         'n': int(n)})
+        return rows
+
+    _FROZEN_WARN = ("the covariance changes across the posterior (sd of -2 ln L "
+                    "difference %.3g); the frozen C may misstate the widths: see spec 34 section 3")
+
+    def _frozen_c_check(self, chain, fit_scale, n_check):
+        """Spec 34 5.9: on ``n_check`` rows of the post-burn ``chain`` (drawn with
+        RandomState(0)), Delta_s = [r C(f_s)^-1 r + ln det C(f_s)] - [r C_frozen^-1 r +
+        ln det C_frozen], with C(f_s) assembled densely from ``model_blocks``. Returns
+        sd(Delta) (ddof 1), or None with fewer than two usable draws; warns above 1.
+        Runs inside ``quiet()``; ``result.params`` is pushed back afterwards. The draws and
+        their Delta are kept as ``_frozen_c_draws`` (the test oracle of a future exact
+        likelihood, spec 34 5.11)."""
+        chain = np.asarray(chain, float)
+        names = [k for k in self.emcee_params if self.emcee_params[k].vary]
+        flat = chain.reshape(-1, chain.shape[-1]) if chain.size else np.zeros((0, len(names)))
+        self._frozen_c_draws = None
+        if flat.shape[0] < 2 or flat.shape[1] != len(names):
+            return None
+        rs = np.random.RandomState(0)
+        idx = rs.choice(flat.shape[0], size=min(int(n_check), flat.shape[0]), replace=False)
+        scale = 'Log' if fit_scale == 'Log' else 'Linear'
+        lik = self._lik
+        ld0 = 2.0 * float(np.sum(np.log(np.diag(lik.L))))
+        deltas = []
+        try:
+            with self.quiet():
+                for i in idx:
+                    p = self.emcee_params.copy()
+                    for k, v in zip(names, flat[i]):
+                        p[k].value = v
+                    p.update_constraints()
+                    self.push_params(p)
+                    yfits = self.evaluate()
+                    flags = [o.get("yfit_masked") for o in self.objectives]
+                    d, f = self._cov_rows(yfits)
+                    r = d - f if scale == 'Linear' else np.log(d) - np.log(f)
+                    blocks, _ = self.model_blocks(p, fit_scale, evaluated=(yfits, flags))
+                    C, _ = cc.assemble(blocks, scale)
+                    L, _ = cc.factorize(C)
+                    q1 = float(np.sum(cc.whiten(L, r) ** 2)) + 2.0 * float(np.sum(np.log(np.diag(L))))
+                    q0 = lik.neg2loglike(r, f) + ld0
+                    deltas.append(q1 - q0)
+        finally:
+            if self.result is not None:
+                self.push_params(self.result.params)
+        self._frozen_c_draws = ([int(i) for i in idx], [float(x) for x in deltas])
+        good = [x for x in deltas if np.isfinite(x)]
+        if len(good) < 2:
+            return None
+        sd = float(np.std(good, ddof=1))
+        if sd > 1.0:
+            self._add_run_warning(self._FROZEN_WARN % sd)
+        return sd
+
+    def _shared_masters(self):
+        """Varying master keys driving more than one dataset (all varying ones when none
+        are shared, e.g. a single dataset)."""
+        vary = [k for k in self.master_params if self.master_params[k].vary]
+        shared = [k for k in vary if len(self.param_map.get(k, [])) > 1]
+        return shared or vary
+
+    def _mcmc_block(self):
+        """The report's ``MCMC:`` block (spec 34 5.7)."""
+        s = self.mcmc_summary
+        if not s:
+            return ''
+        acc = s.get('acceptance') or {}
+        nt = s.get('n_over_tau_min')
+        lines = ['MCMC:',
+                 '  %d walkers x %d steps after burn %d, %d worker%s; frozen C: %s; seeding: %s'
+                 % (s['nwalkers'], s['steps'], s['burn'], s['workers'],
+                    '' if s['workers'] == 1 else 's', s['frozen_c'] or 'none (no covariance)',
+                    s['seeding'] or 'none'),
+                 '  N/tau = %s (%s); acceptance mean %s (min %s, max %s)'
+                 % ('%.3g' % nt if nt is not None else 'n/a',
+                    'converged' if s['converged'] else 'NOT converged',
+                    *('%.3g' % acc[k] if acc else 'n/a' for k in ('mean', 'min', 'max')))]
+        if s.get('basins'):
+            lines.append('  orientation basins seeded: %d' % s['basins'])
+        lines.append('  %-28s %12s %14s' % ('parameter', 'tau', 'posterior sd'))
+        for k in self._shared_masters():
+            t = (s.get('tau') or {}).get(k)
+            sd = self._mcmc_post_sd.get(k)
+            lines.append('  %-28s %12s %14s' % (k, '%.4g' % t if t is not None else 'n/a',
+                                                 '%.4g' % sd if sd is not None else 'n/a'))
+        if s.get('loo'):
+            lines.append('  leave-one-out (%s):' % 'jackknife sd = (n-1)/sqrt(n) x LOO spread; '
+                         'compare it with the posterior sd')
+            lines.append('  %-28s %14s %12s %14s %3s' % ('shared master', 'posterior sd',
+                                                       'LOO spread', 'jackknife sd', 'n'))
+            for r in s['loo']:
+                f = lambda v: '%.4g' % v if v is not None else 'n/a'
+                lines.append('  %-28s %14s %12s %14s %3d' % (
+                    r['master'], f(r['posterior_sd']), f(r['loo_spread']),
+                    f(r['jackknife_sd']), r['n']))
+            lines.append('  note: with few datasets the jackknife sd is crude')
+        mw = [w for w in self.warnings if isinstance(w, _RunWarning) and (
+            str(w).startswith('chain is N/') or str(w).startswith('low acceptance')
+            or str(w).startswith('no leave-one-out'))]
+        for w in mw:
+            lines.append('  - %s' % w)
+        return '\n'.join(lines)
 
     def _autosave_to_library(self, report):
         """WS3 (spec 6.1): with a library attached, store this fit as an autosaved
@@ -1867,6 +2352,7 @@ class JointFit(QObject):
                           'windows': {o["name"]: (int(o["imin"]), int(o["imax"]))
                                       for o in self.objectives}}
         self._L, self._last_blocks, self._cov_mask = None, None, None
+        self._lik = None
         self._cov_ready, self._cov_warnings, self._cov_info_notes = False, [], []
         self.cov_info = {}
         cov_on = bool(self._use_cov and scale in ('Linear', 'Log'))
@@ -1950,6 +2436,28 @@ class JointFit(QObject):
         for w in self._cov_info_notes:
             self.warnings.append(_RunWarning(w))
 
+    def _cov_fingerprint(self):
+        """Identity of what C is built from besides the data rows (final review I1): every
+        objective's errors over its active rows and its covariance's sigma_meas and terms
+        (name, kind, scope, labels, cov, weights). A resumed run reuses its frozen C only
+        when this, the data stamp, the scale and the mode all match."""
+        import hashlib
+        h = hashlib.sha1()
+        for k, obj in enumerate(self.objectives):
+            idx = self.active_index(k)
+            h.update(np.ascontiguousarray(np.asarray(obj["yerr"], float)[idx]).tobytes())
+            cov = obj.get("cov")
+            if cov is None:
+                h.update(b'no-cov')
+                continue
+            h.update(np.ascontiguousarray(np.asarray(cov.sigma_meas, float)).tobytes())
+            for t in cov.terms:
+                h.update(repr((t.name, t.kind, t.scope, t.labels)).encode())
+                h.update(np.ascontiguousarray(np.asarray(t.cov, float)).tobytes())
+                if t.weights is not None:
+                    h.update(np.ascontiguousarray(np.asarray(t.weights, float)).tobytes())
+        return h.hexdigest()
+
     def _cov_data_stamp(self):
         """Identity of the active rows of every objective (x and y after the current
         ranges and masks), for the model-mode MCMC freeze."""
@@ -2016,6 +2524,8 @@ class JointFit(QObject):
                 downgrades, self.result)
         if self.rescale_s is not None:
             rep = rep + '\n\n' + self._rescale_block()
+        if self.mcmc_summary:
+            rep = rep + '\n\n' + self._mcmc_block()
         warns = list(self.warnings) + [w for w in downgrades if w not in self.warnings]
         if warns:
             rep = rep + '\n\nJoint-fit warnings:\n' + ''.join(

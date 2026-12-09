@@ -401,6 +401,8 @@ In order of value to joint fits:
 
 ## WS6 — Joint MCMC completion
 
+**DONE 2026-12-08** (spec 34, plan 35; branch `claude/ws6-joint-mcmc-bfc163`, commits from `0fa877b`): B2b, B7, the reporting items and A1.20. **The exact model-mode likelihood is deferred** (spec 34 section 3: `model` mode and the frozen C are within 0.013 sd of it); WS6 leaves `covariance_core.FrozenGaussian` as its seam and the frozen-C check (`mcmc_summary['frozen_c_check']`) as the guard that says when to revisit.
+
 - **B2b** a whitened `JointLogProb`, so covariance/GLS joint MCMC runs in parallel and
   gets orientation seeding.
 - **Exact `model`-mode likelihood in sampling and optimisation** (added 2026-11-11;
