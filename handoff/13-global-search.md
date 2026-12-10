@@ -43,7 +43,7 @@ enforced structurally, not just in wording — see §3.3.
 | `fastscan/worker.py` | `spawn`-child entry point. Must not import Qt, `xmodfit` or `Fit_Routines`. |
 | `fastscan/solvers.jl` | Ipopt bridge, ported from the study harness, names prefixed `xpr_`. |
 | `fastscan/homometry.py` | stage-0 enumerator adapter: array input, per-file caching, and the two refusals. |
-| `fastscan/_xrr_vendor.py` | the enumeration pipeline itself, vendored near-verbatim (78 kB) from the `xrr-homometric-pipeline` skill's `xrr.py`. Self-contained numpy/scipy; matplotlib made lazy. Do not add features here — keep it re-syncable. |
+| `fastscan/_xrr_vendor.py` | the enumeration pipeline itself, vendored near-verbatim (78 kB) from the `xrr-homometric-pipeline` skill's `xrr.py`. Self-contained numpy/scipy; matplotlib made lazy. Do not add features here — keep it re-syncable. **Re-synced 2026-12-09** with the skill's q-offset fix (`qoff_factor`: data are R(q+qoff)/R_F(q)). Before that, a fitted qoff slid R/R_F sideways and railed at ±0.005, so stage-0 seeds made earlier came from that form. See the skill's `references/qoff-correction-2026-12.md`. |
 | `Tools/GlobalSearch/FastGlobalSearch.py` | the whole UI: four steps in one dialog. |
 | `validate_fastscan.py` | parts A (pure Python), B (Julia), C (Qt/plugin contract), D (spawn child), E (stage-0 enumerator). 178 checks. |
 | `validate_fastscan_gui.py` | the same feature against a REAL `XModFit` widget offscreen: the live parameter tables, `update_plot`, `undoFit`, save/load. 33 checks. Separate process by necessity — see §4a. |

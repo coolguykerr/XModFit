@@ -22,6 +22,11 @@ Adaptations from the original, all mechanical:
   hazard, because pulling in pyplot from a Qt process can bind a GUI backend. The
   plotting functions still work if matplotlib is installed.
 * nothing else. The CLI at the bottom is already guarded by ``__name__``.
+
+Re-synced 2026-12-09 with the skill's q-offset fix (``qoff_factor``): reduced data are
+R(q+qoff)/R_F(q), so a fitted qoff multiplies the model by R_F(q+qoff)/R_F(q). Before the
+fix the pipeline shifted R/R_F sideways, and qoff railed at its +-0.005 bound on real data
+(handoff/36-walkthrough part 2). Stage-0 seeds made before this date used the old form.
 """
 
 # --- vendoring adaptation: matplotlib on demand only ------------------------------
@@ -701,6 +706,22 @@ def parratt_RoRF(q, thick, rho_boxes, sigma, rho_top, rho_bottom):
     ref =parratt_py(q,LAM,(0.0,1.0),(rho_top,rho_bottom),(0.0,0.0))
     return refq/ref
 
+def qoff_factor(q, qoff, rho_top, rho_bottom):
+    """R_F(q+qoff) / R_F(q): the factor that turns a model R/R_F evaluated at q+qoff into what
+    reduced data measure.
+
+    Reduced data are R/R_F(q_nominal): the instrument measured R at the true momentum transfer
+    q+qoff, and the reducer divided by the Fresnel curve at the q it computed. So
+        data(q) = R(q+qoff) / R_F(q) = [R/R_F](q+qoff) * R_F(q+qoff)/R_F(q).
+    Before 2026-12-09 the pipeline omitted this factor, i.e. treated qoff as a sideways shift of
+    the whole R/R_F curve. That is ~(1+qoff/q)^-4 wrong near the edge and let qoff act as a free
+    fringe-shifting knob (it railed at its bound on real data). XModFit's XLayers uses this form."""
+    if qoff == 0.0:
+        return 1.0
+    q = np.asarray(q, float)
+    rf = lambda x: parratt_py(x, LAM, (0.0, 1.0), (rho_top, rho_bottom), (0.0, 0.0))
+    return rf(q + qoff) / rf(q)
+
 def member_to_boxes(model, zpos, steps):
     rho,th=model.densities(zpos,steps)          # rho has nif entries; last=rho_bottom
     return np.diff(zpos), rho[:-1]
@@ -798,8 +819,9 @@ def refine_spanbounded(q,r,e,seed,N,L0,rho_top,rho_bottom,kind='kin',nfev=4000,
     seed=np.asarray(seed,float)[:2*N+1]
     def reflect(core,qoff):
         zpos,rb,sg,_=_unpack_sb(core,N)
-        if kind=='kin': return kin_RoRF(q+qoff,zpos,_steps(rb,rho_top,rho_bottom),sg,rho_bottom-rho_top)
-        return parratt_RoRF(q+qoff,np.diff(zpos),rb,sg,rho_top,rho_bottom)
+        f=qoff_factor(q,qoff,rho_top,rho_bottom)        # data are R(q+qoff)/R_F(q), see qoff_factor
+        if kind=='kin': return f*kin_RoRF(q+qoff,zpos,_steps(rb,rho_top,rho_bottom),sg,rho_bottom-rho_top)
+        return f*parratt_RoRF(q+qoff,np.diff(zpos),rb,sg,rho_top,rho_bottom)
     def yscale_of(R): return float(np.sum(R*r/e**2)/np.sum(R**2/e**2)) if fit_yscale else 1.0
     if fit_qoff:
         lb2=lb+[-qoff_max]; ub2=ub+[qoff_max]; s2=np.concatenate([np.clip(seed,lb,ub),[0.0]])
@@ -962,10 +984,12 @@ def _yscale(R,r,e): return float(np.sum(R*r/e**2)/np.sum(R**2/e**2))
 
 def parratt_grid(q,r,e,g,dz,sg,rt,rb,qoff=0.0):
     z=np.arange(len(g))*dz; rp=NB.parratt_RoRF(q+qoff,np.diff(z),rt+np.cumsum(g)[:-1],sg,rt,rb)
+    rp=rp*NB.qoff_factor(q,qoff,rt,rb)
     return np.sum(((_yscale(rp,r,e)*rp-r)/e)**2)/len(q)
 
 def kin_grid(q,r,e,g,dz,sg,rt,rb,qoff=0.0):
     z=np.arange(len(g))*dz; rk=NB.kin_RoRF(q+qoff,z,g,sg,rb-rt)
+    rk=rk*NB.qoff_factor(q,qoff,rt,rb)
     return np.sum(((_yscale(rk,r,e)*rk-r)/e)**2)/len(q)
 
 def run_pipeline(path,contrast,rt,rb,N,name='',verbose=True,fit_yscale=True,fit_qoff=True):
