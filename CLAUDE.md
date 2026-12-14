@@ -32,12 +32,38 @@ recoverable from the code.
   refuses to push any commit carrying XPR seeding-study paths (research material kept in
   the separate `xpr-seeding-study` repository, never in this one). See
   `handoff/10-fix-list.md` A0.6.
-- Upstream collaborators work from stock `upstream/develop`. Anything you change in a file
-  that upstream also touches raises the merge cost. There is no single merge document yet:
-  each category document's merge-risk section (see `handoff/_TEMPLATE.md`) and the
-  "Upstream merge surface" notes in the workstream specs (e.g. spec 24 §13.8, spec 27)
-  track that surface. Work added on the fork should stay minimally intrusive for the
-  same reason.
+- Upstream collaborators work from stock `upstream/develop`. Each category document's
+  merge-risk section (see `handoff/_TEMPLATE.md`) and the "Upstream merge surface" notes
+  in the workstream specs (e.g. spec 24 §13.8, spec 27) record what the fork changed in
+  shared files. Keep those notes up to date, but see **Project direction** below:
+  keeping the upstream merge cheap is no longer a reason to avoid a change.
+
+## Project direction (user decision, 2026-12-14)
+
+This fork is where XModFit gets **reinvented**, not a patch set kept small for a merge
+back into `chemmatcars/XModFit`. The plan has two phases:
+
+1. **Now: build and test every feature on the existing code.** Fix bugs where they live,
+   including in files shared with upstream (`Fit_Routines.py`, `xmodfit.py`, the
+   `Functions/` models). Do not leave a known bug in place, or work around it in a
+   fork-only layer, just to keep the upstream diff small. Upstream merge cost is **not**
+   a design constraint for now.
+2. **Last: refactor and reorganise the whole codebase** for readability and a better
+   architecture than upstream XModFit has. Once every feature exists and is tested, the
+   code gets rebuilt rather than patched.
+
+What follows from this while phase 1 is underway:
+- Make the fix that is right for the behaviour, even if it touches a shared file. Record
+  the change in the category document and the fix list, as before.
+- Duplication between the single-dataset and joint engines (e.g. the keep-best-on-abort
+  logic in `Fit_Routines.py` and `Joint_Fit_Routines.py`, fix list A1.23) is acceptable
+  for now. Note it where you add it, so the phase-2 refactor can merge it.
+- Do not start the big reorganisation (moving modules, renaming, splitting `xmodfit.py`)
+  on your own initiative. That is phase 2, and the user will start it.
+- The validators (`validate_*.py`, `tests/run_all.py`) are what will prove the phase-2
+  rebuild preserved behaviour. Every fix or feature gets one.
+- Upstream is still never pushed to. Contributions back to `chemmatcars/XModFit`, if
+  any, are decided later.
 
 ## Running and testing
 

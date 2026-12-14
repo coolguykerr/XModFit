@@ -26,6 +26,12 @@ panel, table, button and dialog — WS2's buttons and comparison-text rebuild, W
 library panel, and all of WS4 — is collected into **WS4, a GUI redesign** done once the
 features behave as wanted.
 
+**Project direction (user, 2026-12-14).** Upstream merge cost is no longer a constraint.
+Fix things where they live, shared files included. The last workstream, after every
+feature here is built and tested, is a **refactor and reorganisation of the whole
+codebase** for readability and a better architecture. The user starts that phase; do not
+begin it unprompted. See `../CLAUDE.md`, "Project direction".
+
 ## Global constraints (apply to every workstream)
 
 - Interpreter: `C:/Users/kerr/.conda/envs/cmc-py39/python.exe`. Headless: `QT_QPA_PLATFORM=offscreen`,
@@ -393,11 +399,19 @@ In order of value to joint fits:
 4. **Hessian certification** of a joint endpoint (MIN / SADDLE / DEGENERATE, bound-aware,
    free block only) using Gauss-Newton `JᵀJ`. The classifier in `fastscan/modes.py` is
    already model-free.
+   *Caution (doc 37 §3, 2026-12-10):* `JᵀJ` is positive semi-definite by construction, so a
+   Gauss-Newton certificate can never report SADDLE; the EDP enumerator certifies with the
+   full finite-difference Hessian for that reason.
 5. **Pooled-endpoint joint search** (`JOINT_FIT_PLAN.md` §5.2): pool per-dataset scan
    endpoints, cluster by position only, evaluate the joint objective at each cluster centre
    with each dataset warm-started from its own endpoint, and polish the top few. This
    replaces a direct multistart on the joint objective. It depends on the fast scan
    accepting the engine's objective; the measured budget is 64 starts with K ≈ 18.
+
+6. **Model-independent EDP enumeration** (doc 37, built 2026-12-10, `edpscan/` +
+   Tools > ModelIndependent). Open follow-ups: re-measure XPR membrane seeding with grid EDP
+   seeds instead of N-box candidates (doc 37 §8); the incoherent component-subtraction mode
+   (plan phase 5, not built); audit claims 37.1-37.5.
 
 ## WS6 — Joint MCMC completion
 
