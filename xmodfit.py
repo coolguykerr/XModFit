@@ -7601,6 +7601,7 @@ class XModFit(QWidget, FitLibraryGuiMixin):
         try:
             self.fit_report, self.fit_message = self.fit.perform_fit(
                 xmin, xmax, fit_scale=self.fit_scale, fit_method=self.fit_method,
+                maxiter=int(self.fitIterationLineEdit.text()),
                 ranges=ranges, covariance_mode=spec.covariance_mode)
             spec.covariance_notes = []      # a .jpar reload note is reported once
         finally:

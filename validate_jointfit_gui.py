@@ -104,7 +104,21 @@ def main():
                               # individuals, so the nested F-test has a real DOF difference
     w.fitIterationLineEdit.setText("20")
     w.jointFitEnabled = True
-    w.run_joint_fit()
+    # spy on the joint least-squares call: the Fit Iterations box must reach it as
+    # maxiter (it was dropped, so every joint fit stopped at the 1000 default; A1.22)
+    import Joint_Fit_Routines as _JFR
+    _seen = {}
+    _orig_pf = _JFR.JointFit.perform_fit
+    def _spy_pf(self, *a, **k):
+        _seen['maxiter'] = k.get('maxiter', 'absent')
+        return _orig_pf(self, *a, **k)
+    _JFR.JointFit.perform_fit = _spy_pf
+    try:
+        w.run_joint_fit()
+    finally:
+        _JFR.JointFit.perform_fit = _orig_pf
+    check("joint fit honours the Fit Iterations box (maxiter=20) (A1.22)",
+          _seen.get('maxiter') == 20, "saw maxiter=%r" % (_seen.get('maxiter'),))
     jf = w.jointFit
     check("jointFit persisted with 2 objectives", jf is not None and len(jf.objectives) == 2)
     check("no library open: the GUI fit has no library, parent or sources (G1)",
