@@ -1130,15 +1130,39 @@ class FastGlobalSearch(QDialog):
                 f.canonical_params(fit.fit_params)
             except Exception:                  # noqa: BLE001
                 pass
-            for t in tables:
-                for row in range(t.rowCount()):
-                    it0 = t.item(row, 0)
-                    if it0 is None:
-                        continue
-                    key = it0.text()
-                    if key in fit.fit_params and t.item(row, 1) is not None:
-                        t.item(row, 1).setText(host.format
-                                               % fit.fit_params[key].value)
+            t = host.sfitParamTableWidget
+            for row in range(t.rowCount()):
+                it0 = t.item(row, 0)
+                if it0 is None:
+                    continue
+                key = it0.text()
+                if key in fit.fit_params and t.item(row, 1) is not None:
+                    t.item(row, 1).setText(host.format
+                                           % fit.fit_params[key].value)
+            # Layer tables: column 0 is the LAYER NAME, not a parameter, and every
+            # other cell is `__<mkey>_<col>_<row:03d>`. update_plot reads each of
+            # these cells back into fit_params, so a value not written here is
+            # reverted on the next replot. Keep __mpar__ and mfitParamData in step.
+            for k in range(host.mfitParamTabWidget.count()):
+                mkey = host.mfitParamTabWidget.tabText(k)
+                tab = host.mfitParamTableWidget[mkey]
+                for row in range(tab.rowCount()):
+                    for col in range(1, tab.columnCount()):
+                        pkey = tab.horizontalHeaderItem(col).text()
+                        name = '__%s_%s_%03d' % (mkey, pkey, row)
+                        if (name not in m.params or name not in fit.fit_params
+                                or tab.item(row, col) is None):
+                            continue
+                        v = fit.fit_params[name].value
+                        tab.item(row, col).setText(host.format % v)
+                        try:
+                            fit.params['__mpar__'][mkey][pkey][row] = v
+                        except Exception:      # noqa: BLE001
+                            pass
+                        try:
+                            host.mfitParamData[mkey][row][col] = v
+                        except Exception:      # noqa: BLE001
+                            pass
         finally:
             host.sfitParamTableWidget.cellChanged.connect(host.sfitParamChanged)
             for k in range(host.mfitParamTabWidget.count()):

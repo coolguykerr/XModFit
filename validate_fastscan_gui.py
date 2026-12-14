@@ -220,6 +220,26 @@ def main():
             params[cname] = float(w.fit.fit_params[cname].value)
     params['theta'] = 47.5
     params['phi'] = 213.25
+    # perturb the MEMBRANE too (layer-table params, `__<mkey>_d_NNN` / `_rho_NNN`):
+    # these live in the mfit layer table, whose cells update_plot reads back into
+    # fit_params, so a write that skips the cells is reverted on the next replot.
+    layer_targets = {}
+    for cname in colnames:
+        if not cname.startswith('__') or cname not in w.fit.fit_params:
+            continue
+        P = w.fit.fit_params[cname]
+        if P.expr:
+            continue
+        v = float(P.value)
+        t = v * 1.07 + 0.013
+        a = float(P.min) if np.isfinite(P.min) else -np.inf
+        b = float(P.max) if np.isfinite(P.max) else np.inf
+        if not (a < t < b):
+            t = v - (0.07 * abs(v) + 0.013)
+        if not (a < t < b):
+            continue
+        layer_targets[cname] = t
+        params[cname] = t
     prov = M.Provenance(n1=8, k=2, n_active=len(q), num_boxes=nbox,
                         data_sha256=M.data_fingerprint(q, y, e),
                         dataset=str(fname), fit_scale=scale, hessian='exact',
@@ -264,6 +284,51 @@ def main():
        not np.isfinite(w.fit.fit_params['theta'].min),
        'theta.min=%s' % w.fit.fit_params['theta'].min)
 
+    say('\n--- F6b the membrane (layer-table) values survive update_plot ---')
+    ok('the synthetic mode perturbs layer-table params', len(layer_targets) > 0,
+       '%d layer params' % len(layer_targets))
+
+    def _layer_state():
+        """(cell text, fit_params value, __mpar__ value) per perturbed layer param."""
+        out = {}
+        for k in range(w.mfitParamTabWidget.count()):
+            mkey = w.mfitParamTabWidget.tabText(k)
+            tab = w.mfitParamTableWidget[mkey]
+            for row in range(tab.rowCount()):
+                for col in range(1, tab.columnCount()):
+                    pkey = tab.horizontalHeaderItem(col).text()
+                    name = '__%s_%s_%03d' % (mkey, pkey, row)
+                    if name in layer_targets:
+                        out[name] = (float(tab.item(row, col).text()),
+                                     float(w.fit.fit_params[name].value),
+                                     float(w.fit.params['__mpar__'][mkey][pkey][row]))
+        return out
+
+    def _layer_bad(state):
+        tol = lambda t: 1e-6 + 1e-4 * abs(t)    # noqa: E731  (cell text is %.4g-ish)
+        return ['%s: want %.5g, cell %.5g, fit_params %.5g, __mpar__ %.5g'
+                % (n, layer_targets[n], c, p, mp)
+                for n, (c, p, mp) in sorted(state.items())
+                if not (abs(c - layer_targets[n]) <= tol(layer_targets[n])
+                        and abs(p - layer_targets[n]) <= tol(layer_targets[n])
+                        and abs(mp - layer_targets[n]) <= tol(layer_targets[n]))]
+
+    st = _layer_state()
+    ok('every perturbed layer param has a table cell',
+       set(st) == set(layer_targets), '%d of %d' % (len(st), len(layer_targets)))
+    bad = _layer_bad(st)
+    ok('after the install: layer cells, fit_params and __mpar__ hold the mode',
+       not bad, bad[0] if bad else '')
+    w.update_plot()
+    app.processEvents()
+    bad = _layer_bad(_layer_state())
+    ok('after ANOTHER update_plot the layer values are still the mode\'s',
+       not bad, bad[0] if bad else '')
+    ok('layer-table cellChanged was reconnected',
+       all(w.mfitParamTableWidget[w.mfitParamTabWidget.tabText(k)].receivers(
+           w.mfitParamTableWidget[w.mfitParamTabWidget.tabText(k)].cellChanged) > 0
+           for k in range(w.mfitParamTabWidget.count())))
+
     say('\n--- F7  XModFit undo restores the pre-install state ---')
     ok('oldParams was armed before the write', hasattr(w, 'oldParams'))
     w.undoFit()
@@ -271,6 +336,10 @@ def main():
     ok('undoFit restored theta',
        abs(float(w.fit.fit_params['theta'].value) - before['theta']) < 1e-3,
        '%.4f -> %.4f' % (47.5, float(w.fit.fit_params['theta'].value)))
+    lb = [n for n in layer_targets
+          if abs(float(w.fit.fit_params[n].value) - before[n]) > 1e-6 + 1e-4 * abs(before[n])]
+    ok('undoFit restored the layer values too', not lb,
+       ', '.join(lb[:3]))
 
     say('\n--- F8  the mode-curve overlay does not raise ---')
     mode.R = np.asarray(w.fit.evaluate(), dtype=float)[:len(q)]

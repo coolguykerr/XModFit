@@ -279,6 +279,8 @@ because the box is a scan artefact and an unbounded refine may leave that point.
 **This fired on real data in the very first end-to-end run.** How much of the
 study's quoted saddle fraction it accounts for is not yet quantified — see §7.
 
+**Fixed 2026-12-10, "Load mode" lost the membrane values:** `_install` wrote layer-table cells only where column 0 was a parameter name, but column 0 of a layer table is the layer name. So `__<mkey>_d/rho_NNN` went into `fit_params` and `update_plot` then read the old cell values back over them. It now writes the layer cells, `__mpar__` and `mfitParamData` the way `EDPEnumerator._write_values` does. Gate: `validate_fastscan_gui.py` F6b failed before the fix and passes after it.
+
 ## 7. Claims to verify
 
 | # | claim | status |
