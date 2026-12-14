@@ -78,6 +78,7 @@ parsed block. No widgets, no dialogs.
 
 from __future__ import annotations
 
+import copy
 import os
 from dataclasses import dataclass, field
 from importlib import import_module
@@ -173,8 +174,14 @@ def apply_block(model, fixed_lines, sfit_lines, mfit_lines):
         except Exception:
             pass
 
-    # multiple fitting params (numeric rows first with expr=None, then re-apply expr)
-    mpar = d.get('__mpar__', {})
+    # multiple fitting params (numeric rows first with expr=None, then re-apply expr).
+    # Edit a private copy: a model built with its class defaults (build_model: cls())
+    # holds the constructor's DEFAULT mpar dict, one object shared by every such
+    # instance and by the class itself, so editing it in place gave every dataset of a
+    # joint fit the last block's layer stack (bilayer joint fit, 2026-12-10).
+    mpar = copy.deepcopy(d.get('__mpar__', {}))
+    if '__mpar__' in d:
+        d['__mpar__'] = mpar
     exprs = {}
     for line in mfit_lines:
         tlist = line.split('\t')

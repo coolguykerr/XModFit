@@ -652,6 +652,39 @@ def test_io1e_build_model():
           type(m3).__name__ == 'Gaussian' and m3.params['pos'].value == 0.3
           and len(notes) == 1 and 'oldpar' in notes[0])
     check('IO1e notes=None: still no raise', jio.build_model(blk3) is not None)
+    # models built from blocks with DIFFERENT layer stacks keep their own __mpar__:
+    # XLayers' default mpar is one dict shared by every XLayers() instance, so applying
+    # a block in place made every model take the last block's stack (bilayer joint fit,
+    # 2026-12-10: the air/buffer runs were evaluated with the quartz-bilayer stack)
+    from importlib import import_module
+    XL = import_module('Functions.XRR.XLayers').XLayers
+
+    def xl_block(layers, rho0):
+        n = len(layers)
+        mp = {'Model': {'Layers': layers, 'd': [0.0] + [10.0] * (n - 2) + [1.0],
+                        'rho': [rho0] + [0.5] * (n - 2) + [0.7], 'mu': [0.0] * n,
+                        'sig': [0.0] + [3.0] * (n - 1)}}
+        src = XL(x=np.linspace(0.05, 0.3, 6), E=15.0, mpar=mp, rrf=False)
+        src.init_params()
+        fx, sf, mf = jio.dump_model(src)
+        return {'category': 'XRR', 'func': 'XLayers', 'xrange': 'np.linspace(0.05,0.3,6)',
+                'fixed': fx, 'sfit': sf, 'mfit': mf}, src
+    (b3, s3), (b7, s7) = (xl_block(['top', 'ox', 'Si'], 0.0),
+                          xl_block(['top', 'a', 'b', 'c', 'd', 'e', 'Si'], 0.334))
+    ma, mb = jio.build_model(b3), jio.build_model(b7)
+    stacks = [m.__mpar__['Model']['Layers'] for m in (ma, mb)]
+    check('IO1e heterogeneous XLayers blocks keep their own layer stacks',
+          stacks == [['top', 'ox', 'Si'], ['top', 'a', 'b', 'c', 'd', 'e', 'Si']]
+          and ma.__mpar__['Model']['rho'][0] == 0.0, repr(stacks))
+    try:
+        same = all(np.array_equal(np.asarray(m.y()), np.asarray(s.y()))
+                   for m, s in ((ma, s3), (mb, s7)))
+        err = ''
+    except Exception as ex:
+        same, err = False, '%s: %s' % (type(ex).__name__, ex)
+    check('IO1e heterogeneous XLayers models evaluate as their sources', same, err)
+    check('IO1e a fresh XLayers() default stack is untouched by the loads',
+          XL().__mpar__['Model']['Layers'] == ['top', 'bottom'])
     # spec_from_jpar: a block whose class is gone is skipped, the rest still load
     jf, paths, spec = _io1_spec(cov=None)
     txt = jio.jpar_text(spec, jio.JointSettings(), base_dir=TMP)
