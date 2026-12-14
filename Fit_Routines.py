@@ -461,27 +461,28 @@ class Fit(QObject):
             return self._cov_perform_fit(fit_scale, fit_method, maxiter, emcee_walkers, emcee_steps,
                                          emcee_burn, emcee_cores, reuse_sampler, emcee_thin, backend,
                                          seed_temperature)
+        _objective = self._tracking_residual()   # remembers the lowest-chi2 point visited
         if fit_method=='leastsq':
             # Only leastsq: lmfit wraps Dfun in Minimizer.__jacobian, which applies
             # the bounded->internal gradient rescaling. The least_squares path takes
             # its own `jac` with a different signature and is left on finite
             # differences.
             jkws = {'Dfun': self.residual_jac} if self.can_jac(self.fit_params, fit_scale) else {}
-            self.fitter=Minimizer(self.residual,self.fit_params,fcn_args=(fit_scale,),iter_cb=self.callback,nan_policy='raise',max_nfev=maxiter,**jkws)
+            self.fitter=Minimizer(_objective,self.fit_params,fcn_args=(fit_scale,),iter_cb=self.callback,nan_policy='raise',max_nfev=maxiter,**jkws)
         elif fit_method=='differential_evolution':
-            self.fitter=Minimizer(self.residual,self.fit_params,fcn_args=(fit_scale,),iter_cb=self.callback,
+            self.fitter=Minimizer(_objective,self.fit_params,fcn_args=(fit_scale,),iter_cb=self.callback,
                                   nan_policy='raise', calc_covar=True, max_nfev=maxiter, popsize=300, updating='immediate')
         elif fit_method=='brute':
-            self.fitter=Minimizer(self.residual,self.fit_params,fcn_args=(fit_scale,),iter_cb=self.callback,nan_policy='raise')
+            self.fitter=Minimizer(_objective,self.fit_params,fcn_args=(fit_scale,),iter_cb=self.callback,nan_policy='raise')
         elif fit_method =='emcee':
             self.fitter=self.set_emcee_minimizer(fit_scale=fit_scale,emcee_walkers=emcee_walkers,emcee_steps=emcee_steps,
                                      emcee_cores=emcee_cores,emcee_burn=emcee_burn,reuse_sampler=reuse_sampler,
                                      emcee_thin=emcee_thin,backend=backend,seed_temperature=seed_temperature)
         else:
-            self.fitter = Minimizer(self.residual, self.fit_params, fcn_args=(fit_scale,), iter_cb=self.callback,
+            self.fitter = Minimizer(_objective, self.fit_params, fcn_args=(fit_scale,), iter_cb=self.callback,
                                     nan_policy='raise',max_nfev=maxiter)
         if fit_method!='emcee':
-            self.result = self.fitter.minimize(method=fit_method, params=self.fit_params)
+            self.result = self._minimize_keep_best(fit_method, self.fit_params, fit_scale)
             extra=self._canonicalize_result()
             return self._report(extra),self.result.message
         else:
@@ -495,7 +496,72 @@ class Fit(QObject):
         rep = fit_report(self.result)
         if getattr(self, '_cov_reported', False) or self._cov_note_pending():   # covariance, or a dropped one
             return self._cov_report(rep + '\n\n' + extra if extra else rep)
-        return rep + '\n\n' + extra if extra else rep
+        rep = rep + '\n\n' + extra if extra else rep
+        if getattr(self, 'warnings', None):   # e.g. a fit that stopped before converging
+            rep = rep + '\n\nFit warnings:\n' + ''.join('  - %s\n' % w for w in self.warnings)
+        return rep
+
+    def _tracking_residual(self):
+        """self.residual, wrapped to remember the lowest-chi2 point it has evaluated.
+
+        lmfit 1.0.3 returns the LAST evaluated parameters when a fit stops early
+        (max_nfev reached, or iter_cb returning True on Stop), not the best ones;
+        _minimize_keep_best uses this record to put the best point back."""
+        self._best_seen = None
+
+        def objective(params, fit_scale):
+            r = self.residual(params, fit_scale)
+            try:
+                c = float(np.dot(r, r))
+            except Exception:
+                return r
+            if np.isfinite(c) and (self._best_seen is None or c < self._best_seen[0]):
+                self._best_seen = (c, {k: p.value for k, p in params.items()})
+            return r
+        return objective
+
+    def _minimize_keep_best(self, fit_method, start, fit_scale):
+        """self.fitter.minimize, but a fit that stops early returns the best point
+        it visited, with statistics recomputed and a warning (fix list A1.23).
+
+        Only acts when lmfit marks the result aborted. An aborted least_squares
+        result carries no residual and garbage chisqr/redchi (1e-250 was seen),
+        so the statistics are recomputed whether or not the point is swapped.
+        No error bars: the point is not a minimum, so there is no covariance."""
+        self._best_seen = None
+        res = self.fitter.minimize(method=fit_method, params=start)
+        if not getattr(res, 'aborted', False) or self._best_seen is None:
+            return res
+        c_best, vals = self._best_seen
+        try:
+            r_last = np.asarray(self.residual(res.params, fit_scale), float)
+            c_last = float(r_last @ r_last)
+        except Exception:
+            r_last, c_last = None, np.inf
+        why = 'was stopped by the user' if self.fit_abort else 'reached the evaluation limit'
+        if c_best < c_last:
+            for k, p in res.params.items():
+                if k in vals and p.vary and not p.expr:
+                    p.value = vals[k]
+            res.params.update_constraints()
+            r_last = np.asarray(self.residual(res.params, fit_scale), float)
+        if r_last is not None:
+            res.residual = r_last
+            res._calculate_statistics()
+        for p in res.params.values():
+            p.stderr, p.correl = None, None
+        if c_best < c_last:
+            msg = ('the fit %s before converging; the lowest chi-square point it visited '
+                   '(%.6g) is kept instead of the last one evaluated (%.6g); no error bars'
+                   % (why, c_best, c_last))
+        else:
+            msg = 'the fit %s before converging; no error bars' % why
+        if not isinstance(getattr(self, 'warnings', None), list):
+            self.warnings = []
+        # model-covariance rounds each call this; report only the last one
+        self.warnings = [w for w in self.warnings if 'before converging;' not in str(w)]
+        self.warnings.append(msg)
+        return res
 
     def _canonicalize_result(self):
         """Let the model put periodic/degenerate parameters back in their window.
@@ -951,23 +1017,24 @@ class Fit(QObject):
             return self._report(extra), 'None'
         common = dict(fcn_args=(fit_scale,), iter_cb=self.callback, nan_policy='raise',
                       scale_covar=False)
+        _objective = self._tracking_residual()   # remembers the lowest-chi2 point visited
         if fit_method == 'leastsq':
             jkws = {'Dfun': self.residual_jac} if self.can_jac(self.fit_params, fit_scale) else {}
-            self.fitter = Minimizer(self.residual, self.fit_params, max_nfev=maxiter, **common, **jkws)
+            self.fitter = Minimizer(_objective, self.fit_params, max_nfev=maxiter, **common, **jkws)
         elif fit_method == 'differential_evolution':
-            self.fitter = Minimizer(self.residual, self.fit_params, calc_covar=True, max_nfev=maxiter,
+            self.fitter = Minimizer(_objective, self.fit_params, calc_covar=True, max_nfev=maxiter,
                                     popsize=300, updating='immediate', **common)
         elif fit_method == 'brute':
-            self.fitter = Minimizer(self.residual, self.fit_params, **common)
+            self.fitter = Minimizer(_objective, self.fit_params, **common)
         else:
-            self.fitter = Minimizer(self.residual, self.fit_params, max_nfev=maxiter, **common)
+            self.fitter = Minimizer(_objective, self.fit_params, max_nfev=maxiter, **common)
         if needs:
             state = {'params': self.fit_params, 'last': None}
 
             def fit_once():
                 if self.fit_abort and state['last'] is not None:
                     return state['last']             # aborted: stop iterating
-                res = self.fitter.minimize(method=fit_method, params=state['params'])
+                res = self._minimize_keep_best(fit_method, state['params'], fit_scale)
                 state['params'], state['last'] = res.params, res
                 return res
 
@@ -986,7 +1053,7 @@ class Fit(QObject):
                     'model-based covariance did not converge in %d rounds (some varying '
                     'parameter still moved >= 0.1 stderr); the last result is kept' % rounds))
         else:
-            self.result = self.fitter.minimize(method=fit_method, params=self.fit_params)
+            self.result = self._minimize_keep_best(fit_method, self.fit_params, fit_scale)
             rounds, converged, aborted = 0, True, False
         self._cov_finish(fit_scale, rounds, converged, aborted=aborted)
         extra = self._canonicalize_result()

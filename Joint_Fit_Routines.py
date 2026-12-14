@@ -1889,22 +1889,23 @@ class JointFit(QObject):
 
         # with a covariance the errors are absolute (spec 6.2): no chi2_red rescale
         _sc = {'scale_covar': False} if cov_on else {}
+        _objective = self._tracking_residual()   # remembers the lowest-chi2 point visited
         if fit_method == "leastsq":
-            self.fitter = Minimizer(self.residual, self.master_params,
+            self.fitter = Minimizer(_objective, self.master_params,
                                     fcn_args=(fit_scale,), iter_cb=self.callback,
                                     nan_policy="raise", max_nfev=maxiter, **_sc)
         elif fit_method == "least_squares":
-            self.fitter = Minimizer(self.residual, self.master_params,
+            self.fitter = Minimizer(_objective, self.master_params,
                                     fcn_args=(fit_scale,), iter_cb=self.callback,
                                     nan_policy="raise", max_nfev=maxiter, **_sc)
         elif fit_method == "differential_evolution":
-            self.fitter = Minimizer(self.residual, self.master_params,
+            self.fitter = Minimizer(_objective, self.master_params,
                                     fcn_args=(fit_scale,), iter_cb=self.callback,
                                     nan_policy="raise", calc_covar=True,
                                     max_nfev=maxiter, popsize=300,
                                     updating="immediate", **_sc)
         else:
-            self.fitter = Minimizer(self.residual, self.master_params,
+            self.fitter = Minimizer(_objective, self.master_params,
                                     fcn_args=(fit_scale,), iter_cb=self.callback,
                                     nan_policy="raise", max_nfev=maxiter, **_sc)
 
@@ -1912,7 +1913,7 @@ class JointFit(QObject):
             """One least-squares fit from ``start`` (the whole model-based outer iteration
             when C depends on the model). Returns ``(rounds, converged, aborted)``."""
             if not needs:
-                self.result = self.fitter.minimize(method=fit_method, params=start, **fit_kws)
+                self.result = self._minimize_keep_best(fit_method, start, fit_kws, fit_scale)
                 return 0, True, False
             # model-based C by outer iteration (spec 4.4); L frozen within a round
             state = {'params': start, 'last': None}
@@ -1920,8 +1921,8 @@ class JointFit(QObject):
             def fit_once():
                 if self.fit_abort and state['last'] is not None:
                     return state['last']             # aborted: stop iterating
-                res = self.fitter.minimize(method=fit_method, params=state['params'],
-                                           **fit_kws)
+                res = self._minimize_keep_best(fit_method, state['params'], fit_kws,
+                                               fit_scale)
                 state['params'], state['last'] = res.params, res
                 return res
 
@@ -1952,6 +1953,63 @@ class JointFit(QObject):
             self._finish_cov(mode, fit_scale, 0, True)
         self._take_snapshot()
         return self._autosave_to_library(self._report()), self.result.message
+
+    def _tracking_residual(self):
+        """``self.residual`` as the least-squares objective, recording the lowest-chi2
+        point it evaluates in ``self._best_seen`` = (chi2, {name: value}).
+
+        lmfit (1.0.3) returns the LAST evaluated point when a fit stops early (at
+        ``max_nfev`` = the Fit Iterations box, or on Stop); that is often a finite-
+        difference or rejected trial point, worse than points already visited (A1.23)."""
+        self._best_seen = None
+
+        def objective(params, fit_scale):
+            r = self.residual(params, fit_scale)
+            try:
+                c = float(np.dot(r, r))
+            except Exception:                       # noqa: BLE001 -- tracking is advisory
+                return r
+            if np.isfinite(c) and (self._best_seen is None or c < self._best_seen[0]):
+                self._best_seen = (c, {k: p.value for k, p in params.items()})
+            return r
+        return objective
+
+    def _minimize_keep_best(self, fit_method, start, fit_kws, fit_scale):
+        """One ``self.fitter.minimize``; when lmfit reports it aborted (evaluation limit
+        or Stop), the lowest-chi2 point visited replaces the last evaluated one (A1.23).
+        A converged fit is returned untouched."""
+        self._best_seen = None
+        res = self.fitter.minimize(method=fit_method, params=start, **fit_kws)
+        if not getattr(res, 'aborted', False) or self._best_seen is None:
+            return res
+        c_best, vals = self._best_seen
+        # An aborted least_squares result carries no residual, and its chisqr/redchi are
+        # garbage (1e-250 seen): evaluate the returned point and recompute the statistics.
+        try:
+            r_last = np.asarray(self.residual(res.params, fit_scale), float)
+            c_last = float(r_last @ r_last)
+        except Exception:                           # noqa: BLE001
+            r_last, c_last = None, np.inf
+        why = 'stopped by the user' if self.fit_abort else 'reached the evaluation limit'
+        if c_best < c_last:
+            for k, p in res.params.items():
+                if k in vals and p.vary and not p.expr:
+                    p.value = vals[k]
+            res.params.update_constraints()
+            r_last = np.asarray(self.residual(res.params, fit_scale), float)
+        if r_last is not None:
+            res.residual = r_last
+            res._calculate_statistics()
+        # model-covariance rounds and the rescale loop each call this: keep the last one
+        self.warnings = [w for w in self.warnings if 'before converging;' not in str(w)]
+        if c_best < c_last:
+            self._add_run_warning(
+                "the fit %s before converging; the lowest chi-square point it visited "
+                "(%.6g) is kept instead of the last one evaluated (%.6g); no error bars"
+                % (why, c_best, c_last))
+        else:
+            self._add_run_warning("the fit %s before converging; no error bars" % why)
+        return res
 
     def _restore_mcmc_lik(self, stored, fit_scale):
         """Put back the frozen likelihood ``_mcmc_lik`` of the run being resumed."""

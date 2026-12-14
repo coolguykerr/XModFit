@@ -15,6 +15,8 @@ One function per task section; later tasks append T2..T5.
     T5  joint-vs-individual chi-square on the joint fit's own active points (A1.4)
     N2  the report's derived-quantity keymap follows share-groups (audit N2)
     N4  no-cov 'Log w/o error' / 'Linear w/o error' joint residuals (audit N4)
+    B23 a least-squares fit stopped early keeps the lowest-chi2 point it visited,
+        not lmfit's last evaluation (fix list A1.23)
 
     QT_QPA_PLATFORM=offscreen python validate_joint_ws1.py
 """
@@ -838,10 +840,71 @@ def test_t3_gui():
         xmodfit.QMessageBox, joint_fit_io.parse_par, joint_fit_io.apply_block = saved
 
 
+def test_best_on_abort():
+    """A1.23: lmfit returns the last evaluated point when it stops at max_nfev; the
+    joint fit must keep the lowest-chi2 point it visited instead."""
+    import numpy as np
+    from validate_joint_gls import Line, X, make_data, E
+    from Joint_Fit_Routines import JointFit
+    ys = make_data(2)
+    err = E * np.ones_like(X)
+
+    def build():
+        jf = JointFit()
+        for i in range(2):
+            jf.add_dataset('D%d' % i, funcClass=Line, x=X, y=ys[i], yerr=err)
+            jf.objectives[i]['func'].params['b'].set(vary=True)
+        jf.build_master_params(groups=[jf.share_within('a', ['D0', 'D1'])])
+        for p in jf.master_params.values():        # start far from the optimum
+            if p.vary:
+                p.set(value=p.value + 5.0)
+        return jf
+
+    exercised = False
+    for method in ('least_squares', 'leastsq'):
+        for maxiter in range(2, 9):
+            jf = build()
+            seen = []
+            plain = jf.residual
+
+            def logged(params, fit_scale, plain=plain, seen=seen):
+                r = plain(params, fit_scale)
+                seen.append(float(np.dot(r, r)))
+                return r
+            jf.residual = logged
+            jf.perform_fit(X[0], X[-1], fit_scale='Linear', fit_method=method,
+                           maxiter=maxiter)
+            res = jf.result
+            if not getattr(res, 'aborted', False):
+                continue
+            # the fix's own re-evaluations follow lmfit's in `seen`; its warning says
+            # whether lmfit's returned (last) point was worse than the best one
+            exercised |= any('instead of the last one' in str(w) for w in jf.warnings)
+            jf.residual = plain
+            r = np.asarray(jf.residual(res.params, 'Linear'))
+            check("B23 %s maxiter=%d: kept chi2 == lowest visited" % (method, maxiter),
+                  np.isclose(res.chisqr, min(seen), rtol=1e-10, atol=0)
+                  and np.isclose(r @ r, min(seen), rtol=1e-10, atol=0),
+                  (res.chisqr, float(r @ r), min(seen), seen[-1]))
+            check("B23 %s maxiter=%d: a warning says the fit did not converge"
+                  % (method, maxiter),
+                  any('before converging' in str(w) for w in jf.warnings), list(jf.warnings))
+    check("B23 at least one aborted fit ended on a worse point than its best",
+          exercised)
+    jf = build()
+    jf.perform_fit(X[0], X[-1], fit_scale='Linear', fit_method='least_squares',
+                   maxiter=2000)
+    check("B23 converged fit: not aborted, has error bars, no early-stop warning",
+          not getattr(jf.result, 'aborted', False)
+          and all(p.stderr is not None for p in jf.result.params.values() if p.vary)
+          and not any('before converging' in str(w) for w in jf.warnings),
+          list(jf.warnings))
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     for t in (test_t1, test_t2, test_t3, test_t4, test_t5, test_n2, test_n4,
-              test_t3_gui):
+              test_t3_gui, test_best_on_abort):
         try:
             t()
         except Exception as ex:
