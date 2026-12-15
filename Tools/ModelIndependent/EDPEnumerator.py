@@ -1,0 +1,1216 @@
+"""Model-independent EDP enumeration (the grid route) for ONE individual dataset.
+
+A Tools plugin: zero edits to ``xmodfit.py``. ``create_menus`` globs
+``Tools/<category>/*.py`` and ``launch_tApp`` instantiates the class named after the
+file with the ``XModFit`` instance as ``parent``. Keep this the only ``.py`` in this
+folder -- every one becomes a menu entry. The engine is the Qt-free ``edpscan`` package.
+
+What it does:
+
+1. enumerates the electron-density profiles on a resolution-limited grid that are
+   consistent with the selected curve -- kinematic autocorrelation fit (convex), exact
+   zero-flip family, Parratt polish, FULL-Hessian certification, optional Sobol audit;
+2. shows them (profiles with Hessian bands, reflectivity, Patterson, a report that
+   always states q range, grid, K and the chi2 spread with any count);
+3. fits the CURRENT model (XLayers, Biphasic/Triphasic coherent, XLayersPDB_XPR, others
+   uncertified) to every distinct EDP in z-space, checks each against the reflectivity,
+   optionally refines it against R on a copy, and pushes one into the main window --
+   resizing the layer table when the EDP wants a different box count.
+
+It refuses joint fits, multi-column data and footprint-uncorrected raw R.
+"""
+import copy
+import os
+import sys
+import traceback
+
+import numpy as np
+from PyQt5.QtCore import Qt, QObject, QThread, pyqtSignal
+from PyQt5.QtGui import QColor, QCursor
+from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QLineEdit,
+                             QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+                             QHeaderView, QLabel, QMessageBox, QProgressBar, QPushButton,
+                             QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
+                             QTextEdit, QVBoxLayout, QWidget)
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO = os.path.dirname(os.path.dirname(_HERE))
+for _p in (_REPO, os.path.join(_REPO, 'Functions')):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+# guarded engine import; must never rebind QDialog (the loader does tclass(self))
+_ENGINE_ERR = None
+try:
+    from edpscan import adapters as ES_AD
+    from edpscan import data as ES_DATA
+    from edpscan import edpfit as ES_FIT
+    from edpscan import family as ES_FAM
+    from edpscan import results as ES_RES
+    from edpscan import scan as ES_SCAN
+    from edpscan import seams as ES_SEAMS
+except Exception as _ex:                         # noqa: BLE001
+    ES_AD = ES_DATA = ES_FIT = ES_FAM = ES_RES = ES_SCAN = ES_SEAMS = None
+    _ENGINE_ERR = '%s: %s' % (type(_ex).__name__, _ex)
+
+try:
+    import pyqtgraph as pg
+except Exception:                                # noqa: BLE001
+    pg = None
+
+LATERAL = [('coherent', 'Homogeneous / coherent mixture'),
+           ('incoherent', 'Incoherent mixture (domains > coherence length)'),
+           ('unknown', 'Unknown')]
+
+
+class _Worker(QObject):
+    progress = pyqtSignal(float, str)
+    finished = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, fn):
+        QObject.__init__(self)
+        self.fn = fn
+        self.cancelled = False
+
+    def run(self):
+        try:
+            out = self.fn(lambda f, m: self.progress.emit(f, m), lambda: self.cancelled)
+            self.finished.emit(out)
+        except Exception as ex:                  # noqa: BLE001
+            if ES_SCAN is not None and isinstance(ex, ES_SCAN.Cancelled):
+                self.failed.emit('cancelled')
+            else:
+                self.failed.emit(traceback.format_exc()[-3000:])
+
+
+class EDPEnumerator(QDialog):
+    """Model-independent EDP enumeration + EDP-to-model fitting."""
+
+    def __init__(self, parent=None):
+        QDialog.__init__(self, parent)
+        self.host = parent
+        self.setWindowTitle('Model-independent EDP enumeration')
+        self.resize(1300, 860)
+        self.prep = None
+        self.res = None
+        self.fits = []
+        self._thread = None
+        self._worker = None
+        self._revert = None
+
+        lay = QVBoxLayout(self)
+        self.guidance = QLabel('')
+        self.guidance.setWordWrap(True)
+        self.guidance.setStyleSheet('padding:14px; font-size:11pt;')
+        lay.addWidget(self.guidance)
+        self.body = QWidget()
+        lay.addWidget(self.body)
+        b = QHBoxLayout(self.body)
+        split = QSplitter(Qt.Horizontal)
+        b.addWidget(split)
+        split.addWidget(self._build_left())
+        split.addWidget(self._build_centre())
+        split.setStretchFactor(1, 3)
+        self.body.hide()
+
+    # ================================================================ readiness ===
+    def _not_ready(self):
+        if ES_SCAN is None:
+            return ('The edpscan engine could not be imported.\n\n%s\n\nThe `edpscan` package must '
+                    'sit at the repository root next to `xmodfit.py`.' % _ENGINE_ERR)
+        if pg is None:
+            return 'pyqtgraph is not available.'
+        try:
+            chk = getattr(self, 'covChk', None)
+            self.prep = ES_DATA.from_host(self.host, use_covariance=chk is None or chk.isChecked())
+        except ES_DATA.NotApplicable as ex:
+            return str(ex)
+        except Exception as ex:                  # noqa: BLE001
+            return 'The selected dataset could not be prepared: %s' % ex
+        return None
+
+    def showEvent(self, ev):
+        QDialog.showEvent(self, ev)
+        self.refresh()
+
+    def refresh(self):
+        why = self._not_ready()
+        if why:
+            self.guidance.setText(why)
+            self.guidance.show()
+            self.body.hide()
+            return
+        self.guidance.hide()
+        self.body.show()
+        p = self.prep
+        has_cov = p.C is not None
+        detect, why = ES_DATA.seam_policy(p)
+        self.seamGroup.setEnabled(not has_cov)
+        self.seamGroup.setTitle('Scan seams (files without a sidecar)%s' % (' -- the sidecar is used' if has_cov else ''))
+        self.seamGroup.setToolTip(why)
+        if not detect and not has_cov and not getattr(self, '_seam_user', False):
+            # a sidecar exists but is not used: no automatic seams (they would double-count the
+            # stitch variance the error column already carries); typed-in seams still count
+            self.seamChk.blockSignals(True)
+            self.seamChk.setChecked(False)
+            self.seamChk.blockSignals(False)
+            if why and why not in p.notes:
+                p.notes.append(why)
+                self.notesLabel.setText('<br>'.join(p.notes))
+        if detect and not self.seamEdit.text().strip():
+            self._detect_seams()
+        self.dsLabel.setText('<b>%s</b><br>%d points, q %.4f..%.4f<br>model: %s<br>errors: %s'
+                             % (os.path.basename(p.path), len(p.q), p.q.min(), p.q.max(), p.model,
+                                ('full covariance (%s)' % p.cov_source) if p.C is not None
+                                else 'independent (error column)'))
+        self.notesLabel.setText('<br>'.join(p.notes))
+        if self.res is None:
+            self.rtSpin.setValue(p.rho_top)
+            self.rbSpin.setValue(p.rho_bottom)
+            self.eSpin.setValue(p.E)
+            self.lateralCombo.setCurrentIndex([k for k, _ in LATERAL].index(p.lateral))
+        self._refresh_fit_tab()
+
+    def _auto_rho_hi(self, *_):
+        if not self._rhohi_user and ES_SCAN is not None:
+            self.rhoHi.setValue(ES_SCAN.auto_rho_hi(self.rtSpin.value(), self.rbSpin.value()))
+
+    # ================================================================ layout =======
+    def _dspin(self, lo, hi, val, dec=4, step=0.01):
+        s = QDoubleSpinBox()
+        s.setRange(lo, hi); s.setDecimals(dec); s.setSingleStep(step); s.setValue(val)
+        return s
+
+    def _build_left(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        g = QGroupBox('Dataset')
+        gv = QVBoxLayout(g)
+        self.dsLabel = QLabel(''); self.dsLabel.setWordWrap(True)
+        self.notesLabel = QLabel(''); self.notesLabel.setWordWrap(True)
+        self.notesLabel.setStyleSheet('color:#a05000;')
+        gv.addWidget(self.dsLabel); gv.addWidget(self.notesLabel)
+        self.covChk = QCheckBox('use the covariance sidecar when one is attached')
+        self.covChk.setChecked(True)
+        self.covChk.setToolTip('An LSS_Reader2 sidecar carries the stitch term: the per-scan scale '
+                               'uncertainty as a correlated error. Without it the scan steps between '
+                               'segments can be fitted as profile structure (doc 37, seams).')
+        self.covChk.stateChanged.connect(lambda *_: self.refresh())
+        gv.addWidget(self.covChk)
+        v.addWidget(g)
+
+        g = QGroupBox('Scan seams (files without a sidecar)')
+        gs = QFormLayout(g)
+        self.seamChk = QCheckBox('model the seams between scan segments')
+        self.seamChk.setChecked(True)
+        self.seamChk.setToolTip(
+            'Legacy files carry no record of which points came from which scan. The seams are found '
+            'from the error column: within a scan sigma/R follows the count rate, and it drops '
+            'abruptly where the next scan starts with fewer absorbers. Each seam gets a prior level '
+            'step (a stitch covariance, like an LSS_Reader2 sidecar). Unmodelled, 1-2 % steps were '
+            'fitted as profile structure on Lipid1_Data1 (doc 37).')
+        self.seamChk.toggled.connect(lambda *_: setattr(self, '_seam_user', True))
+        self.seamEdit = QLineEdit('')
+        self.seamEdit.setPlaceholderText('first q of each new segment, comma separated')
+        self.seamBtn = QPushButton('Detect')
+        self.seamBtn.clicked.connect(self._detect_seams)
+        self.seamStep = self._dspin(0.1, 20.0, 100 * (ES_SEAMS.DEFAULT_STEP if ES_SEAMS else 0.02), 2, 0.5)
+        self.seamStep.setToolTip('size of the level step at each seam, % (random walk). With "estimate" ticked '
+                                 'this is only the starting value.')
+        self.seamAuto = QCheckBox('estimate')
+        self.seamAuto.setChecked(True)
+        self.seamAuto.setToolTip('estimate the step from the data (maximum likelihood on the kinematic fit\'s '
+                                 'residual). A fixed 2 % inflated the errors 2-6x on real TIM/bilayer files and '
+                                 'hid misfits.')
+        gs.addRow(self.seamChk)
+        gs.addRow('seams (q)', self._pair(self.seamEdit, self.seamBtn))
+        gs.addRow('step per seam (%)', self._pair(self.seamStep, self.seamAuto))
+        self.seamGroup = g
+        v.addWidget(g)
+
+        s = ES_RES.Settings() if ES_RES is not None else None
+        g = QGroupBox('Settings')
+        f = QFormLayout(g)
+        self.rtSpin = self._dspin(-1, 5, 0.0); f.addRow('rho top (e/A^3)', self.rtSpin)
+        self.rbSpin = self._dspin(-1, 5, 0.334); f.addRow('rho bottom (e/A^3)', self.rbSpin)
+        self.eSpin = self._dspin(1, 100, 10.0, 3, 0.1); f.addRow('energy (keV)', self.eSpin)
+        self.qminSpin = self._dspin(0, 1, 0.0, 4, 0.001)
+        self.qminSpin.setSpecialValueText('auto (1.15 q_c)')
+        f.addRow('q min', self.qminSpin)
+        self.osSpin = self._dspin(1.0, 2.0, 1.25 if s is None else s.oversample, 2, 0.05)
+        self.osSpin.setToolTip('dz = pi / (oversample * q_max). 1.0 cannot represent off-lattice '
+                               'interfaces (measured chi2/N 7.5 vs 0.8 on synthetic data); 1.25 '
+                               'was the measured sweet spot; >= 1.4 rails sigma and degrades '
+                               'conditioning.')
+        f.addRow('grid oversample', self.osSpin)
+        self.sigLo = self._dspin(0.3, 10, 1.0, 2, 0.1); self.sigHi = self._dspin(1, 20, 8.0, 2, 0.5)
+        f.addRow('sigma min / max (A)', self._pair(self.sigLo, self.sigHi))
+        self.kmaxSpin = QSpinBox(); self.kmaxSpin.setRange(0, 60); self.kmaxSpin.setValue(0)
+        self.kmaxSpin.setSpecialValueText('auto')
+        self.kmaxSpin.setToolTip('largest grid size tried. auto = model order by Parratt AIC: start at the '
+                                 'Patterson floor ceil(span/dz) and stop after 3 grid sizes that do not improve '
+                                 'the best AIC by 2 (hard cap 3x the floor). The Patterson span is a floor only: '
+                                 'it measures the strongest steps, not a protein film\'s gradual tail.')
+        f.addRow('K max', self.kmaxSpin)
+        self.ysLo = self._dspin(0.1, 1.0, 0.95, 3, 0.01); self.ysHi = self._dspin(1.0, 10.0, 1.10, 3, 0.01)
+        self.ysLo.setToolTip('bounds on the profiled intensity scale in every Parratt fit. A free scale runs away '
+                             'on grids that are too small (1.2-1.4) and keeps the model order growing.')
+        f.addRow('scale min / max', self._pair(self.ysLo, self.ysHi))
+        self.famChk = QCheckBox('exact families (zero flips of the Parratt amplitude)')
+        self.famChk.setChecked(True)
+        self.famChk.setToolTip('for the best distinct parents, every flip of the complex zeros of the reflection '
+                               'amplitude: partners with the same |r| at every q, inverted onto the grid and polished')
+        self.famSpin = QSpinBox(); self.famSpin.setRange(1, 20); self.famSpin.setValue(3)
+        self.famSpin.setToolTip('number of distinct parents whose exact family is enumerated')
+        f.addRow(self._pair(self.famChk, self.famSpin))
+        self.qoffSpin = self._dspin(0, 0.01, 1e-3, 5, 1e-4); f.addRow('|qoff| max', self.qoffSpin)
+        self.rhoLo = self._dspin(-1, 5, -0.02, 3); self.rhoHi = self._dspin(0, 5, 0.62, 3)
+        self.rhoHi.setToolTip('upper density bound of the grid cells. Follows the bulks (0.62, or the densest '
+                              'bulk + 0.15 for a substrate such as Si or quartz) until you edit it.')
+        self._rhohi_user = False
+        self.rhoHi.editingFinished.connect(lambda: setattr(self, '_rhohi_user', True))
+        self.rtSpin.valueChanged.connect(self._auto_rho_hi)
+        self.rbSpin.valueChanged.connect(self._auto_rho_hi)
+        f.addRow('rho window', self._pair(self.rhoLo, self.rhoHi))
+        self.acceptSpin = self._dspin(0, 1000, 10.0, 1, 1.0)
+        self.acceptSpin.setToolTip('accept certified minima with AIC = chi2 + 2(K+3) <= best + T*max(1, chi2/nu). '
+                                   'A convention, reported with every result.')
+        f.addRow('accept window T', self.acceptSpin)
+        self.tolSpin = self._dspin(0.001, 0.2, 0.01, 3, 0.005)
+        f.addRow('identity tol (e/A^3)', self.tolSpin)
+        self.auditSpin = QSpinBox(); self.auditSpin.setRange(0, 1024); self.auditSpin.setValue(64)
+        self.auditSpin.setToolTip('Sobol starts per K for the completeness audit (0 = off)')
+        f.addRow('audit starts / K', self.auditSpin)
+        self.polishSpin = QSpinBox(); self.polishSpin.setRange(10, 5000); self.polishSpin.setValue(600)
+        f.addRow('max members polished', self.polishSpin)
+        self.lateralCombo = QComboBox()
+        for _, t in LATERAL:
+            self.lateralCombo.addItem(t)
+        self.lateralCombo.setToolTip(
+            'Coherent: the result is the laterally AVERAGED profile. Incoherent: R is a sum of '
+            'domain reflectivities; any such curve also has single-profile "effective" solutions '
+            '(Fejer-Riesz), which are neither the average nor any phase. One curve cannot tell '
+            'the two apart.')
+        f.addRow('lateral regime', self.lateralCombo)
+        v.addWidget(g)
+
+        h = QHBoxLayout()
+        self.runBtn = QPushButton('Run'); self.runBtn.clicked.connect(self._run)
+        self.cancelBtn = QPushButton('Cancel'); self.cancelBtn.clicked.connect(self._cancel)
+        self.cancelBtn.setEnabled(False)
+        h.addWidget(self.runBtn); h.addWidget(self.cancelBtn)
+        v.addLayout(h)
+        self.prog = QProgressBar(); self.prog.setRange(0, 1000)
+        self.status = QLabel(''); self.status.setWordWrap(True)
+        v.addWidget(self.prog); v.addWidget(self.status)
+        h = QHBoxLayout()
+        for txt, fn in (('Load...', self._load), ('Save...', self._save), ('Export EDPs...', self._export)):
+            bb = QPushButton(txt); bb.clicked.connect(fn); h.addWidget(bb)
+        v.addLayout(h)
+        v.addStretch(1)
+        return w
+
+    def _detect_seams(self):
+        p = self.prep
+        if p is None or ES_SEAMS is None:
+            return
+        try:
+            found = ES_SEAMS.detect(p.q, p.r, p.e, self.rtSpin.value(), self.rbSpin.value(), self.eSpin.value())
+        except Exception as ex:                  # noqa: BLE001
+            self.status.setText('seam detection failed: %s' % ex)
+            return
+        self.seamEdit.setText(', '.join('%.5g' % x for x in found))
+        self.status.setText('%d seam(s) detected from the error column -- check them on the reflectivity plot'
+                            % len(found))
+
+    def _seams(self):
+        """The seams to model, or None (sidecar in use, unticked, or none listed)."""
+        if self.prep is not None and self.prep.C is not None:
+            return None
+        if not self.seamChk.isChecked():
+            return None
+        out = []
+        for t in self.seamEdit.text().replace(';', ',').split(','):
+            t = t.strip()
+            if t:
+                try:
+                    out.append(float(t))
+                except ValueError:
+                    pass
+        return sorted(out) or None
+
+    def _pair(self, a, b):
+        w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(a); h.addWidget(b)
+        return w
+
+    def _build_centre(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        top = QSplitter(Qt.Horizontal)
+        self.views = QTabWidget()
+        self.edpPlot = pg.PlotWidget() if pg else QWidget()
+        self.rPlot = pg.PlotWidget() if pg else QWidget()
+        self.patPlot = pg.PlotWidget() if pg else QWidget()
+        if pg:
+            self.edpPlot.setLabel('bottom', 'z (A)'); self.edpPlot.setLabel('left', 'rho (e/A^3)')
+            self.rPlot.setLabel('bottom', 'q (1/A)'); self.rPlot.setLabel('left', 'R/R_F')
+            self.rPlot.setLogMode(False, True)
+            self.patPlot.setLabel('bottom', 'z (A)'); self.patPlot.setLabel('left', 'G(z)')
+        self.report = QTextEdit(); self.report.setReadOnly(True)
+        self.views.addTab(self.edpPlot, 'EDPs')
+        self.views.addTab(self.rPlot, 'Reflectivity')
+        self.views.addTab(self.patPlot, 'Patterson')
+        self.views.addTab(self.report, 'Report')
+        top.addWidget(self.views)
+        right = QWidget(); rv = QVBoxLayout(right)
+        self.showAll = QCheckBox('show every endpoint (saddles, uncertified, outside window)')
+        self.showAll.stateChanged.connect(self._fill_table)
+        rv.addWidget(self.showAll)
+        self.table = QTableWidget()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.itemSelectionChanged.connect(self._selected_changed)
+        rv.addWidget(self.table)
+        top.addWidget(right)
+        top.setStretchFactor(0, 3)
+        top.setStretchFactor(1, 2)
+        vs = QSplitter(Qt.Vertical)
+        vs.addWidget(top)
+        vs.addWidget(self._build_fit_tab())
+        vs.setStretchFactor(0, 3)
+        vs.setStretchFactor(1, 2)
+        v.addWidget(vs)
+        return w
+
+    def _build_fit_tab(self):
+        g = QGroupBox('Fit the current model to the EDPs (z-space), then push one to the main window')
+        v = QVBoxLayout(g)
+        self.fitInfo = QLabel(''); self.fitInfo.setWordWrap(True)
+        v.addWidget(self.fitInfo)
+        h = QHBoxLayout()
+        self.resizeChk = QCheckBox('layer count from each EDP (resize the table on push)')
+        self.resizeChk.setChecked(True)
+        self.weightCombo = QComboBox(); self.weightCombo.addItems(['uniform', 'band (1/sigma_rho)'])
+        self.weightCombo.setToolTip('uniform was measured best: band weighting and data-metric '
+                                    'whitening gave worse reflectivity chi2 of the box fits')
+        self.blurSpin = self._dspin(0, 10, 0.0, 2, 0.5)
+        self.blurSpin.setToolTip('Gaussian blur (A) of the MODEL EDP before comparison: use for PDB '
+                                 'templates whose detail is finer than pi/q_max')
+        self.refineChk = QCheckBox('refine each against R (on a copy)'); self.refineChk.setChecked(True)
+        self.fitBtn = QPushButton('Fit all distinct EDPs'); self.fitBtn.clicked.connect(self._fit_all)
+        for wdg in (self.resizeChk, QLabel('weights'), self.weightCombo, QLabel('blur'), self.blurSpin,
+                    self.refineChk, self.fitBtn):
+            h.addWidget(wdg)
+        h.addStretch(1)
+        v.addLayout(h)
+        self.fitTable = QTableWidget()
+        self.fitTable.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.fitTable.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.fitTable.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.fitTable.itemSelectionChanged.connect(self._fit_selected)
+        v.addWidget(self.fitTable)
+        h = QHBoxLayout()
+        self.useRefined = QCheckBox('push the R-refined values'); self.useRefined.setChecked(True)
+        self.pushBtn = QPushButton('Push to main window'); self.pushBtn.clicked.connect(lambda: self._push(False))
+        self.pushFitBtn = QPushButton('Push + fit in main window'); self.pushFitBtn.clicked.connect(lambda: self._push(True))
+        self.revertBtn = QPushButton('Revert push'); self.revertBtn.clicked.connect(self._do_revert)
+        self.revertBtn.setEnabled(False)
+        for wdg in (self.useRefined, self.pushBtn, self.pushFitBtn, self.revertBtn):
+            h.addWidget(wdg)
+        h.addStretch(1)
+        v.addLayout(h)
+        return g
+
+    # ================================================================ settings =====
+    def _settings(self):
+        return ES_RES.Settings(rho_top=self.rtSpin.value(), rho_bottom=self.rbSpin.value(), E=self.eSpin.value(),
+                               qmin=(self.qminSpin.value() or None), oversample=self.osSpin.value(),
+                               K_max=(self.kmaxSpin.value() or None),
+                               ys_lo=self.ysLo.value(), ys_hi=self.ysHi.value(),
+                               exact_family=self.famChk.isChecked(), family_parents=self.famSpin.value(),
+                               seams=self._seams(), seam_step=self.seamStep.value() / 100.0,
+                               seam_step_auto=self.seamAuto.isChecked(),
+                               sig_lo=self.sigLo.value(), sig_hi=self.sigHi.value(),
+                               qoff_max=self.qoffSpin.value(), rho_lo=self.rhoLo.value(), rho_hi=self.rhoHi.value(),
+                               accept_T=self.acceptSpin.value(), dedup_tol=self.tolSpin.value(),
+                               audit_n=self.auditSpin.value(), max_polish=self.polishSpin.value(),
+                               lateral=LATERAL[self.lateralCombo.currentIndex()][0])
+
+    # ================================================================ running ======
+    def _start_thread(self, fn, done, what):
+        self._worker = _Worker(fn)
+        self._thread = QThread(self)
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.progress.connect(self._on_progress)
+        self._worker.finished.connect(done)
+        self._worker.failed.connect(lambda msg: self._on_failed(msg, what))
+        self._worker.finished.connect(self._thread.quit)
+        self._worker.failed.connect(self._thread.quit)
+        self._set_busy(True)
+        self._thread.start()
+
+    def _set_busy(self, busy):
+        self.runBtn.setEnabled(not busy)
+        self.fitBtn.setEnabled(not busy)
+        self.cancelBtn.setEnabled(busy)
+        for b in (self.pushBtn, self.pushFitBtn):
+            b.setEnabled(not busy)
+
+    def _on_progress(self, f, msg):
+        self.prog.setValue(int(1000 * f))
+        self.status.setText(msg)
+
+    def _on_failed(self, msg, what):
+        self._set_busy(False)
+        if msg == 'cancelled':
+            self.status.setText('%s cancelled' % what)
+            return
+        self.status.setText('%s failed' % what)
+        QMessageBox.warning(self, '%s failed' % what, msg, QMessageBox.Ok)
+
+    def _cancel(self):
+        if self._worker is not None:
+            self._worker.cancelled = True
+
+    def _run(self):
+        why = self._not_ready()
+        if why:
+            QMessageBox.information(self, 'Not available', why, QMessageBox.Ok)
+            return
+        p = self.prep
+        st = self._settings()
+        q, r, e = p.q.copy(), p.r.copy(), p.e.copy()
+        C = None if p.C is None else p.C.copy()
+        if (st.rho_top, st.rho_bottom, st.E) != (p.rho_top, p.rho_bottom, p.E) and p.normalised_here:
+            # the Fresnel division must use the bulks/energy the user set
+            from edpscan import parratt as PP
+            rf_old = PP.fresnel(q, p.rho_top, p.rho_bottom, PP.lam_from_E(p.E))
+            rf_new = PP.fresnel(q, st.rho_top, st.rho_bottom, PP.lam_from_E(st.E))
+            f = rf_old / rf_new
+            r, e = r * f, e * f
+            if C is not None:
+                C = C * f[:, None] * f[None, :]
+        name = os.path.basename(p.path)
+        self.fits = []
+        self._start_thread(lambda prog, canc: ES_SCAN.run_scan(q, r, e, st, dataset=name, progress=prog, C=C,
+                                                               cancel=canc),
+                           self._scan_done, 'Enumeration')
+
+    def _scan_done(self, res):
+        self._set_busy(False)
+        self.res = res
+        self.prog.setValue(1000)
+        s = res.summary()
+        self.status.setText('%d certified minima accepted, %d distinct (tol %.3g)  -- %.0f s'
+                            % (s['n_accepted'], s['n_distinct'], res.settings.dedup_tol, res.timings['total']))
+        self._show_result()
+
+    # ================================================================ display ======
+    def _rows(self):
+        if self.res is None:
+            return []
+        if self.showAll.isChecked():
+            return sorted(range(len(self.res.minima)), key=lambda i: self.res.aic(self.res.minima[i]))
+        return list(self.res.reps)
+
+    def _fill_table(self):
+        res = self.res
+        rows = self._rows()
+        cols = ['chi2/N', 'chi2/N (error column)', 'dAIC', 'K', 'sigma', 'qoff', 'yscale', 'label', 'origin',
+                'family', 'n', 'flags']
+        self.table.blockSignals(True)
+        self.table.clear()
+        self.table.setColumnCount(len(cols))
+        self.table.setHorizontalHeaderLabels(cols)
+        self.table.setRowCount(len(rows))
+        if res is None:
+            self.table.blockSignals(False)
+            return
+        bm = res.best_minimum
+        best = res.aic(bm) if bm is not None else 0.0
+        acc = set(res.accepted)
+        csize = {}
+        for i in res.accepted:
+            csize[res.minima[i].cluster] = csize.get(res.minima[i].cluster, 0) + 1
+        for r_, i in enumerate(rows):
+            m = res.minima[i]
+            cd = getattr(m, 'chi2_diag', float('nan'))
+            vals = ['%.4f' % (m.chi2 / len(res.q)), '%.4f' % (cd / len(res.q)) if np.isfinite(cd) else '',
+                    '%.2f' % (res.aic(m) - best), str(m.K), '%.2f' % m.sigma,
+                    '%+.5f' % m.qoff, '%.3f' % m.yscale, m.label + ('' if m.converged else ' (unconv)'),
+                    m.origin, self._family_text(i, m), str(csize.get(m.cluster, '')) if i in acc else '',
+                    ', '.join(m.flags)]
+            for c, t in enumerate(vals):
+                it = QTableWidgetItem(t)
+                it.setData(Qt.UserRole, i)
+                if i not in acc:
+                    it.setForeground(QColor('#909090'))
+                if 'audit-only' in m.flags:
+                    it.setBackground(QColor('#ffe0e0'))
+                self.table.setItem(r_, c, it)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.blockSignals(False)
+        if rows:
+            self.table.selectRow(0)
+
+    def _family_text(self, i, m):
+        """'#p' for a parent, '#p:pattern' for an exact partner, '' otherwise."""
+        fam = getattr(m, 'family', -1)
+        if fam is None or fam < 0:
+            return ''
+        pat = getattr(m, 'pattern', '')
+        return '#%d' % fam if (i == fam or not pat) else '#%d:%s' % (fam, pat)
+
+    def _current_index(self):
+        it = self.table.selectedItems()
+        return it[0].data(Qt.UserRole) if it else None
+
+    def _zgrid(self):
+        res = self.res
+        L = max(m.K * m.dz for m in res.minima) if res.minima else 40.0
+        pad = 4.0 * res.settings.sig_hi
+        return np.arange(-pad, L + pad, res.dz / ES_SCAN.SAMPLES_PER_CELL)
+
+    def _aligned_profiles(self, idx, z):
+        """profiles on z, each shifted (whole cells) onto the best representative."""
+        res = self.res
+        out = {}
+        ref = None
+        ms = ES_SCAN.SAMPLES_PER_CELL * (max(m.K for m in res.minima) + 1)
+        for i in idx:
+            p = ES_SCAN.profile_of(res, res.minima[i], z)
+            if ref is None:
+                ref = p
+                out[i] = (p, 0)
+                continue
+            sh = ES_FAM.best_shift(ref, p, ms, ES_SCAN.SAMPLES_PER_CELL)
+            out[i] = (p, sh)
+        return out
+
+    @staticmethod
+    def _shifted(p, sh):
+        if sh > 0:
+            return np.concatenate([np.full(sh, p[0]), p[:-sh]])
+        if sh < 0:
+            return np.concatenate([p[-sh:], np.full(-sh, p[-1])])
+        return p
+
+    def _show_result(self):
+        self._fill_table()
+        self._draw_patterson()
+        self._write_report()
+        self._refresh_fit_tab()
+
+    def _selected_changed(self):
+        i = self._current_index()
+        if i is None or self.res is None:
+            return
+        self._draw_edps(i)
+        self._draw_reflectivity(i)
+
+    def _draw_edps(self, sel):
+        res = self.res
+        self.edpPlot.clear()
+        z = self._zgrid()
+        idx = list(res.reps)
+        if sel not in idx:
+            idx = idx + [sel]
+        al = self._aligned_profiles(idx, z)
+        prof = {i: self._shifted(p, sh) for i, (p, sh) in al.items()}
+        acc = [prof[i] for i in res.reps if i in prof]
+        if acc:
+            lo = np.min(acc, axis=0); hi = np.max(acc, axis=0)
+            c1 = self.edpPlot.plot(z, lo, pen=None); c2 = self.edpPlot.plot(z, hi, pen=None)
+            self.edpPlot.addItem(pg.FillBetweenItem(c1, c2, brush=pg.mkBrush(120, 120, 200, 50)))
+        for i in res.reps:
+            if i != sel:
+                self.edpPlot.plot(z, prof[i], pen=pg.mkPen(150, 150, 150, 160, width=1))
+        m = res.minima[sel]
+        band = ES_SCAN.band_of(res, m, z)
+        band = self._shifted(band, al[sel][1])
+        pb1 = self.edpPlot.plot(z, prof[sel] - band, pen=None)
+        pb2 = self.edpPlot.plot(z, prof[sel] + band, pen=None)
+        self.edpPlot.addItem(pg.FillBetweenItem(pb1, pb2, brush=pg.mkBrush(230, 80, 40, 80)))
+        self.edpPlot.plot(z, prof[sel], pen=pg.mkPen(220, 60, 20, width=2.5))
+        lab = 'effective profiles (not structures)' if res.settings.lateral != 'coherent' else \
+            'laterally averaged EDPs consistent with the data'
+        self.edpPlot.setTitle('%s -- %d distinct; grey band = envelope, red = selected +/- 1 sigma'
+                              % (lab, len(res.reps)))
+
+    def _draw_reflectivity(self, sel):
+        res = self.res
+        self.rPlot.clear()
+        self.rPlot.plot(res.q, np.maximum(res.r, 1e-12), pen=None, symbol='o', symbolSize=5,
+                        symbolBrush=pg.mkBrush(30, 30, 30))
+        m = res.minima[sel]
+        for sq in (res.settings.seams or []):
+            if res.q.min() <= sq <= res.q.max():
+                self.rPlot.addItem(pg.InfiniteLine(sq, angle=90, pen=pg.mkPen(150, 150, 150, style=Qt.DotLine)))
+        qq = np.linspace(res.q.min(), res.q.max(), 400)
+        self.rPlot.plot(qq, np.maximum(ES_SCAN.model_of(res, m, qq), 1e-12), pen=pg.mkPen(220, 60, 20, width=2))
+        cd = getattr(m, 'chi2_diag', float('nan'))
+        self.rPlot.setTitle('chi2/N %.4f%s (K=%d, sigma %.2f, qoff %+.5f, yscale %.3f)'
+                            % (m.chi2 / len(res.q),
+                               (' [%.3f on the error column]' % (cd / len(res.q))) if np.isfinite(cd) else '',
+                               m.K, m.sigma, m.qoff, m.yscale))
+
+    def _draw_patterson(self):
+        res = self.res
+        self.patPlot.clear()
+        z, G = np.asarray(res.patterson_z), np.asarray(res.patterson_G)
+        k = z <= max(3 * res.span, 60)
+        self.patPlot.plot(z[k], G[k], pen=pg.mkPen(40, 40, 160, width=1.5))
+        self.patPlot.addItem(pg.InfiniteLine(res.span, angle=90, pen=pg.mkPen(200, 0, 0, style=Qt.DashLine)))
+        self.patPlot.setTitle('Patterson of R/R_F; dashed = span %.1f A (outermost peak)' % res.span)
+
+    def _write_report(self):
+        res = self.res
+        s = res.summary()
+        L = ['<h3>%s</h3>' % s['dataset'],
+             '<b>%d distinct EDPs</b> (identity: translation-aligned max |drho| &le; %.3g e/A^3) from '
+             '%d accepted certified minima.' % (s['n_distinct'], res.settings.dedup_tol, s['n_accepted']),
+             'q %.4f..%.4f (%d points), grid dz = %.3f A (oversample %.2f), K = %s, Patterson span %.1f A.'
+             % (s['q_min'], s['q_max'], s['n_points'], s['dz'], s['oversample'], s['K'], s['span']),
+             'chi2/N spread of the accepted set: %.4f..%.4f (dchi2 %.2f); accepted when AIC = chi2 + 2(K+3) '
+             '&le; %.1f (best + T).' % (s['chi2n_spread'][0], s['chi2n_spread'][1], s['dchi2_spread'],
+                                       s['window_aic'])]
+        a = res.audit.get('summary') or {}
+        if a:
+            L.append('Distinct count vs identity tolerance: %s -- a count is only meaningful with its '
+                     'tolerance.' % ', '.join('%s: %d' % kv for kv in a.get('dedup_sweep', {}).items()))
+            if a.get('distinct_per_K'):
+                L.append('Distinct EDPs per grid size: %s -- larger grids carry more freedom, so the count '
+                         'grows with K.' % ', '.join('K %s: %d' % kv for kv in a['distinct_per_K'].items()))
+        L.append('Audit: %d Sobol starts%s; accepted minima found ONLY by the audit: %d.'
+                 % (res.audit.get('n', 0), ' (on every K tried: nothing certified)' if res.audit.get('uncertified_run')
+                    else '', a.get('audit_only_accepted', 0)))
+        mo = res.audit.get('model_order')
+        if mo:
+            aic = mo.get('aic', {})
+            L.append('Model order (Parratt AIC, scale in [%s, %s]): %s. K* = %s, kept K = %s; floor %s (Patterson), '
+                     'hard cap %s%s.'
+                     % (mo.get('ys_bounds', [None, None])[0], mo.get('ys_bounds', [None, None])[1],
+                        ', '.join('K %s: %.1f' % (k, v) for k, v in sorted(aic.items(), key=lambda kv: int(kv[0]))),
+                        mo.get('K_star'), mo.get('kept'), mo.get('K_floor'), mo.get('K_hard'),
+                        ' -- REACHED (raise K max)' if mo.get('reached_cap') else ''))
+        for fs in res.audit.get('families') or []:
+            L.append('Exact family of #%d (K=%d): %d flip units (%d not tracked), %d patterns; %d exact and %d near '
+                     'inversions (residual max %.3g/pt); %d physical partners, %d new, %d already found by the '
+                     'enumeration. Largest dynamical zero shift %.4f 1/A.'
+                     % (fs['parent'], fs['K'], fs['units'], fs['lost'], fs['patterns'], fs['inverted'],
+                        fs.get('near', fs['inverted']) - fs['inverted'], fs['max_resid'], fs['physical'],
+                        fs['added'], fs['matched'], fs['zero_shift']))
+        kp = res.audit.get('k_probe')
+        if kp:                                     # files written by v1
+            L.append('(v1 file) K cap %d; probed K = %s beyond it: best kinematic AIC change %+.1f.'
+                     % (kp['cap'], kp['probed'], -kp['gain_aic']))
+        if res.settings.seams:
+            si = res.audit.get('seam_step')
+            L.append('Scan seams modelled at q = %s, step %.2f %% per seam (%s).'
+                     % (', '.join('%.4f' % x for x in res.settings.seams), 100 * res.settings.seam_step,
+                        ('estimated from the data; starting value %.2f %%' % (100 * si['prior'])) if si else 'fixed'))
+        labs = [m.label for m in res.minima]
+        L.append('All endpoints: %s.' % ', '.join('%s %d' % (l, labs.count(l)) for l in sorted(set(labs))))
+        L.append('Timings: %s.' % ', '.join('%s %.0f s' % kv for kv in res.timings.items()))
+        if res.settings.lateral != 'coherent':
+            L.append('<b style="color:#b00000">Lateral regime "%s": these are EFFECTIVE profiles. An incoherent '
+                     'mixture always has single-profile solutions with the same kinematic |F|^2; they are '
+                     'neither the area average nor any phase. Fitting a model to them is disabled.</b>'
+                     % res.settings.lateral)
+        for w in res.warnings:
+            L.append('<span style="color:#a05000">warning: %s</span>' % w)
+        L.append('<i>Every listed EDP is a curvature-certified local minimum (full finite-difference '
+                 'Hessian, Newton decrement &le; %.0e) of a smooth Parratt objective on a fixed grid. Exact '
+                 'partners (family column: parent and flip pattern) have the same |r(q)| at every q as their parent '
+                 '-- the data cannot tell them apart; "~" marks a partner only nearly representable on this grid.</i>'
+                 % 1e-3)
+        self.report.setHtml('<br>'.join(L))
+
+    # ================================================================ EDP fit ======
+    def _func(self):
+        fit = getattr(self.host, 'fit', None)
+        return getattr(fit, 'func', None) if fit is not None else None
+
+    def _refresh_fit_tab(self):
+        f = self._func()
+        if f is None or ES_AD is None:
+            self.fitInfo.setText('No model selected.')
+            self.fitBtn.setEnabled(False)
+            return
+        ad = ES_AD.adapter_for(f)
+        kind = type(f).__name__
+        lateral = self.res.settings.lateral if self.res is not None else LATERAL[self.lateralCombo.currentIndex()][0]
+        can_resize = kind in ES_AD.LAYER_MODELS
+        self.resizeChk.setEnabled(can_resize)
+        if not can_resize:
+            self.resizeChk.setChecked(False)
+        msg = 'Model <b>%s</b>: %s.' % (kind, ad.describe())
+        if kind in ES_AD.MIXTURE_MODELS:
+            msg += (' The fit compares the model\'s AREA-AVERAGED EDP; the split into phases is not '
+                    'determined by one curve -- read the per-phase parameters as unidentified.')
+        ok = self.res is not None and lateral == 'coherent'
+        if lateral != 'coherent':
+            msg += ' <b>Disabled: the lateral regime is "%s", so the enumerated profiles are effective ' \
+                   'profiles, not structures.</b>' % lateral
+        if not can_resize:
+            msg += ' The layer table is used as is (no resizing for this model).'
+        self.fitInfo.setText(msg)
+        self.fitBtn.setEnabled(ok)
+
+    def _native(self):
+        """(q, y, err) in the MODEL's own convention, for the reflectivity check."""
+        from fastscan.core import active_arrays
+        fname = self.host.sfnames[-1]
+        q, y, e = active_arrays(self.host.fit, self.host.xmin[fname], self.host.xmax[fname])
+        st = self.res.settings
+        qmin = st.qmin if st.qmin is not None else self.res.q.min()
+        k = (q >= qmin - 1e-12) & (q <= self.res.q.max() + 1e-12)
+        p = self.prep
+        if getattr(self.res, 'C', None) is not None and p is not None and p.C_native is not None \
+                and len(p.C_native) == len(q):
+            from edpscan.grid import Noise
+            return q[k], y[k], Noise(C=p.C_native[np.ix_(k, k)])
+        return q[k], y[k], np.maximum(e[k], 1e-12)
+
+    def _fit_all(self):
+        if self.res is None:
+            return
+        f = self._func()
+        if f is None:
+            return
+        func = copy.deepcopy(f)
+        params = copy.deepcopy(self.host.fit.fit_params)
+        func.params = params
+        z = self._zgrid()
+        native = self._native()
+        resize = self.resizeChk.isChecked() and self.resizeChk.isEnabled()
+        weighting = 'uniform' if self.weightCombo.currentIndex() == 0 else 'band'
+        blur = self.blurSpin.value()
+        refine = self.refineChk.isChecked()
+        res = self.res
+        job = lambda prog, canc: ES_FIT.fit_family(func, params, res, z, native=native, weighting=weighting,
+                                                   resize=resize, blur_sigma=blur, progress=prog, cancel=canc,
+                                                   refine=refine)
+        if ES_AD.adapter_for(f).thread_safe:
+            self._start_thread(job, self._fits_done, 'EDP fit')
+        else:
+            # XPR: one process-wide Julia slot. Run on the GUI thread WITHOUT processEvents,
+            # so no plot refresh can reload the backend mid-fit.
+            QApplication.setOverrideCursor(QCursor(Qt.WaitCursor))
+            try:
+                self._fits_done(job(None, None))
+            except Exception:                    # noqa: BLE001
+                QMessageBox.warning(self, 'EDP fit failed', traceback.format_exc()[-3000:], QMessageBox.Ok)
+            finally:
+                QApplication.restoreOverrideCursor()
+
+    def _fits_done(self, fits):
+        self._set_busy(False)
+        self.fits = fits or []
+        nR = len(self.res.q)
+        cols = ['target chi2/N', 'N layers', 'EDP rms', 'EDP-fit label', 'R chi2/N (EDP params)',
+                'R chi2/N refined', 'railed', 'notes']
+        self.fitTable.blockSignals(True)
+        self.fitTable.clear()
+        self.fitTable.setColumnCount(len(cols))
+        self.fitTable.setHorizontalHeaderLabels(cols)
+        self.fitTable.setRowCount(len(self.fits))
+        order = sorted(range(len(self.fits)),
+                       key=lambda k: (self.fits[k].chi2_R_refined if self.fits[k].chi2_R_refined is not None
+                                      else (self.fits[k].chi2_R or np.inf)))
+        self._fit_order = order
+        for r_, k in enumerate(order):
+            ft = self.fits[k]
+            m = self.res.minima[ft.target_index]
+            vals = ['%.4f' % (m.chi2 / nR), str(ft.n_layers), '%.4f' % ft.rms, ft.label,
+                    '' if ft.chi2_R is None else '%.3f' % (ft.chi2_R / nR),
+                    '' if ft.chi2_R_refined is None else '%.3f' % (ft.chi2_R_refined / nR),
+                    ', '.join(ft.railed), '; '.join(ft.notes)]
+            for c, t in enumerate(vals):
+                it = QTableWidgetItem(t)
+                it.setData(Qt.UserRole, k)
+                self.fitTable.setItem(r_, c, it)
+        self.fitTable.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.fitTable.blockSignals(False)
+        if self.fits:
+            self.fitTable.selectRow(0)
+        sp = ES_FIT.spread(self.fits)
+        self.status.setText('%d EDP fits; parameters pinned across the family (std): %s' % (
+            len(self.fits), ', '.join('%s %.3g' % (k.replace('__', ''), v['std']) for k, v in list(sp.items())[:8])))
+
+    def _fit_selected(self):
+        it = self.fitTable.selectedItems()
+        if not it or self.res is None:
+            return
+        ft = self.fits[it[0].data(Qt.UserRole)]
+        # select the target EDP in the solution table and overlay the model's EDP
+        for r_ in range(self.table.rowCount()):
+            if self.table.item(r_, 0).data(Qt.UserRole) == ft.target_index:
+                self.table.selectRow(r_)
+                break
+        try:
+            ad = ES_AD.adapter_for(ft.func)
+            pr = copy.deepcopy(ft.func.params)
+            vals = ft.refined if (self.useRefined.isChecked() and ft.refined) else ft.values
+            for k, v in vals.items():
+                if k in pr:
+                    pr[k].value = v
+            z = self._zgrid()
+            al = self._aligned_profiles([self.res.reps[0], ft.target_index], z)
+            sh = al[ft.target_index][1]
+            self.edpPlot.plot(z, self._shifted(ad.edp(pr, z - ft.z0), sh),
+                              pen=pg.mkPen(20, 120, 20, width=2, style=Qt.DashLine))
+        except Exception:                        # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------------ push -------
+    def _selected_fit(self):
+        it = self.fitTable.selectedItems()
+        return self.fits[it[0].data(Qt.UserRole)] if it else None
+
+    def _tables(self):
+        h = self.host
+        t = [h.sfitParamTableWidget]
+        for k in range(h.mfitParamTabWidget.count()):
+            t.append(h.mfitParamTableWidget[h.mfitParamTabWidget.tabText(k)])
+        return t
+
+    def _resize_layers(self, n_rows):
+        """Drive the host's own add/remove machinery on the first layer tab."""
+        h = self.host
+        h.mfitParamTabWidget.setCurrentIndex(0)
+        mkey = h.mfitParamTabWidget.tabText(0)
+        # The host REBUILDS the table widget on every add/remove (update_plot ->
+        # update_mfit_parameters_new), so the widget must be re-fetched each time:
+        # selecting rows on a stale reference touches a deleted C++ object.
+        tab = lambda: h.mfitParamTableWidget[mkey]
+        guard = 0
+        while tab().rowCount() < n_rows and guard < 200:
+            guard += 1
+            n0 = tab().rowCount()
+            tab().clearSelection()
+            tab().setCurrentCell(1, 0)
+            h.add_mpar()
+            if tab().rowCount() == n0:
+                return False
+        while tab().rowCount() > n_rows and guard < 400:
+            guard += 1
+            n0 = tab().rowCount()
+            tab().clearSelection()
+            tab().setCurrentCell(1, 0)
+            h.remove_mpar()
+            if tab().rowCount() == n0:
+                return False
+        self._normalise_ties(mkey)
+        return tab().rowCount() == n_rows
+
+    def _normalise_ties(self, mkey):
+        """Re-impose the roughness ties after a resize. The host's row removal copies the
+        Parameter of the row below INCLUDING its expr, so with fix_sig the surviving
+        __<mkey>_sig_001 can end up tied to itself."""
+        fp = self.host.fit.fit_params
+        f = self._func()
+        n = self.host.mfitParamTableWidget[mkey].rowCount()
+        fix = bool(getattr(f, 'fix_sig', False))
+        for i in range(n):
+            name = '__%s_sig_%03d' % (mkey, i)
+            if name not in fp:
+                continue
+            want = ('__%s_sig_%03d' % (mkey, 1)) if (fix and i >= 2) else None
+            if fp[name].expr != want:
+                fp[name].set(expr=want)
+
+    def _snapshot(self):
+        h = self.host
+        fit = h.fit
+        mkey = h.mfitParamTabWidget.tabText(0) if h.mfitParamTabWidget.count() else None
+        rows = h.mfitParamTableWidget[mkey].rowCount() if mkey else None
+        full = {k: (p.value, p.vary, p.min, p.max, p.expr) for k, p in fit.fit_params.items()}
+        mN = dict(getattr(h, 'mpar_N', {}) or {})
+        return dict(values={k: v[0] for k, v in full.items()}, full=full, rows=rows, mpar_N=mN)
+
+    def _write_values(self, values):
+        h = self.host
+        fit = h.fit
+        tables = self._tables()
+        for t in tables:
+            try:
+                t.cellChanged.disconnect()
+            except Exception:                    # noqa: BLE001
+                pass
+        try:
+            for name, val in values.items():
+                if name in fit.fit_params and not fit.fit_params[name].expr:
+                    fit.fit_params[name].set(value=float(val))
+                if not name.startswith('__') and name in fit.params:
+                    fit.params[name] = float(val)
+            t = h.sfitParamTableWidget
+            for row in range(t.rowCount()):
+                key = t.item(row, 0).text()
+                if key in values and t.item(row, 1) is not None:
+                    t.item(row, 1).setText(h.format % fit.fit_params[key].value)
+            for k in range(h.mfitParamTabWidget.count()):
+                mkey = h.mfitParamTabWidget.tabText(k)
+                tab = h.mfitParamTableWidget[mkey]
+                for row in range(tab.rowCount()):
+                    for col in range(1, tab.columnCount()):
+                        pkey = tab.horizontalHeaderItem(col).text()
+                        name = '__%s_%s_%03d' % (mkey, pkey, row)
+                        if name in values and name in fit.fit_params and tab.item(row, col) is not None:
+                            v = fit.fit_params[name].value
+                            tab.item(row, col).setText(h.format % v)
+                            try:
+                                fit.params['__mpar__'][mkey][pkey][row] = v
+                            except Exception:    # noqa: BLE001
+                                pass
+                            try:
+                                h.mfitParamData[mkey][row][col] = v
+                            except Exception:    # noqa: BLE001
+                                pass
+        finally:
+            h.sfitParamTableWidget.cellChanged.connect(h.sfitParamChanged)
+            for k in range(h.mfitParamTabWidget.count()):
+                h.mfitParamTableWidget[h.mfitParamTabWidget.tabText(k)].cellChanged.connect(h.mfitParamChanged_new)
+        h.update_plot()
+
+    def _write_vary(self, src, bounds=None):
+        """Make the host's free set the one the EDP fit used (``src``: its Parameters), so
+        "Push + fit" refines what was fitted. Parameters tied by an expression on the host
+        keep their tie. A parameter this push FREES (it was fixed on the host, so the user
+        never set it up) also gets the bounds the EDP fit used (``bounds``): left at the
+        table's [0, inf), the main fit's leastsq drove a roughness to 0 and XLayers' erf
+        returned NaN (measured, NX DPPC). Parameters the user had freed keep their bounds.
+        Returns the names whose flag changed."""
+        fp = self.host.fit.fit_params
+        bounds = bounds or {}
+        changed = []
+        for k in src:
+            if k in fp and not fp[k].expr and not src[k].expr and bool(fp[k].vary) != bool(src[k].vary):
+                if src[k].vary and k in bounds:
+                    lo, hi = bounds[k]
+                    fp[k].set(vary=True, min=lo, max=hi, value=float(np.clip(fp[k].value, lo, hi)))
+                else:
+                    fp[k].set(vary=bool(src[k].vary))
+                changed.append(k)
+        self._sync_checkstates()
+        return changed
+
+    def _sync_checkstates(self):
+        """Make the vary checkboxes of the parameter tables match fit_params (with the
+        tables' cellChanged disconnected: a check-state change is a cell change)."""
+        h = self.host
+        tables = self._tables()
+        for t in tables:
+            try:
+                t.cellChanged.disconnect()
+            except Exception:                    # noqa: BLE001
+                pass
+        try:
+            self._sync_checkstates_body()
+        finally:
+            h.sfitParamTableWidget.cellChanged.connect(h.sfitParamChanged)
+            for k in range(h.mfitParamTabWidget.count()):
+                h.mfitParamTableWidget[h.mfitParamTabWidget.tabText(k)].cellChanged.connect(h.mfitParamChanged_new)
+
+    def _sync_checkstates_body(self):
+        h = self.host
+        fp = h.fit.fit_params
+        t = h.sfitParamTableWidget
+        for row in range(t.rowCount()):
+            key = t.item(row, 0).text()
+            if key in fp and t.item(row, 1) is not None:
+                t.item(row, 1).setCheckState(Qt.Checked if fp[key].vary else Qt.Unchecked)
+        for k in range(h.mfitParamTabWidget.count()):
+            mkey = h.mfitParamTabWidget.tabText(k)
+            tab = h.mfitParamTableWidget[mkey]
+            for row in range(tab.rowCount()):
+                for col in range(1, tab.columnCount()):
+                    name = '__%s_%s_%03d' % (mkey, tab.horizontalHeaderItem(col).text(), row)
+                    if name in fp and tab.item(row, col) is not None:
+                        tab.item(row, col).setCheckState(Qt.Checked if fp[name].vary else Qt.Unchecked)
+
+    def _host_yscale(self, ft, vals):
+        """Re-profile the pushed yscale over the MAIN WINDOW's own points. The tool fits
+        from 1.15 q_c up, but the main window usually also fits the critical-edge points
+        below that; a yscale profiled above the edge left those ~16 % off and the main fit
+        barely moved (NX DPPC, found by the stock-export session). Same error model as the
+        main fit's data: the attached covariance when the tool used it, else the error
+        column. Writes ``vals['yscale']``; returns a note (or '')."""
+        if 'yscale' not in vals:
+            return ''
+        try:
+            from fastscan.core import active_arrays
+            fname = self.host.sfnames[-1]
+            q, y, e = active_arrays(self.host.fit, self.host.xmin[fname], self.host.xmax[fname])
+            noise = np.maximum(e, 1e-12)
+            p = self.prep
+            if getattr(self.res, 'C', None) is not None and p is not None and p.C_native is not None \
+                    and len(p.C_native) == len(q):
+                from edpscan.grid import Noise
+                noise = Noise(C=p.C_native)
+            chi2, ys = ES_FIT.reflectivity_check(ft.func, vals, q, y, noise)
+            old = vals['yscale']
+            vals['yscale'] = float(old) * float(ys)
+            return 'yscale re-profiled over the main window (%d points): %.4f -> %.4f' % (len(q), old, vals['yscale'])
+        except Exception as exc:                 # degrade and report
+            return 'yscale not re-profiled over the main window (%s)' % exc
+
+    def _off_bounds(self, vals, ft, frac=1e-4):
+        """Move each value the push leaves FREE that sits exactly on a bound ``frac`` of its
+        range inside. lmfit's bound transform has zero slope on the bound, so the main
+        window's leastsq stalled at the pushed point (NX DPPC, 2026-12-14: sigma on 1 and a
+        density on 0.62, 22 evaluations, nothing moved; nudged, chi2 32208 -> 6882).
+        Returns the names moved."""
+        fp = self.host.fit.fit_params
+        src = ft.func.params
+        bounds = ft.bounds or {}
+        out = []
+        for k in list(vals):
+            if k not in src or not src[k].vary or src[k].expr:
+                continue
+            if k in bounds:
+                lo, hi = bounds[k]
+            elif k in fp:
+                lo, hi = fp[k].min, fp[k].max
+            else:
+                lo, hi = src[k].min, src[k].max
+            v = float(vals[k])
+            if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
+                eps = frac * (hi - lo)
+            else:
+                eps = frac * max(1.0, abs(v))
+            if np.isfinite(lo) and v < lo + eps:
+                vals[k] = lo + eps
+                out.append(k)
+            elif np.isfinite(hi) and v > hi - eps:
+                vals[k] = hi - eps
+                out.append(k)
+        return out
+
+    def _push(self, and_fit):
+        ft = self._selected_fit()
+        if ft is None:
+            QMessageBox.information(self, 'Nothing selected', 'Select an EDP fit first.', QMessageBox.Ok)
+            return
+        why = self._not_ready()
+        if why:
+            QMessageBox.information(self, 'Not available', why, QMessageBox.Ok)
+            return
+        if type(ft.func).__name__ != type(self._func()).__name__:
+            QMessageBox.warning(self, 'Model changed', 'The main window\'s model is no longer the one these '
+                                'EDP fits were made with.', QMessageBox.Ok)
+            return
+        vals = dict(ft.refined if (self.useRefined.isChecked() and ft.refined) else ft.values)
+        h = self.host
+        nudged = self._off_bounds(vals, ft)      # first: yscale is profiled for the values pushed
+        ys_note = self._host_yscale(ft, vals)
+        if nudged:
+            ys_note = (ys_note + '; ' if ys_note else '') + '%d value(s) moved 1e-4 of their range off a bound (%s)' % (
+                len(nudged), ', '.join(nudged))
+        snap = self._snapshot()
+        need_rows = None
+        if ft.n_layers is not None and type(ft.func).__name__ in ES_AD.LAYER_MODELS:
+            need_rows = ft.n_layers + 2
+        try:
+            resized = need_rows is not None and snap['rows'] != need_rows
+            if resized:
+                if not self._resize_layers(need_rows):
+                    raise RuntimeError('the layer table could not be resized to %d rows' % need_rows)
+            else:
+                # same shape: XModFit's own Undo Fit can restore it
+                h.oldParams = copy.copy(h.fit.params)
+                if h.fit.params.get('__mpar__'):
+                    h.oldmpar = copy.deepcopy(h.mfitParamData)
+            self._write_values(vals)
+            freed = self._write_vary(ft.func.params, ft.bounds)
+        except Exception:                        # noqa: BLE001
+            QMessageBox.warning(self, 'Push failed', traceback.format_exc()[-3000:], QMessageBox.Ok)
+            return
+        self._revert = snap
+        self.revertBtn.setEnabled(True)
+        self.status.setText('pushed (%s values, %s layers, %d free-flag change(s); %s)%s' % (
+            'R-refined' if (self.useRefined.isChecked() and ft.refined) else 'EDP-fit', ft.n_layers, len(freed),
+            ys_note or 'yscale as fitted',
+            '; the layer table was resized -- use "Revert push" (Undo Fit cannot undo a resize)'
+            if need_rows is not None and snap['rows'] != need_rows else
+            '; Undo Fit restores the values, "Revert push" also the free flags'))
+        if and_fit:
+            try:
+                h.doFit()
+            except Exception:                    # noqa: BLE001
+                QMessageBox.warning(self, 'The fit failed', traceback.format_exc()[-1500:], QMessageBox.Ok)
+
+    def _do_revert(self):
+        snap = self._revert
+        if snap is None:
+            return
+        try:
+            if snap['rows'] is not None:
+                # a main-window fit after the push resets the host's minimum row count to the
+                # current table (mpar_N), which would refuse the removal: restore it first
+                h = self.host
+                mkey = h.mfitParamTabWidget.tabText(0)
+                if getattr(h, 'mpar_N', None) is not None and mkey in snap.get('mpar_N', {}):
+                    h.mpar_N[mkey] = min(int(h.mpar_N.get(mkey, snap['rows'])), int(snap['mpar_N'][mkey]))
+                if not self._resize_layers(snap['rows']):
+                    raise RuntimeError('the layer table could not be restored to %d rows' % snap['rows'])
+            fp = self.host.fit.fit_params
+            for k, (v, vary, lo, hi, expr) in snap.get('full', {}).items():
+                if k in fp:
+                    fp[k].set(expr=None)
+                    fp[k].set(value=v, vary=vary, min=lo, max=hi)
+            for k, (v, vary, lo, hi, expr) in snap.get('full', {}).items():
+                if k in fp and expr:
+                    fp[k].set(expr=expr)
+            self._sync_checkstates()
+            self._write_values(snap['values'])
+        except Exception:                        # noqa: BLE001
+            QMessageBox.warning(self, 'Revert failed', traceback.format_exc()[-3000:], QMessageBox.Ok)
+            return
+        self._revert = None
+        self.revertBtn.setEnabled(False)
+        self.status.setText('reverted to the state before the push')
+
+    # ================================================================ files ========
+    def _load(self):
+        d = getattr(self.host, 'curDir', '') or ''
+        fn, _ = QFileDialog.getOpenFileName(self, 'Open an .edpscan result', d, 'EDP scan (*.edpscan)')
+        if not fn:
+            return
+        try:
+            self.res = ES_RES.load(fn)
+        except Exception:                        # noqa: BLE001
+            QMessageBox.warning(self, 'Could not load', traceback.format_exc()[-1500:], QMessageBox.Ok)
+            return
+        self.fits = []
+        self._show_result()
+
+    def _save(self):
+        if self.res is None:
+            return
+        d = ES_RES.default_path(self.prep.path) if self.prep else ''
+        fn, _ = QFileDialog.getSaveFileName(self, 'Save the result', d, 'EDP scan (*.edpscan)')
+        if fn:
+            ES_RES.save(self.res, fn)
+            self.status.setText('saved %s' % fn)
+
+    def _export(self):
+        if self.res is None:
+            return
+        d = os.path.splitext(ES_RES.default_path(self.prep.path))[0] + '_edps.txt' if self.prep else ''
+        fn, _ = QFileDialog.getSaveFileName(self, 'Export the distinct EDPs', d, 'Text (*.txt)')
+        if fn:
+            ES_RES.export_profiles(self.res, fn)
+            self.status.setText('exported %s' % fn)
+
+    def closeEvent(self, ev):
+        if self._worker is not None:
+            self._worker.cancelled = True
+        if self._thread is not None and self._thread.isRunning():
+            self._thread.quit()
+            self._thread.wait(3000)
+        QDialog.closeEvent(self, ev)

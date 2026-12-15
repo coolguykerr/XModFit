@@ -1,0 +1,705 @@
+"""Validation harness for the model-independent EDP enumerator (edpscan/).
+
+A  on-lattice kinematic data: the a-fit is exact, the family is complete (2^m) and
+   contains the truth.
+B  realistic synthetic (off-lattice 2-box, Parratt, 1 % noise): the best accepted EDP
+   is the truth to within 0.03 e/A^3, every accepted endpoint is certified, the audit
+   finds nothing the enumeration missed.
+C  real in-tree fixture (NX DPPC, handoff/36-walkthrough/data/new_rrf.txt): the run
+   completes, minima are certified and qoff is inside its bound.
+D  adapters: XLayers' analytic EDP == its own Model_EDP; Biphasic's coherent average ==
+   its own Total_EDP (aveed).
+E  EDP fit: XLayers recovers its own parameters and z0; the plateau proposal; a resized
+   layer function has the right shape and free set.
+F  guards (fake host): joint fit, multi-column, footprint model refused; raw R
+   normalised; Biphasic incoherent suggests the incoherent regime.
+G  the Parratt copy is identical to Functions/XRR/XLayers.parratt_numba.
+H  certification: FD Hessian vs an exact one; planted saddle / flat / railed cases;
+   saddle descent ends at a minimum.
+I  .edpscan round trip; text export.
+J  lateral regime: incoherent labelling warns; the incoherent sum is reproduced by a
+   single effective profile (the Fejer-Riesz consequence, measured).
+K  covariance (GLS): a diagonal C reproduces the independent-error path; the a-fit with a
+   correlated C is the explicit GLS solution; the NX DPPC sidecar assembles to the
+   exported error column and a sidecar run certifies its minima.
+L  seams without metadata: detection on the legacy NX file finds the three true joins;
+   the stitch covariance has the random-walk structure; on a synthetic multi-scan
+   measurement with injected level steps, detection finds every seam and modelling the
+   seams brings the kinematic AIC choice of K back to the clean value.
+
+Run:  "C:/Users/kerr/.conda/envs/cmc-py39/python.exe" validate_edpscan.py [--part ABC...]
+"""
+import os
+import sys
+import time
+import types
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+os.chdir(ROOT)
+for _p in (ROOT, os.path.join(ROOT, 'Functions')):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+try:                       # the local xraydb/ directory has no source: stub it (CLAUDE.md)
+    import xraydb as _xr
+    _real = hasattr(_xr, 'XrayDB')
+except Exception:
+    _real = False
+if not _real:
+    _m = types.ModuleType('xraydb')
+
+    class _XrayDB(object):
+        def __init__(self, *a, **k):
+            pass
+    _m.XrayDB = _XrayDB
+    _m.f0 = lambda *a, **k: np.array([1.0])
+    _m.atomic_number = lambda s: 1
+    _m.xray_delta_beta = lambda *a, **k: (0.0, 0.0, 0.0)
+    sys.modules['xraydb'] = _m
+
+from tests.harness import check, check_close, finish  # noqa: E402
+
+RT, RB = 0.0, 0.334
+
+
+def _parts():
+    if '--part' in sys.argv:
+        return set(sys.argv[sys.argv.index('--part') + 1].upper())
+    return set('ABCDEFGHIJKLMNO')
+
+
+def part_A():
+    print('Part A: on-lattice kinematic exactness')
+    from edpscan import grid as GR, family as FA
+    qmax = 0.55
+    dz = np.pi / qmax
+    q = np.linspace(0.026, qmax, 80)
+    grid = GR.Grid(4, dz, RT, RB)
+    g_true = np.array([0.30, 0.0, 0.0, 0.15, -0.116])
+    r = grid.kin_rrf(q, g_true, 3.0)
+    e = 0.01 * r + 1e-5
+    fit = GR.afit(q, r, e, grid, 3.0, 0.0)
+    a_true = np.array([np.sum(g_true[:len(g_true) - k] * g_true[k:]) for k in range(5)])
+    check('a-fit chi2 ~ 0', fit['chi2'] < 1e-12, '%.2e' % fit['chi2'])
+    check_close('a-fit recovers a', float(np.max(np.abs(fit['a'] - a_true))), 0.0, 1e-10)
+    check_close('yscale = 1', fit['yscale'], 1.0, 1e-9)
+    mem, m, info = FA.factor(fit['a'], grid.contrast)
+    check('family complete, |family| = 2^m = 8', info['family_complete'] and len(mem) == 8 and m == 3,
+          '|family| %d m %d' % (len(mem), m))
+    check('family contains the truth', min(np.max(np.abs(g - g_true)) for g in mem) < 1e-10)
+    off = GR.afit(q, r, e, grid, 2.9, 0.0)
+    check('sigma is identified (chi2 rises off the truth)', off['chi2'] > 1e2, '%.1f' % off['chi2'])
+
+
+def _synthetic(seed=7):
+    from edpscan import grid as GR
+    rng = np.random.default_rng(seed)
+    q = np.linspace(0.026, 0.55, 80)
+    tg = GR.Grid(2, 1.0, RT, RB)
+    tg.zpos = np.array([0.0, 15.0, 23.5]); tg.K = 2
+    st = np.array([0.30, 0.16, -0.126])
+    r0 = tg.parratt_rrf(q, st, 3.2, 0.0)
+    e = 0.01 * r0 + 2e-5
+    return q, r0 + rng.normal(0, e), e, tg, st
+
+
+def part_B():
+    print('Part B: realistic synthetic, full route')
+    from edpscan import scan as SC, results as RS, family as FA
+    q, r, e, tg, st = _synthetic()
+    s = RS.Settings(rho_top=RT, rho_bottom=RB, qmin=0.026, audit_n=8, max_polish=200)
+    t = time.time()
+    res = SC.run_scan(q, r, e, s)
+    print('    (%.0f s)' % (time.time() - t))
+    check('some minima accepted', len(res.accepted) > 0, '%d' % len(res.accepted))
+    check('every accepted endpoint is certified + converged',
+          all(res.minima[i].certified for i in res.accepted))
+    b = min((res.minima[i] for i in res.accepted), key=lambda m: m.chi2)
+    check('best chi2/N < 1 (truth 0.81)', b.chi2 / len(res.q) < 1.0, '%.3f' % (b.chi2 / len(res.q)))
+    z = np.arange(-40, 80, res.dz / SC.SAMPLES_PER_CELL)
+    pt = tg.profile(st, 3.2, z=z)
+    dev = min(FA.aligned_deviation(SC.profile_of(res, res.minima[i], z), pt, len(z) // 3, 1) for i in res.accepted)
+    check('an accepted EDP is the truth to 0.03 e/A^3', dev < 0.03, '%.4f' % dev)
+    a = res.audit.get('summary') or {}
+    check('audit found no accepted minimum the enumeration missed', a.get('audit_only_accepted', 1) == 0,
+          str(a))
+    check('summary carries q range, dz, K and spread',
+          all(k in res.summary() for k in ('q_min', 'q_max', 'dz', 'K', 'chi2n_spread')))
+    return res
+
+
+def part_C():
+    print('Part C: in-tree real fixture (NX DPPC)')
+    from edpscan import scan as SC, results as RS
+    path = os.path.join(ROOT, 'handoff', '36-walkthrough', 'data', 'new_rrf.txt')
+    if not os.path.isfile(path):
+        print('    fixture missing, part C skipped')
+        return
+    d = np.loadtxt(path)
+    s = RS.Settings(rho_top=RT, rho_bottom=RB, audit_n=0, max_polish=60)
+    res = SC.run_scan(d[:, 0], d[:, 1], d[:, 2], s, dataset='dppc')
+    check('DPPC: minima accepted', len(res.accepted) > 0, res.warnings and res.warnings[0] or '')
+    if res.accepted:
+        b = res.minima[res.accepted[0]]
+        check('DPPC: certified', b.certified, b.label)
+        check('DPPC: qoff inside its bound', abs(b.qoff) < s.qoff_max, '%+.5f' % b.qoff)
+        check('DPPC: yscale plausible', 0.85 < b.yscale < 1.25, '%.3f' % b.yscale)
+
+
+def _xlayers(q):
+    from Functions.XRR.XLayers import XLayers
+    mp = {'Model': {'Layers': ['top', 'tail', 'head', 'bottom'], 'd': [0.0, 15.0, 8.5, 1.0],
+                    'rho': [0.0, 0.30, 0.46, RB], 'mu': [0.0] * 4, 'sig': [0.0, 3.2, 3.2, 3.2]}}
+    return XLayers(x=q, mpar=mp, rrf=True, fix_sig=True)
+
+
+def part_D():
+    print('Part D: adapters')
+    from edpscan import adapters as AD
+    q = np.linspace(0.026, 0.55, 60)
+    f = _xlayers(q)
+    f.__fit__ = False
+    f.y()
+    ed = f.output_params['Model_EDP']
+    ad = AD.adapter_for(f)
+    check('XLayers -> analytic layer adapter, smooth', isinstance(ad, AD.LayerAdapter) and ad.smooth)
+    check_close('XLayers adapter == Model_EDP', float(np.max(np.abs(ad.edp(f.params, ed['x']) - ed['y']))), 0, 1e-12)
+    from Functions.XRR.XLayers_Biphasic import XLayers_Biphasic
+    mp = {'Phase1': {'Layers': ['top', 'tail', 'head', 'bottom'], 'd': [0.0, 15.0, 8.5, 1.0],
+                     'rho': [0.0, 0.30, 0.46, RB], 'mu': [0.0] * 4, 'sig': [0.0, 3.0, 3.0, 3.0]},
+          'Phase2': {'Layers': ['top', 'tail', 'head', 'prot', 'bottom'], 'd': [0.0, 15.0, 8.5, 30.0, 1.0],
+                     'rho': [0.0, 0.30, 0.46, 0.40, RB], 'mu': [0.0] * 5, 'sig': [0.0, 3.0, 3.0, 3.0, 3.0]}}
+    b = XLayers_Biphasic(x=q, mpar=mp, coherrent=True, aveed=True, cov1=0.6, fix_sig=False)
+    b.__fit__ = False
+    b.y()
+    tot = b.output_params['Total_EDP']
+    adb = AD.adapter_for(b)
+    L = max(sum(mp[k]['d'][:-1]) for k in mp)
+    got = adb.edp(b.params, np.asarray(tot['x']) + L)
+    check('Biphasic -> mixture adapter', isinstance(adb, AD.MixtureAdapter))
+    check_close('Biphasic coherent average == Total_EDP (aveed)', float(np.max(np.abs(got - tot['y']))), 0, 1e-9)
+
+
+def part_E():
+    print('Part E: EDP fit, layer proposal, resize')
+    import copy
+    from edpscan import adapters as AD, edpfit as EF, results as RS
+    q = np.linspace(0.026, 0.55, 60)
+    f = _xlayers(q)
+    ad = AD.adapter_for(f)
+    z = np.arange(-20, 50, 0.25)
+    tgt = ad.edp(f.params, z - 2.0)
+    p = copy.deepcopy(f.params)
+    for k, v in (('__Model_d_001', 13.0), ('__Model_d_002', 10.0), ('__Model_rho_001', 0.27),
+                 ('__Model_rho_002', 0.5), ('__Model_sig_001', 2.5)):
+        p[k].set(value=v, vary=True)
+    r = EF.fit_edp(ad, p, z, tgt)
+    want = dict(__Model_d_001=15.0, __Model_d_002=8.5, __Model_rho_001=0.30, __Model_rho_002=0.46,
+                __Model_sig_001=3.2)
+    check('EDP fit recovers the parameters', all(abs(r.values[k] - v) < 1e-5 for k, v in want.items()),
+          str({k: round(r.values[k], 6) for k in want}))
+    check_close('EDP fit recovers z0', r.z0, 2.0, 1e-5)
+    check('EDP-fit endpoint certified MIN', r.label == 'MIN', r.label)
+    check('qoff/yscale/bkg are never free in an EDP fit', not ({'qoff', 'yscale', 'bkg'} & set(r.free)))
+    cells = np.array([0.01, 0.30, 0.31, 0.30, 0.46, 0.45, 0.335])
+    d, rho, off = EF.plateaus(cells, 4.0, RT, RB)
+    check('plateau proposal: 2 boxes, offset one cell', len(d) == 2 and abs(off - 4.0) < 1e-12,
+          'd=%s rho=%s off=%s' % (d, np.round(rho, 3), off))
+    m = RS.Minimum(K=7, dz=4.0, g=np.diff(np.r_[RT, cells, RB]), sigma=3.0, qoff=0.0, yscale=1.0, chi2=1.0,
+                   label='MIN', eigmin=1.0, cond=1.0, decrement=0.0, agree=0.0, converged=True,
+                   origin='enumeration')
+    prop = EF.propose_layers(m, RT, RB)
+    g3 = EF.resized_layer_function(f, prop['N'], prop)
+    mk = list(g3.__mpar__.keys())[0]
+    check('resized function has N+2 rows', len(g3.__mpar__[mk]['d']) == prop['N'] + 2)
+    free = [k for k in g3.params if g3.params[k].vary and not g3.params[k].expr]
+    nb = prop['N'] + 1                                  # index of the bulk row
+    check('resized: box d/rho free, bulk fixed, one sig with fix_sig',
+          '__Model_d_001' in free and '__Model_rho_002' in free and '__Model_rho_000' not in free
+          and '__Model_rho_%03d' % nb not in free and '__Model_sig_002' not in free, ', '.join(free))
+    # cells finer than the roughness: an alternation must not become one box per cell
+    alt = np.array([0.30, 0.05, 0.55, 0.10, 0.60, 0.15, 0.55, 0.30, 0.40, 0.33])
+    ma = RS.Minimum(K=len(alt), dz=4.5, g=np.diff(np.r_[RT, alt, RB]), sigma=5.0, qoff=0.0, yscale=1.0, chi2=1.0,
+                    label='MIN', eigmin=1.0, cond=1.0, decrement=0.0, agree=0.0, converged=True,
+                    origin='enumeration')
+    pa = EF.propose_layers(ma, RT, RB)
+    n_raw = len(EF.plateaus(alt, 4.5, RT, RB)[0])
+    check('alternating cells with sigma > dz: proposal reads the profile (few boxes, not one per cell)',
+          pa['N'] <= 3 and n_raw >= 6, 'N %d (raw cells: %d)' % (pa['N'], n_raw))
+
+
+class _Fit(object):
+    pass
+
+
+class _Host(object):
+    pass
+
+
+def part_F():
+    print('Part F: guards')
+    from edpscan import data as DA
+    from fastscan import core as fs_core
+    q = np.linspace(0.02, 0.5, 50)
+    f = _xlayers(q)
+    h = _Host()
+    fit = _Fit(); fit.func = f; fit.x = q; fit.y = np.ones_like(q) * 0.5; fit.yerr = np.ones_like(q) * 0.01
+    fit.mask = None
+    h.fit = fit; h.sfnames = ['1<>C:/x/a.txt']; h.xmin = {'1<>C:/x/a.txt': 0.0}; h.xmax = {'1<>C:/x/a.txt': 1.0}
+    fit.objectives = []
+    try:
+        DA.from_host(h); check('joint fit refused', False)
+    except DA.NotApplicable:
+        check('joint fit refused', True)
+    del fit.objectives
+    fit.x = {'a': q}
+    try:
+        DA.from_host(h); check('multi-column refused', False)
+    except DA.NotApplicable:
+        check('multi-column refused', True)
+    fit.x = q
+    p = DA.from_host(h)
+    check('R/R_F model: not renormalised; bulks from the table',
+          not p.normalised_here and abs(p.rho_bottom - RB) < 1e-12)
+    f.rrf = False
+    rf = __import__('edpscan.parratt', fromlist=['x'])
+    fit.y = rf.fresnel(q, RT, RB, rf.lam_from_E(10.0)) * 0.5
+    p = DA.from_host(h)
+    check('raw R divided by R_F', p.normalised_here and np.allclose(p.r, 0.5), '%s' % p.notes)
+    f.rrf = True
+    from Functions.XRR.XLayers_Biphasic import XLayers_Biphasic
+    fit.func = XLayers_Biphasic(x=q, coherrent=False)
+    check('Biphasic incoherent suggests the incoherent regime', DA.from_host(h).lateral == 'incoherent')
+
+    class XLayers_Beamfootprint(object):
+        pass
+    fit.func = XLayers_Beamfootprint()
+    try:
+        DA.from_host(h); check('footprint model refused', False)
+    except DA.NotApplicable:
+        check('footprint model refused', True)
+    _ = fs_core
+
+
+def part_G():
+    print('Part G: Parratt identity')
+    from Functions.XRR import XLayers as XL
+    from edpscan import parratt as P
+    rng = np.random.default_rng(3)
+    q = np.linspace(0.01, 0.7, 120)
+    d = np.r_[0.0, rng.uniform(0.5, 3, 60), 1.0]
+    rho = np.r_[0.0, rng.uniform(0, 0.6, 60), RB]
+    beta = np.r_[0.0, rng.uniform(0, 1e-8, 60), 0.0]
+    a = XL.parratt_numba(q, 1.54, d, rho, beta)[0]
+    b = P.parratt_numba(q, 1.54, d, rho, beta)
+    check('edpscan.parratt == XLayers.parratt_numba', np.array_equal(a, b), '%.2e' % np.max(np.abs(a - b)))
+
+
+def part_H():
+    print('Part H: certification')
+    from edpscan import certify as CE
+
+    class Toy(object):
+        def __init__(s, fn, lo, hi):
+            s.chi2, s.lo, s.hi = fn, np.array(lo, float), np.array(hi, float)
+    # exact Hessian of a quartic
+    A = np.array([[3.0, 1.0], [1.0, 2.0]])
+    f = lambda u: float((u @ A @ u) ** 2 / 10 + u @ A @ u)
+    u0 = np.array([0.3, -0.2])
+    s = u0 @ A @ u0
+    He = (2 * np.outer(2 * A @ u0, 2 * A @ u0) / 10 + 2 * s * 2 * A / 10) + 2 * A
+    Hfd = CE.fd_hessian(f, u0, np.full(2, 1e-5))
+    check_close('FD Hessian vs exact (rel)', float(np.max(np.abs(Hfd - He)) / np.max(np.abs(He))), 0, 1e-6)
+    sad = lambda u: u[0] ** 2 - u[1] ** 2 + u[1] ** 4
+    check('planted saddle -> SADDLE', CE.certify(Toy(sad, [-2, -2], [2, 2]), np.zeros(2))['label'] == 'SADDLE')
+    check('planted minimum -> MIN', CE.certify(Toy(sad, [-2, -2], [2, 2]), np.array([0, 2 ** -0.5]))['label'] == 'MIN')
+    check('flat direction -> DEGENERATE',
+          CE.certify(Toy(lambda u: (u[0] + u[1]) ** 2, [-2, -2], [2, 2]), np.zeros(2))['label'] == 'DEGENERATE')
+    check('railed -> MIN-BOUND',
+          CE.certify(Toy(lambda u: (u[0] - 3) ** 2 + u[1] ** 2, [-2, -2], [2, 2]), np.array([2.0, 0.0]))['label']
+          == 'MIN-BOUND')
+    # saddle descent on a real grid objective is exercised in part B; check the helper here
+
+    class LSObj(Toy):
+        def __init__(s):
+            Toy.__init__(s, lambda u: float(s.resid(u) @ s.resid(u)), [-2, -2], [2, 2])
+
+        def resid(s, u):
+            return np.array([u[0], u[1] ** 2 - 0.5])
+    o = LSObj()
+    u, c, cert, note = CE.polish_and_certify(o, np.array([0.0, 1e-9]))
+    check('polish from the saddle line ends at a MIN', cert['label'] == 'MIN' and abs(abs(u[1]) - 2 ** -0.5) < 1e-6,
+          '%s %s %s' % (cert['label'], u, note))
+
+
+def part_I(res):
+    print('Part I: persistence')
+    import tempfile
+    from edpscan import results as RS
+    if res is None:
+        print('    needs part B; skipped')
+        return
+    d = tempfile.mkdtemp()
+    p = RS.save(res, os.path.join(d, 't.edpscan'))
+    r2 = RS.load(p)
+    check('round trip keeps minima, accepted, reps', len(r2.minima) == len(res.minima)
+          and r2.accepted == res.accepted and r2.reps == res.reps)
+    check('round trip keeps g exactly', all(np.array_equal(a.g, b.g) for a, b in zip(res.minima, r2.minima)))
+    t = RS.export_profiles(res, os.path.join(d, 't.txt'))
+    arr = np.loadtxt(t)
+    check('export has z + one column per distinct EDP', arr.shape[1] == 1 + len(res.reps))
+
+
+def part_J():
+    print('Part J: lateral regime')
+    from edpscan import grid as GR, family as FA, results as RS, scan as SC
+    # incoherent sum of two on-lattice films, kinematic: one single profile reproduces it
+    qmax = 0.55
+    dz = np.pi / qmax
+    q = np.linspace(0.026, qmax, 80)
+    grid = GR.Grid(6, dz, RT, RB)
+    g1 = np.array([0.30, 0.0, 0.16, -0.126, 0.0, 0.0, 0.0])            # lipid
+    g2 = np.array([0.30, 0.0, 0.16, 0.10, 0.0, 0.0, -0.226])           # lipid + dense 3-cell layer
+    r = 0.5 * grid.kin_rrf(q, g1, 3.0) + 0.5 * grid.kin_rrf(q, g2, 3.0)
+    e = 0.01 * r + 1e-5
+    fit = GR.afit(q, r, e, grid, 3.0, 0.0)
+    check('incoherent sum fitted EXACTLY by one profile family (Fejer-Riesz)', fit['chi2'] < 1e-10,
+          '%.2e' % fit['chi2'])
+    mem, m, info = FA.factor(fit['a'], grid.contrast)
+    gbar = 0.5 * (g1 + g2)
+    dev = min(np.max(np.abs(g - gbar)) for g in mem)
+    dev1 = min(np.max(np.abs(g - g1)) for g in mem)
+    dev2 = min(np.max(np.abs(g - g2)) for g in mem)
+    print('    effective-family distance (max |dg|): to average %.3f, to phase 1 %.3f, to phase 2 %.3f'
+          % (dev, dev1, dev2))
+    check('...the area average is NOT a member (effective != average)', dev > 1e-3, '%.4f' % dev)
+    check('...nor is either phase', min(dev1, dev2) > 1e-3, '%.4f / %.4f' % (dev1, dev2))
+    s = RS.Settings(rho_top=RT, rho_bottom=RB, qmin=0.026, audit_n=0, max_polish=8, lateral='incoherent')
+    q2, r2, e2, _, _ = _synthetic()
+    res = SC.run_scan(q2, r2, e2, s)
+    check('incoherent regime is flagged in the warnings', any('EFFECTIVE' in w for w in res.warnings))
+
+
+def part_K():
+    print('Part K: covariance (GLS)')
+    from edpscan import grid as GR, scan as SC, results as RS, data as DA
+    q, r, e, tg, st = _synthetic()
+    grid = GR.Grid(6, np.pi / (1.25 * q.max()), RT, RB)
+    a = GR.afit(q, r, e, grid, 3.0, 0.0)
+    b = GR.afit(q, r, GR.Noise(C=np.diag(e ** 2)), grid, 3.0, 0.0)
+    check_close('diagonal C == independent errors (a-fit chi2, rel)', abs(a['chi2'] / b['chi2'] - 1), 0, 1e-10)
+    rng = np.random.default_rng(2)
+    W = np.zeros((len(q), 3)); W[np.arange(len(q)), np.minimum(np.arange(len(q)) // 27, 2)] = 1
+    C = np.diag(e ** 2) + (r[:, None] * W) @ np.diag([0.0, 4e-4, 9e-4]) @ (r[:, None] * W).T
+    nz = GR.Noise(C=C)
+    c = GR.afit(q, r, nz, grid, 3.0, 0.0)
+    X = GR.kin_design(q, grid, 3.0, 0.0)
+    Ci = np.linalg.inv(C)
+    c_ref = np.linalg.solve(X.T @ Ci @ X, X.T @ Ci @ r)
+    if c['feasible_unconstrained']:
+        check_close('correlated C: a-fit == explicit GLS (max rel)', float(np.max(np.abs(c['c'] - c_ref)) /
+                                                                        np.max(np.abs(c_ref))), 0, 1e-6)
+    resid = r - X @ c['c']
+    check_close('GLS chi2 == r^T C^-1 r (rel)', abs(c['chi2'] / float(resid @ Ci @ resid) - 1), 0, 1e-8)
+    path = os.path.join(ROOT, 'handoff', '36-walkthrough', 'data', 'new_rrf.txt')
+    cpath = path.replace('.txt', '.cov.json')
+    if not (os.path.isfile(path) and os.path.isfile(cpath)):
+        print('    NX fixture missing; sidecar checks skipped')
+        return
+    import covariance_core as cc
+    d = np.loadtxt(path)
+    cov = cc.load_covariance(cpath)
+    Cn, yf, note = DA.covariance_for(cov, d[:, 0], d[:, 1], np.arange(len(d)))
+    check('NX sidecar loads and matches the data', Cn is not None, note)
+    check_close('sqrt(diag C) == the exported error column, to file precision (max rel)',
+                float(np.max(np.abs(np.sqrt(np.diag(Cn)) / d[:, 2] - 1))), 0, 5e-4)
+    s = RS.Settings(rho_top=RT, rho_bottom=RB, audit_n=0, max_polish=40)
+    res = SC.run_scan(d[:, 0], d[:, 1], d[:, 2], s, C=Cn)
+    check('NX with the sidecar: certified minima accepted', len(res.accepted) > 0 and
+          all(res.minima[i].certified for i in res.accepted), '%d accepted' % len(res.accepted))
+    check('the result says it used the covariance', res.summary().get('covariance') is True
+          and any('GLS' in w for w in res.warnings))
+
+
+def _scans_synthetic(seed, levels, scale=3e7):
+    """A Lipid1-like 6-scan measurement: its q grid and seam positions, counting errors from
+    the per-scan attenuation, and per-segment level offsets ``levels`` (fractions)."""
+    from edpscan import grid as GR, parratt as PP
+    rng = np.random.default_rng(seed)
+    q = np.r_[np.arange(0.0268, 0.0328, 0.001), np.arange(0.0328, 0.0508, 0.002),
+              np.arange(0.0508, 0.1708, 0.005), np.arange(0.1708, 0.5509, 0.01)]
+    starts = [0.0288, 0.0408, 0.0908, 0.1508, 0.4508]
+    att = [1.0, 0.25, 0.06, 0.012, 0.002, 0.0004]      # each new scan removes absorbers
+    tg = GR.Grid(2, 1.0, RT, RB); tg.zpos = np.array([0.0, 16.0, 25.0]); tg.K = 2
+    rr = tg.parratt_rrf(q, np.array([0.31, 0.16, -0.136]), 3.0, 0.0)
+    raw = rr * PP.fresnel(q, RT, RB, PP.lam_from_E(10.0))
+    seg = np.searchsorted(np.array(starts) - 1e-6, q)
+    rel = 1.0 / np.sqrt(raw / np.array(att)[seg] * scale)
+    lvl = (1.0 + np.asarray(levels, float))[seg]
+    return q, rr * lvl * (1 + rel * rng.normal(size=len(q))), rel * rr, starts
+
+
+def part_L():
+    print('Part L: seams without metadata')
+    from edpscan import seams as SM, grid as GR, scan as SC, results as RS
+    path = os.path.join(ROOT, 'handoff', '36-walkthrough', 'data', 'old_rrf.txt')
+    if os.path.isfile(path):
+        d = np.loadtxt(path)
+        found = SM.detect(d[:, 0], d[:, 1], d[:, 2], RT, RB)
+        true = [0.035, 0.09, 0.17]              # the joins, from the LSS_Reader2 sidecar of the same scans
+        dq = np.median(np.diff(d[:, 0]))
+        check('legacy NX file: every true join detected (within 2 points)',
+              all(min(abs(f - t) for f in found) <= 2.5 * dq for t in true), 'found %s' % found)
+    q = np.linspace(0.03, 0.3, 30); r = np.linspace(1, 0.1, 30); e = 0.01 * r
+    C = SM.stitch_covariance(q, r, e, [0.1, 0.2], step=0.02)
+    i, j = 25, 28                                # both in segment 2
+    check_close('stitch covariance: same segment 2 -> r_i r_j s^2 * 2', C[i, j], r[i] * r[j] * 0.02 ** 2 * 2, 1e-15)
+    check_close('stitch covariance: segment 0 is the anchor', C[0, 5], 0.0, 1e-18)
+    Ks = list(range(4, 14))
+    def kin_best(q, r, e, C=None):
+        st = RS.Settings(rho_top=RT, rho_bottom=RB, qmin=0.026)
+        dz = np.pi / (1.25 * q.max())
+        nz = GR.Noise(C=C) if C is not None else GR.Noise(e=e)
+        out = {}
+        for K in Ks:
+            g = GR.Grid(K, dz, RT, RB)
+            sols = GR.afit_basins(q, r, nz, g, (1.0, 8.0), (-1e-3, 1e-3))
+            if sols:
+                out[K] = min(s_['chi2'] for s_ in sols) + 2 * (K + 3)
+        return min(out, key=out.get)
+    from edpscan import data as DA
+    mk = lambda C, sc: DA.Prepared(q=np.zeros(3), r=np.zeros(3), e=np.ones(3), dataset='', path='', model='',
+                                   rho_top=0, rho_bottom=0.334, E=10, normalised_here=False, lateral='coherent',
+                                   C=C, sidecar=sc)
+    check('seam policy: detect with no sidecar', DA.seam_policy(mk(None, ''))[0])
+    check('seam policy: not with a sidecar in use', not DA.seam_policy(mk(np.eye(3), 'x.cov.json'))[0])
+    check('seam policy: not with a sidecar attached-but-unused or beside the file',
+          not DA.seam_policy(mk(None, 'x.cov.json'))[0])
+    nx = os.path.join(ROOT, 'handoff', '36-walkthrough', 'data')
+    if os.path.isdir(nx):
+        check('the sidecar beside new_rrf.txt is found; none beside old_rrf.txt',
+              DA.sidecar_next_to(os.path.join(nx, 'new_rrf.txt')).endswith('new_rrf.cov.json')
+              and DA.sidecar_next_to(os.path.join(nx, 'old_rrf.txt')) == '')
+    lv = [-0.0164, -0.0206, -0.0102, -0.0129, 0.0, 0.0186]   # the segment levels fitted on Lipid1_Data1
+    q, r0, e0, starts = _scans_synthetic(2, [0.0] * 6)
+    q, r, e, starts = _scans_synthetic(2, lv)
+    found = SM.detect(q, r, e, RT, RB)
+    check('synthetic: every seam detected', all(any(abs(f - s_) < 1e-9 for f in found) for s_ in starts),
+          'found %s, true %s' % (np.round(found, 4).tolist(), starts))
+    k_clean = kin_best(q, r0, e0)
+    k_steps = kin_best(q, r, e)
+    k_model = kin_best(q, r, e, SM.stitch_covariance(q, r, e, found, 0.02))
+    print('    AIC-best K: clean %d, with steps %d, with steps + seams modelled %d' % (k_clean, k_steps, k_model))
+    check('modelling the seams brings K back near the clean choice', abs(k_model - k_clean) <= 1 and k_steps > k_model,
+          'clean %d / steps %d / modelled %d' % (k_clean, k_steps, k_model))
+
+
+
+def part_M():
+    """The 2026-12-14 fixes to the real-data campaign's problems P1-P7."""
+    print('Part M: real-data campaign fixes')
+    from scipy.optimize import minimize
+    from edpscan import seams as SM, grid as GR, scan as SC, results as RS
+    # P6: the constrained a-fit is exact (LSI -> NNLS), not SLSQP
+    rng = np.random.default_rng(11)
+    E = rng.normal(size=(60, 8)); f = rng.normal(size=60); G = rng.normal(size=(40, 8))
+    G *= np.sign(G @ rng.normal(size=8))[:, None]       # a cone with an interior
+    x = GR._lsi(E, f, G)
+    # KKT certificate: feasible, and the gradient is a non-negative combination of the active
+    # constraint normals (SLSQP is no reference: on this problem it did not converge once)
+    from scipy.optimize import nnls as _nnls
+    gx = G @ x
+    act = np.abs(gx) < 1e-9 * max(1.0, np.max(np.abs(gx)))
+    grad = E.T @ (E @ x - f)
+    if act.any():
+        lam, resn = _nnls(G[act].T, grad)
+    else:
+        lam, resn = np.zeros(0), float(np.linalg.norm(grad))
+    check('LSI: KKT point (feasible; gradient = active normals x lambda >= 0)',
+          np.min(gx) > -1e-9 and 0 < act.sum() < len(gx) and resn < 1e-8 * max(1.0, np.linalg.norm(E.T @ f)),
+          'min Gx %.2g, %d active, |x| %.3g, KKT residual %.2g' % (np.min(gx), int(act.sum()), np.linalg.norm(x), resn))
+    d = np.loadtxt(os.path.join(ROOT, 'handoff', '36-walkthrough', 'data', 'old_rrf.txt'))
+    q, r, e = d[:, 0], d[:, 1], d[:, 2]
+    k = q > 0.03
+    q, r, e = q[k], r[k], e[k]
+    dz = np.pi / (1.25 * q.max())
+    g = GR.Grid(14, dz, RT, RB)
+    obj = []
+    for s_ in 5.0 + 1e-8 * np.arange(6):
+        a = GR.afit(q, r, e, g, s_, 2e-4)
+        obj.append(a['chi2'])
+        infeas = not a['feasible_unconstrained']
+    check('a-fit chi2 is stable under 1e-8 changes of sigma (SLSQP swung 60 -> 15000 on hTIM3_A2)',
+          (max(obj) - min(obj)) / min(obj) < 1e-6, 'spread %.3g, constrained %s' % (max(obj) - min(obj), infeas))
+    best, prev = {}, []
+    for K in range(6, 12):
+        sols = GR.afit_basins(q, r, e, GR.Grid(K, dz, RT, RB), (1.0, 8.0), (-1e-3, 1e-3), starts=prev)
+        best[K] = min(s_['obj'] for s_ in sols)
+        prev = [(s_['sigma'], s_['qoff']) for s_ in sols]
+    check('nested grids: the best kinematic chi2 never rises with K',
+          all(best[K + 1] <= best[K] * (1 + 1e-9) for K in range(6, 11)),
+          ', '.join('%d: %.2f' % kv for kv in best.items()))
+    # P7: a re-measured point (same q, smaller error) is not a seam; a persistent drop is
+    qs = np.linspace(0.05, 0.3, 40)
+    rs = np.exp(-qs * 8)
+    es = 0.02 * rs
+    qd = np.insert(qs, 20, qs[20]); rd = np.insert(rs, 20, rs[20]); ed = np.insert(es, 20, 0.3 * es[20])
+    check('seams: a duplicate-q re-measurement is not flagged', SM.detect(qd, rd, ed, rrf=False) == [],
+          str(SM.detect(qd, rd, ed, rrf=False)))
+    ej = es.copy(); ej[25:] *= 0.3
+    check('seams: a persistent drop is flagged at its first point',
+          SM.detect(qs, rs, ej, rrf=False) == [float(qs[25])], str(SM.detect(qs, rs, ej, rrf=False)))
+    # P3: the seam step is estimated from the data
+    lv = [-0.0164, -0.0206, -0.0102, -0.0129, 0.0, 0.0186]
+    qq, r0, e0, starts = _scans_synthetic(3, [0.0] * 6)
+    _, r1, e1, _ = _scans_synthetic(3, lv)
+    tg = GR.Grid(2, 1.0, RT, RB); tg.zpos = np.array([0.0, 16.0, 25.0]); tg.K = 2
+    truth = tg.parratt_rrf(qq, np.array([0.31, 0.16, -0.136]), 3.0, 0.0)
+    s_steps, _ = SM.estimate_step(qq, r1, e1, starts, truth)
+    s_none, info0 = SM.estimate_step(qq, r0, e0, starts, truth)
+    steps = np.diff(np.log1p(lv))
+    rms = float(np.sqrt(np.mean(steps ** 2)))
+    check('seam step estimate: of the order of the injected steps (rms %.4f)' % rms, 0.3 * rms < s_steps < 3 * rms,
+          'estimated %.4f' % s_steps)
+    check('seam step estimate: small when there are no steps', s_none < 0.3 * s_steps,
+          'estimated %.4f (with steps %.4f)' % (s_none, s_steps))
+    # P5: the density ceiling follows the bulks
+    check('auto rho_hi: 0.62 over water, 0.85 on Si',
+          abs(SC.auto_rho_hi(0.0, 0.334) - 0.62) < 1e-12 and abs(SC.auto_rho_hi(0.334, 0.70) - 0.85) < 1e-12)
+    # P2: interior rails are flagged; a vacuum-like top run is not
+    st = RS.Settings(rho_hi=0.62)
+    check('interior rail: counted inside the film only',
+          SC._interior_rails([-0.02, -0.02, 0.3, 0.62, -0.02, 0.4], st) == 2
+          and SC._interior_rails([-0.02, 0.3, 0.45, 0.4], st) == 0)
+
+
+def part_N():
+    """Exact (dynamical) homometric families: zero flips of the continued Parratt amplitude."""
+    print('Part N: exact families')
+    from edpscan import grid as GR, exact as EX, parratt as PP
+    q = np.linspace(0.026, 0.55, 70)
+    dz = np.pi / (1.25 * q.max())
+    # 12 cells with an empty leading cell and a slow tail: like the protein films (K 12-17). On coarse
+    # grids an exact partner is often NOT a one-sigma grid profile (measured: K 6, 4/16 exact; K 10, 21/64;
+    # K 12, 64/64), which is why the scan polishes 'near' partners and lets acceptance decide.
+    grid = GR.Grid(12, dz, RT, RB)
+    cells = np.array([0.0, 0.29, 0.30, 0.31, 0.44, 0.46, 0.40, 0.38, 0.36, 0.35, 0.34, 0.335])
+    g = grid.g_from_cells(cells)
+    sig, qo = 2.5, 2e-4
+    amp = EX.amplitude(grid, g, sig, q + qo)
+    R = grid.parratt_rrf(q, g, sig, qo) * PP.fresnel(q, RT, RB, grid.lam)
+    check_close('amplitude: |r|^2 == the grid Parratt (max rel)', float(np.max(np.abs(np.abs(amp) ** 2 / R - 1))), 0, 1e-9)
+    rho = grid.profile(g, sig, z=grid.zs)
+    full = EX._amp(np.ascontiguousarray(q + qo), np.zeros(len(q)), grid.slab, 4 * np.pi * EX.R_E * (rho - RT),
+                   4 * np.pi * EX.R_E * (RB - RT))
+    check_close('amplitude: dropping pure-bulk slices changes nothing (complex, max abs)',
+                float(np.max(np.abs(amp - full))), 0, 1e-12)
+    z0 = 0.2 - 0.05j
+    h = 1e-6
+    f = lambda w: EX.amplitude(grid, g, sig, np.array([w]))[0]
+    dx = (f(z0 + h) - f(z0 - h)) / (2 * h)
+    dy = (f(z0 + 1j * h) - f(z0 - 1j * h)) / (2 * h)
+    check_close('amplitude is analytic at complex q (Cauchy-Riemann, rel)', abs(dx + 1j * dy) / abs(dx), 0, 1e-5)
+    units = [dict(kind='pair', q_dyn=0.21 - 0.03j), dict(kind='single', q_dyn=-0.05j)]
+    B = EX.flip_factor(q, units, (1, 1))
+    check_close('flip factors: modulus 1 on the real axis', float(np.max(np.abs(np.abs(B) - 1))), 0, 1e-12)
+    check_close('flip factors: B(0) = 1 (r(0) = -1 preserved; a raw single factor is -1 there)',
+                abs(EX.flip_factor(np.array([0.0]), units, (1, 1))[0] - 1), 0, 1e-12)
+    e = 0.01 * (R / PP.fresnel(q, RT, RB, grid.lam)) + 1e-5
+    rr = R / PP.fresnel(q, RT, RB, grid.lam)
+    fam = EX.family(grid, g, sig, qo, q, rr, e, -0.02, 0.62, (1.0, 8.0))
+    M = fam['members']
+    print('    %d units (%d lost), %d patterns, %d exact, %d near, %d physical'
+          % (len(fam['units']), len(fam['lost']), fam['n_patterns'], sum(m_['ok'] for m_ in M),
+             sum(m_['near'] for m_ in M), sum(m_['ok'] and m_['phys'] for m_ in M)))
+    check('every zero tracked from the weak-scattering limit', not fam['lost'], str([u['q_kin'] for u in fam['lost']]))
+    check('every flip pattern inverts onto the same grid (exact, K 12)', all(m_['ok'] for m_ in M),
+          'max residual %.3g' % max(m_['resid'] for m_ in M))
+    dev = 0.0
+    for m_ in M:
+        if m_['ok']:
+            Rp = grid.parratt_rrf(q, grid.g_from_cells(m_['cells']), m_['sigma'], qo) * PP.fresnel(q, RT, RB, grid.lam)
+            dev = max(dev, float(np.max(np.abs(Rp / R - 1))))
+    check('every inverted partner has the parent\'s reflectivity (max rel < 1 %, inside 1 % errors)', dev < 1e-2,
+          '%.2e' % dev)
+    check('an empty leading cell (root at x = 0) is not a flip unit', all(np.isfinite(u['q_kin']) for u in fam['units']))
+    shift = max(abs(u['q_dyn'] - u['q_kin']) for u in fam['live'])
+    check('dynamical zeros sit near the kinematic roots (< 0.01 1/A)', shift < 0.01, '%.4f' % shift)
+
+
+def part_O(res):
+    """v2 model order: bounded scale, Patterson floor, stopping rule, nested seeds."""
+    print('Part O: v2 model order')
+    from edpscan import grid as GR, certify as CE, results as RS, scan as SC
+    q, r, e, tg, st_ = _synthetic()
+    grid = GR.Grid(6, np.pi / (1.25 * q.max()), RT, RB)
+    lo, hi = CE.bounds_for(grid, RS.Settings(rho_hi=0.62))
+    u = np.r_[0.30, 0.31, 0.45, 0.42, 0.37, 0.35, 3.0, 0.0]
+    rs = 1.3 * grid.parratt_rrf(q, grid.g_from_cells(u[:6]), 3.0, 0.0)      # data 1.3x this model
+    free = CE.Objective(q, rs, 0.01 * rs, grid, lo, hi)
+    bnd = CE.Objective(q, rs, 0.01 * rs, grid, lo, hi, ys_bounds=(0.95, 1.10))
+    check('bounded scale: clipped at 1.10 when the data want more',
+          abs(bnd.yscale(u) - 1.10) < 1e-12 and abs(free.yscale(u) - 1.3) < 1e-9 and bnd.chi2_data(u) > free.chi2_data(u),
+          'free %.3f, bounded %.3f' % (free.yscale(u), bnd.yscale(u)))
+    if res is None:
+        print('    needs part B for the scan checks; skipped')
+        return
+    mo = res.audit.get('model_order') or {}
+    check('model order recorded (floor, cap, K*, kept)', all(k in mo for k in ('K_floor', 'K_hard', 'K_star', 'kept')),
+          str(mo))
+    if not mo:
+        return
+    aic = {int(k): v for k, v in mo['aic'].items()}
+    check('the scan starts at the Patterson floor ceil(span/dz)',
+          min(aic) == max(2, int(np.ceil(res.span / res.dz))), 'first K %d, floor %d' % (min(aic), mo['K_floor']))
+    Ks = sorted(aic)
+    best, stall, kstar = None, 0, None
+    for K in Ks:
+        if best is None or aic[K] < best - res.settings.K_daic:
+            best, kstar, stall = aic[K], K, 0
+        else:
+            stall += 1
+    check('K* follows the stopping rule (last improvement by >= 2)', kstar == mo['K_star'],
+          'rule %s, scan %s; AIC %s' % (kstar, mo['K_star'], {k: round(v, 1) for k, v in aic.items()}))
+    check('stopped after K_stall grid sizes without improvement (or reached the cap)',
+          mo['reached_cap'] or stall == res.settings.K_stall, 'stall %d' % stall)
+    check('K* is kept', mo['K_star'] in mo['kept'])
+    chi_by_K = {}
+    for m in res.minima:
+        if m.origin.startswith('order'):
+            chi_by_K[m.K] = min(chi_by_K.get(m.K, np.inf), m.chi2)
+    ks = sorted(chi_by_K)
+    check('nested seeds: the best model-order chi2 never rises with K',
+          all(chi_by_K[ks[i + 1]] <= chi_by_K[ks[i]] * (1 + 1e-6) + 1e-6 for i in range(len(ks) - 1)),
+          ', '.join('%d: %.2f' % (k, chi_by_K[k]) for k in ks))
+    fam = res.audit.get('families') or []
+    check('exact families enumerated for the parents', len(fam) > 0 and all(f_['near'] > 0 for f_ in fam), str(fam))
+    s = RS.Settings(rho_top=RT, rho_bottom=RB, qmin=0.026, audit_n=0, max_polish=20, K_min=5, K_max=5,
+                    exact_family=False)
+    r5 = SC.run_scan(q, r, e, s)
+    check('a fixed K range is scanned as given (K_min = K_max = 5 -> kept [5])',
+          r5.audit['model_order']['kept'] == [5] and set(r5.audit['model_order']['aic']) == {5},
+          str(r5.audit['model_order']))
+
+
+if __name__ == '__main__':
+    parts = _parts()
+    res = None
+    if 'A' in parts: part_A()
+    if 'B' in parts or 'I' in parts or 'O' in parts: res = part_B()
+    if 'C' in parts: part_C()
+    if 'D' in parts: part_D()
+    if 'E' in parts: part_E()
+    if 'F' in parts: part_F()
+    if 'G' in parts: part_G()
+    if 'H' in parts: part_H()
+    if 'I' in parts: part_I(res)
+    if 'J' in parts: part_J()
+    if 'K' in parts: part_K()
+    if 'L' in parts: part_L()
+    if 'M' in parts: part_M()
+    if 'N' in parts: part_N()
+    if 'O' in parts: part_O(res)
+    sys.exit(finish())

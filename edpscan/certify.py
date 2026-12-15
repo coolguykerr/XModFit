@@ -1,0 +1,235 @@
+"""The smooth grid objective, polish, and curvature certification.
+
+Certification uses the FULL Hessian of the profiled chi2 by central finite differences
+(two step sizes, Richardson-style agreement recorded), never Gauss-Newton J^T J: J^T J is
+positive semi-definite by construction and cannot see a saddle. The Hessian is taken in
+the unit-cube metric (scale invariant) and classified by ``fastscan.modes.classify`` on the
+coordinates not railed at a bound. Convergence is the Newton decrement
+0.5 g^T H^-1 g -- the predicted chi2 drop still available -- not a raw gradient norm,
+compared with DECREMENT_TOL * max(1, chi2/nu).
+
+Step size: the objective is very stiff in the cell densities (unit-cube curvature ~1e7
+on real data), so the stencil is 1e-5 of each bound span. 1e-3 was measured to put
+cubic error into the gradient and make converged points look unconverged.
+"""
+import numpy as np
+from scipy.optimize import least_squares
+
+from .grid import profiled_yscale, as_noise
+
+REL_STEP = 1e-5
+DECREMENT_TOL = 1e-3          # chi2 units
+
+
+class Objective(object):
+    """Profiled (yscale) Parratt chi2 over u = [cell rho (K), sigma, qoff], plus the optional
+    band-limit penalty lambda * N * mean(kinematic R/R_F over (q_max, pi/dz]) as extra
+    residuals (linear in the steps, so the objective stays smooth and certifiable).
+    ``chi2`` is the TOTAL (what is minimised and certified); ``chi2_data`` the data part."""
+
+    def __init__(self, q, r, e, grid, lo, hi, bandlimit=0.0, ys_bounds=(None, None)):
+        from .grid import unmeasured_band
+        self.q = np.asarray(q, float)
+        self.r = np.asarray(r, float)
+        self.noise = as_noise(e)
+        self.e = self.noise.e
+        self.grid = grid
+        self.lo = np.asarray(lo, float)
+        self.hi = np.asarray(hi, float)
+        self.nev = 0
+        self.bandlimit = float(bandlimit)
+        # Scale bounds (v2, 2026-12-15): the profiled scale is clipped to [ys_lo, ys_hi]. A free scale
+        # runs away on grids that are too small (1.24-1.37 measured) and keeps AIC falling with K
+        # (Tim4_F2: to K 19 at 0.87), so the model-order test needs it bounded. None = free on that side.
+        self.ys_lo, self.ys_hi = ys_bounds
+        self.qu = unmeasured_band(self.q.max(), grid.dz) if self.bandlimit > 0 else np.zeros(0)
+        if len(self.qu):
+            self._Eu = np.exp(1j * np.outer(self.qu, grid.zpos))
+            self._wu = np.sqrt(self.bandlimit * len(self.q) / len(self.qu))
+
+    @property
+    def n(self):
+        return len(self.lo)
+
+    def unpack(self, u):
+        K = self.grid.K
+        return self.grid.g_from_cells(u[:K]), float(u[K]), float(u[K + 1])
+
+    def model(self, u):
+        g, s, qo = self.unpack(u)
+        return self.grid.parratt_rrf(self.q, g, s, qo)
+
+    def _penalty_resid(self, u, ys):
+        g, s, _ = self.unpack(u)
+        G = self._Eu @ g
+        amp = self._wu * np.sqrt(max(ys, 0.0)) * np.exp(-0.5 * self.qu ** 2 * s ** 2) / abs(self.grid.contrast)
+        return np.concatenate([amp * G.real, amp * G.imag])
+
+    def resid(self, u):
+        self.nev += 1
+        m = self.model(u)
+        ys = self._ys(m)
+        rd = self.noise.w(ys * m - self.r)
+        if len(self.qu):
+            return np.concatenate([rd, self._penalty_resid(u, ys)])
+        return rd
+
+    def chi2(self, u):
+        rr = self.resid(u)
+        return float(rr @ rr)
+
+    def chi2_data(self, u):
+        m = self.model(u)
+        rd = self.noise.w(self._ys(m) * m - self.r)
+        return float(rd @ rd)
+
+    def _ys(self, m):
+        ys = profiled_yscale(m, self.r, self.noise)
+        if self.ys_lo is not None:
+            ys = max(ys, self.ys_lo)
+        if self.ys_hi is not None:
+            ys = min(ys, self.ys_hi)
+        return ys
+
+    def yscale(self, u):
+        return self._ys(self.model(u))
+
+
+def bounds_for(grid, settings):
+    lo = np.r_[np.full(grid.K, settings.rho_lo), settings.sig_lo, -settings.qoff_max]
+    hi = np.r_[np.full(grid.K, settings.rho_hi), settings.sig_hi, settings.qoff_max]
+    if settings.qoff_max <= 0:
+        lo[-1], hi[-1] = -1e-12, 1e-12
+    return lo, hi
+
+
+def polish(obj, u0, nfev=4000):
+    span = obj.hi - obj.lo
+    u0 = np.clip(np.asarray(u0, float), obj.lo + 1e-9 * span, obj.hi - 1e-9 * span)
+    return least_squares(obj.resid, u0, bounds=(obj.lo, obj.hi), method='trf', x_scale='jac',
+                         xtol=1e-12, ftol=1e-14, gtol=1e-12, max_nfev=nfev)
+
+
+def fd_hessian(f, u, h):
+    n = len(u)
+    H = np.zeros((n, n))
+    f0 = f(u)
+    for i in range(n):
+        ei = np.zeros(n); ei[i] = h[i]
+        H[i, i] = (f(u + ei) - 2.0 * f0 + f(u - ei)) / h[i] ** 2
+        for j in range(i + 1, n):
+            ej = np.zeros(n); ej[j] = h[j]
+            H[i, j] = H[j, i] = (f(u + ei + ej) - f(u + ei - ej) - f(u - ei + ej) + f(u - ei - ej)) \
+                / (4.0 * h[i] * h[j])
+    return H
+
+
+def certify(obj, u, rel=REL_STEP):
+    """Full-Hessian certificate at ``u``. Returns a dict (see keys below)."""
+    from fastscan.modes import classify
+    u = np.asarray(u, float)
+    n = len(u)
+    span = obj.hi - obj.lo
+    h1 = rel * span
+    h2 = 0.5 * h1
+    room = np.minimum(u - obj.lo, obj.hi - u)
+    railed = room < 4.0 * h1
+    # keep every stencil inside the box: a railed coordinate is shifted inward
+    uc = np.clip(u, obj.lo + 2.0 * h1, obj.hi - 2.0 * h1)
+    S = np.diag(span)
+    H2 = S @ fd_hessian(obj.chi2, uc, h2) @ S
+    # step-size agreement on the diagonal only (2n extra evaluations instead of 2n^2)
+    f0 = obj.chi2(uc)
+    d1 = np.empty(n)
+    for i in range(n):
+        ei = np.zeros(n); ei[i] = h1[i]
+        d1[i] = (obj.chi2(uc + ei) - 2.0 * f0 + obj.chi2(uc - ei)) / h1[i] ** 2 * span[i] ** 2
+    agree = float(np.max(np.abs(d1 - np.diag(H2))) / max(np.max(np.abs(np.diag(H2))), 1e-300))
+    free = ~railed
+    if free.any():
+        label, eigmin, cond, null_free = classify(H2[np.ix_(free, free)])
+    else:
+        label, eigmin, cond, null_free = 'MIN', None, None, None
+    null = None
+    if null_free is not None:
+        null = np.zeros(n); null[free] = null_free
+    if railed.any() and not label.endswith('-BOUND'):
+        label = label + '-BOUND'
+    gvec = np.zeros(n)
+    for i in range(n):
+        if railed[i]:
+            continue
+        ei = np.zeros(n); ei[i] = h2[i]
+        gvec[i] = (obj.chi2(uc + ei) - obj.chi2(uc - ei)) / (2.0 * h2[i]) * span[i]
+    dec = np.nan
+    if free.any():
+        try:
+            dec = float(0.5 * gvec[free] @ np.linalg.solve(H2[np.ix_(free, free)], gvec[free]))
+        except np.linalg.LinAlgError:
+            dec = np.inf
+    # The tolerance is in units of the misfit scale max(1, chi2/nu): a chi2 drop of 1e-3 means
+    # nothing when chi2/nu is 100 (FD gradients carry noise in proportion to chi2 itself), and
+    # the absolute 1e-3 left every K >= 10 polish on the Si/DOPC bilayer (chi2/N ~100)
+    # "unconverged" at decrements of 0.03 (2026-12-14), so those minima were never accepted.
+    nq = len(getattr(obj, 'q', ()))
+    dec_tol = DECREMENT_TOL * (max(1.0, f0 / max(nq - n, 1)) if nq else 1.0)
+    converged = bool(np.isfinite(dec) and abs(dec) <= dec_tol)
+    return dict(label=label, eigmin=eigmin, cond=cond, null=null, H=H2, agree=agree,
+                gnorm=float(np.linalg.norm(gvec)), decrement=dec, converged=converged,
+                railed=railed, dec_tol=dec_tol)
+
+
+def polish_and_certify(obj, u0, max_saddle_steps=3, step=0.02):
+    """Polish from ``u0``; if the endpoint is a SADDLE, step down its negative-curvature
+    direction (both signs) and re-polish, keeping the lower endpoint. Returns
+    ``(u, chi2, cert, origin_note)``."""
+    res = polish(obj, u0)
+    u = res.x
+    cert = certify(obj, u)
+    note = ''
+    n_steps = 0
+    span = obj.hi - obj.lo
+    while cert['label'].startswith('SADDLE') and n_steps < max_saddle_steps and cert['null'] is not None:
+        n_steps += 1
+        best = None
+        for sgn in (+1.0, -1.0):
+            u1 = np.clip(u + sgn * step * cert['null'] / max(np.max(np.abs(cert['null'])), 1e-12) * span,
+                         obj.lo, obj.hi)
+            r1 = polish(obj, u1)
+            c1 = 2.0 * r1.cost
+            if best is None or c1 < best[1]:
+                best = (r1.x, c1)
+        u = best[0]
+        cert = certify(obj, u)
+        note = 'saddle-descent x%d' % n_steps
+    return u, obj.chi2(u), cert, note
+
+
+def profile_band(obj, u, H_unit, z, chi2_scale=1.0):
+    """1-sigma rho(z) band from the certified Hessian (covariance = 2 H^-1, unit cube),
+    optionally inflated by chi2/nu. Railed coordinates are held fixed."""
+    n = len(u)
+    span = obj.hi - obj.lo
+    free = np.ones(n, bool)
+    room = np.minimum(u - obj.lo, obj.hi - u)
+    free &= room >= 4.0 * REL_STEP * span
+    if not free.any():
+        return np.zeros_like(z)
+    Hf = H_unit[np.ix_(free, free)]
+    w, V = np.linalg.eigh(0.5 * (Hf + Hf.T))
+    w = np.maximum(w, 1e-12 * max(w.max(), 1e-300))
+    Cf = (V / w) @ V.T * 2.0 * max(chi2_scale, 1.0)        # unit-cube covariance
+    # profile Jacobian wrt the free unit-cube coordinates
+    g0, s0, q0 = obj.unpack(u)
+    p0 = obj.grid.profile(g0, s0, z=z)
+    J = np.zeros((len(z), int(free.sum())))
+    col = 0
+    for i in range(n):
+        if not free[i]:
+            continue
+        h = 1e-4 * span[i]
+        up = u.copy(); up[i] += h
+        gp, sp, _ = obj.unpack(up)
+        J[:, col] = (obj.grid.profile(gp, sp, z=z) - p0) / h * span[i]
+        col += 1
+    return np.sqrt(np.maximum(np.einsum('zi,ij,zj->z', J, Cf, J), 0.0))

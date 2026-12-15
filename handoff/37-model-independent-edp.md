@@ -1,0 +1,524 @@
+# Model-independent EDP enumeration (the grid route) — XModJointFit change record
+
+**Category:** model-independent analysis of one reflectivity curve; seeding of model fits from EDPs
+**Status:** Working, validated headless and in the real GUI; not yet used on a research question
+**Owner chat(s):** session of 2026-12-04..10 (plan `C:\Users\kerr\.claude\plans\if-you-check-our-rosy-possum.md`)
+**Last touched:** 2026-12-10
+
+## 1. Why this exists
+
+The homometric pipeline (skill `xrr-homometric-pipeline`, vendored as `fastscan/_xrr_vendor.py`)
+and the XPR seeding study enumerate EDPs consistent with a reflectivity curve, but every family
+starts from a fitted **N-box** model snapped onto the Nyquist grid, so N must be chosen and
+`fastscan/homometry._family_seeds` keeps only members whose step count equals N. This tool removes
+the box count. It takes the **selected individual dataset** (never a joint fit), enumerates the
+resolution-limited-grid EDPs consistent with it, keeps only **curvature-certified minima of a
+smooth Parratt objective**, shows them, and then fits the user's current model (XLayers,
+Biphasic/Triphasic coherent, XLayersPDB_XPR; others uncertified) to the EDPs in z-space, checks and
+optionally refines each against the reflectivity, and pushes one into the main window, resizing
+the layer table if the EDP wants a different box count.
+
+Prior art read for the design: MI_XRFit (`nayanbera/MI_XRFit`: greedy random slab walk, moving-
+average smoothing, sharp-slab Parratt, one profile) and StochFit (`diehard2/stochfit`: ~1 A erf
+boxes, STUN/annealing, one profile, then `RhoCalc` box fit to the profile). Neither enumerates
+non-unique EDPs; both over-parameterise and lean on stochastic smoothing. Borrowed: erf boxes
+resampled onto a fine Parratt grid, the z-offset nuisance in the EDP->box fit.
+
+## 2. Files
+
+| File | Lines | State | Role |
+|---|---|---|---|
+| `edpscan/__init__.py` | ~40 | new-untracked | package map |
+| `edpscan/parratt.py` | ~75 | new-untracked | numba Parratt (identical to `XLayers.parratt_numba`), amplitude, Fresnel, q_c |
+| `edpscan/grid.py` | ~225 | new-untracked | fixed lattice + fixed slicing (`Grid`), kinematic a-fit + QP, (sigma,qoff) profile, Patterson span |
+| `edpscan/family.py` | ~80 | new-untracked | factorisation (vendored `spectral_members`), physical filter, translation-aligned identity |
+| `edpscan/certify.py` | ~190 | new-untracked | profiled objective, polish, full-Hessian certificate, saddle descent, Hessian bands |
+| `edpscan/scan.py` | ~650 | new-untracked | orchestration: `run_scan` (v2: Parratt model order, enumeration, audit, exact families) |
+| `edpscan/exact.py` | ~250 | new-untracked | v2: continued Parratt amplitude (numba transfer matrix), zero tracking, normalised flips, inversion, `family` |
+| `edpscan/results.py` | ~215 | new-untracked | `Settings`, `Minimum`, `ScanResult`, `.edpscan` JSON, text export |
+| `edpscan/data.py` | ~135 | new-untracked | dataset preparation from the host, guards, raw R -> R/R_F |
+| `edpscan/adapters.py` | ~175 | new-untracked | model EDP evaluation (analytic layer / mixture / XPR / generic) |
+| `edpscan/edpfit.py` | ~365 | new-untracked | z-space fit, plateau layer proposal, resized layer function, R check + refine, batch |
+| `Tools/ModelIndependent/EDPEnumerator.py` | ~940 | new-untracked | the dialog (Tools > ModelIndependent > EDPEnumerator) |
+| `validate_edpscan.py` | ~380 | new-untracked | headless harness, parts A-J, 47 checks, ~75 s |
+| `validate_edpscan_gui.py` | ~215 | new-untracked | real-widget harness, ~75 s |
+
+## 3. How it works
+
+**The a-fit (the one new idea).** Kinematic R/R_F on a K-cell lattice is linear in the
+autocorrelation of the step vector (`edpscan/grid.py` module docstring):
+`data(q) = yscale * e^{-q'^2 s^2} A(q') / drho^2 * R_F(q')/R_F(q)`, `A(q) = a0 + 2 sum a_k cos(q k dz)`.
+At fixed (K, sigma, qoff) the data fix `c = yscale*a` by weighted least squares; realisability
+`A >= 0` on `omega in [0, pi]` (Fejer-Riesz) is a set of linear inequalities, so the constrained
+problem is a convex constrained least squares (`afit`; solved exactly by `grid._lsi`, Lawson-Hanson
+LSI -> LDP -> NNLS -- SLSQP until 2026-12-14, when it was found to fail on most constrained fits, �6).
+yscale is what is left after imposing `A(0) = drho^2`. `afit_basins` profiles the chi2 over
+(sigma, qoff) on a 29 x 5 grid, polishes the 2-D local minima and the sigma minima of the
+qoff-profiled curve (plus the previous K's solutions: the grids are nested), and dedups by
+(sigma, qoff) (at fixed sigma and qoff the a-fit has one optimum, and homometric members share `a`,
+so this IS the Axis-2 identity).
+No seeds, no N; the open `scan_basin` seeding defect does not apply.
+
+**Grid size.** dz = pi/(oversample * q_max). The plain Nyquist grid (oversample 1) cannot
+represent interfaces whose separations are not multiples of dz (measured below), so the default
+is **1.25**. K starts at round(span/dz)-1 (span = outermost Patterson peak, the vendored rule) and
+grows while another cell buys > 2 in chi2, i.e. while AIC improves (`scan.run_scan`), capped at
+K0+8 (`K max` in the dialog overrides).
+
+**Model order across K: AIC.** Every shortlist and acceptance ranks by `chi2 + 2(K+3)`
+(`ScanResult.aic`); ranking by raw chi2 let the most over-resolved grid define "best" on the DPPC
+fixture. Accepted = certified minima with AIC <= best + T * max(1, chi2_best/nu), T = 10 by default
+(a convention, printed with every result).
+
+**Factorisation and the physical filter.** Each kept a is factored (`spectral_members`, family
+2^m, m capped at 14). Members inside the rho window are polished. **When a kinematic solution has
+no physical member at all**, every member is polished from a start clipped into the window and
+flagged `clipped start` (`scan.py`, the `if not phys` branch): with generous errors (NX DPPC,
+chi2/N < 1) the best a factors only into members with Gibbs-like negative cells, while physical
+minima sit nearby.
+
+**Smoothness and certification** (`edpscan/certify.py`). The objective is smooth by construction:
+fixed cell positions; fixed 0.5 A slicing over a z-range set by K*dz and the sigma UPPER bound; no
+clip; yscale profiled analytically; qoff applied as R(q+qoff)/R_F(q) (the 2026-12-09 convention).
+Every endpoint gets the **full** central-difference Hessian in the unit-cube metric (never J^T J,
+which cannot see a saddle), classified by `fastscan.modes.classify` on the non-railed coordinates
+(MIN / MIN-BOUND / SADDLE / DEGENERATE). Convergence is the Newton decrement 0.5 g^T H^-1 g <= 1e-3
+chi2. The FD step is **1e-5 of each bound span**: 1e-3 put cubic error into the gradient (the cell
+curvature is ~4e7 in unit-cube units on real data) and made converged points look unconverged.
+A SADDLE is stepped down its negative eigenvector and re-polished (`polish_and_certify`).
+
+**Audit.** A seeded, scrambled Sobol multistart (default 64 starts per K) on the same objective;
+every endpoint certified; any accepted minimum found only by the audit is flagged `audit-only` and
+reported as a COMPLETENESS warning. Stochastic search is the auditor, never the enumerator.
+
+**Identity.** Translation-aligned max |drho| <= 0.01 e/A^3 (`family.aligned_deviation`) on a grid
+of dz/8 with whole-cell shifts (grid solutions share dz, so translates are whole cells apart). The
+padding of that grid exceeds the largest shift, otherwise a shifted film slides out of the
+compared overlap. The count is reported with a tolerance sweep (x0.5, x1, x2, x4) because it
+depends strongly on it (lipid benchmark: 26 / 22 / 13 / 4).
+
+**EDP -> model fit** (`edpscan/edpfit.py`, `edpscan/adapters.py`). Adapters evaluate the model's
+EDP on a fixed z grid: XLayers / Biphasic / Triphasic as the analytic erf sum of the table without
+the clip (their own `calcProfile` re-grids with d and sigma, which would make the objective
+piecewise); XPR through `xb.edp` (cubic spline); anything else through `Model_EDP` after `y()`
+(uncertified). Fit: residual `(rho_model(z - z0) - rho_target(z)) * w`, free z0, TRF with
+`x_scale='jac'`, parameters with no EDP dependence frozen by a probe, infinite table bounds replaced
+by physical defaults for the EDP fit (reported). For XLayers the layer count is proposed per EDP
+from its plateaus (`plateaus`, tol 0.05, edge 0.2*contrast) and fitted on a resized copy
+(`resized_layer_function`). **Uniform weighting is the default**: 1/band weighting and whitening
+in the certified-Hessian metric were measured worse. Each endpoint is evaluated against the
+reflectivity with the model's own forward model (yscale profiled) and, optionally, refined against
+R on a copy (`refine_R`; uncertified, since XLayers' own forward model is piecewise).
+
+**Push** (`EDPEnumerator._push`). Values only (R-refined by default). If the layer count changes,
+the host's own `add_mpar`/`remove_mpar` are driven with a programmatic row selection, the table
+widget **re-fetched on every step** (the host rebuilds it; a stale reference segfaulted), and the
+roughness ties re-imposed afterwards (the host's row removal copies the row below's `expr`, leaving
+`sig_001` tied to itself). Then `fit_params`, `fit.params['__mpar__']`, `mfitParamData` and every
+table cell are written with `cellChanged` disconnected, and one `update_plot`. **Layer-table cells
+must be written**: `update_plot` reads every layer cell back into `fit_params`. Undo Fit is armed
+only when the row count is unchanged (`undoFit` assumes a fixed shape); otherwise "Revert push"
+restores rows and the full parameter state (value, vary, bounds, expr).
+
+**Lateral heterogeneity** (`Settings.lateral`, pre-set from Biphasic/Triphasic `coherrent`).
+Coherent: a = autocorr(g_bar), the result is the area-averaged EDP; the split into phases is not
+determined. Incoherent: a = sum c_i autocorr(g_i) = autocorr(g_bar) + sum c_i autocorr(g_i - g_bar);
+it always factors (Fejer-Riesz), so the tool returns EFFECTIVE profiles; they are labelled so and
+the z-space fit is disabled. The component-subtraction mode in the plan (phase 5) is **not built**.
+
+## 4. How to use it
+
+Select one dataset in the individual list and a model (XLayers is the main target; for raw-R data
+the model's `rrf=False` tells the tool to divide by R_F). **Tools > ModelIndependent >
+EDPEnumerator**. Check the bulks (read from the layer table), set q min if the critical edge is
+inside the window (default 1.15 q_c), Run. The table lists one row per distinct EDP (tick "show
+every endpoint" for saddles/uncertified/outside-window); the plot shows the selected EDP with its
+Hessian band over the envelope of all distinct EDPs; the Report tab states the count with its
+tolerance sweep, q range, dz, K, chi2 spread and audit. In the lower panel, "Fit all distinct
+EDPs", pick a row (sorted by refined reflectivity chi2), "Push to main window" or "Push + fit in
+main window". Save/Load keep a `.edpscan` JSON next to the data; "Export EDPs" writes a text table.
+
+Headless: `from edpscan import scan, results; res = scan.run_scan(q, r_over_rf, err,
+results.Settings(rho_top=0, rho_bottom=0.334))`.
+
+## 5. Contact surface with stock XModFit
+
+No upstream file is modified. The tool reads/drives these host internals, so renaming any of them
+upstream breaks it (not the app):
+
+| Upstream file | Function / region | Change | Additive? |
+|---|---|---|---|
+| `xmodfit.py` | `sfnames`, `fit`, `xmin`/`xmax`, `jointFitEnabled`/`jointFitPanel`, `curDir`, `format` | read | yes (no edit) |
+| `xmodfit.py` | `sfitParamTableWidget`, `mfitParamTabWidget`, `mfitParamTableWidget`, `mfitParamData`, `sfitParamChanged`, `mfitParamChanged_new` | written as `FastGlobalSearch._install` does, plus layer cells | yes (no edit) |
+| `xmodfit.py` | `add_mpar`, `remove_mpar`, `update_plot`, `doFit`, `oldParams`/`oldmpar` | called / set | yes (no edit) |
+| `Fit_Routines.py` | `_window_indices` via `fastscan.core.active_arrays` | read | yes (no edit) |
+| `fastscan/_xrr_vendor.py`, `fastscan/modes.py` | `spectral_members`, `precondition`, `patterson*`, `classify` | imported | yes (no edit) |
+
+## 6. Known limitations, gotchas and TODOs
+
+- The R-refine of XLayers endpoints is uncertified (XLayers' own forward model re-grids). Only XPR
+  has a smooth model-native objective.
+- XPR EDP fits run on the GUI thread without `processEvents` (one process-wide Julia slot); no
+  in-tool R refine for XPR.
+- Classic XLayersPDB (fslice grid-snap) EDP fits are UNCERTIFIED; use XPR or `XLayersPDB_dev_smooth`.
+- The K cap (K0+8) is reached when a faint outer layer makes the Patterson span too small (the
+  heterogeneity arm hit it); the report says so and `K max` overrides.
+- Polishing is the cost: ~2 s per member (Hessian 2n^2 evaluations). The benchmark takes ~2.5 min
+  with a 48-start audit; large families are capped by `max_polish` (reported).
+- A box model fitted to an EDP is a SEED: on the lipid benchmark the EDP-fit params give
+  reflectivity chi2/N 4-2500 against 1.74 for the grid minimum; after the in-tool R refine they land
+  at 1.85-2.03 (N = 3-5), matching the vendored N=3 box minimum (1.854). The data are that sensitive:
+  0.001 e/A^3 in one cell costs chi2 ~ 50.
+- Undo Fit cannot undo a push that resized the layer table; use "Revert push".
+- FIXED 2026-12-11: "Push + fit" used to push values only, so on a fresh all-fixed XLayers
+  table `doFit` had nothing free (found by the export session). Now:
+  - an all-fixed XLayers table gets its box d, rho and sigma freed for the EDP fit
+    (`edpfit.free_box_parameters`, reported in the fit's notes);
+  - the push writes the EDP fit's free set into the host, flags and checkboxes;
+  - a parameter the push newly frees also gets the EDP fit's bounds. Left at the table's
+    [0, inf), the main fit's leastsq drove sigma to 0 and XLayers' erf returned NaN. A sigma
+    minimum <= 0 now counts as unset;
+  - the pushed yscale is profiled over the MAIN window's points (`_host_yscale`, critical edge
+    included, same error model). Profiled only above 1.15 q_c it was 1.155 on NX DPPC, the
+    edge points sat ~16 % off and the main fit barely moved (chi2 35510 -> 35505); over the
+    main window it is 1.047, the start is chi2 13331 and the fit ends at 12189 (stock-export
+    session's observation, verified here);
+  - "Revert push" restores the host's minimum row count, which a main-window fit resets to
+    the current table, before shrinking it.
+  Covered by GUI harness G5/G5b. The stock-XModFit export does not have this fix yet.
+- The vendored `_spectral_members_at` references an undefined `return_info` in its M == 0 branch
+  (a one-step profile); unreachable at K >= 1 but a latent NameError (found by the export session).
+- **Covariance sidecar (added 2026-12-11).** `data.from_host` reads the dataset's attached
+  covariance from `host.covariances[key]` (where Load covariance puts it; the `Fit` only gets it
+  at fit/plot time, cut to the window), aligns it to the fitted points (`aligned_covariance`) and
+  assembles C on them with `covariance_core.assemble`, Linear scale, **data mode** (multiplicative
+  terms loaded by the data; the host's default for fits is model mode). `grid.Noise` whitens every
+  residual by C's Cholesky factor: the a-fit stays a convex GLS, the Parratt objective stays
+  smooth, certification is unchanged; the R check and refine of the EDP fit use the same C in the
+  model's units. A checkbox in the dialog turns it off. Without a sidecar the error column is used
+  as before. Validator part K and the GUI harness (attach through `attach_covariance_to`) cover it.
+  The stock-XModFit export (branch `edpscan-export`, worktree `XModFit-edpscan`) is the version
+  without it, by choice.
+- **Seams without metadata, and the K cap (added 2026-12-11).** Legacy files (and every file in
+  stock XModFit) carry no record of which points came from which scan. `edpscan/seams.py` finds
+  the seams from the error column: within a scan sigma/R follows the count rate (~1/sqrt(R_raw)),
+  and it drops abruptly where the next scan starts with fewer absorbers; a point is a seam when
+  its sigma/R ratio to the previous point is < 0.8 x the counting prediction. On the legacy NX
+  file it finds the three true joins (from the LSS_Reader2 sidecar of the same scans) plus the
+  ends of two averaged overlaps; on Lipid1_Data1 the five seams found by eye plus one at 0.221.
+  The seams become a stitch covariance (one-hot W, random-walk Sigma, prior step 2 % per seam;
+  estimated from the data since 2026-12-14)
+  through the existing GLS path -- the free-segment-scale experiment with a prior, nothing new
+  fitted. The dialog fills the seams in (editable, Detect button, plotted as dotted lines) and
+  uses them only when there is no sidecar at all (`data.seam_policy`): not when one is used,
+  and not when one is attached but unticked or merely lies beside the data file
+  (`<stem>.cov.json`). The sidecar's stitch term is the patching's own account of the seams, an
+  LSS_Reader2 error column (sqrt diag C) already carries each point's share of the stitch
+  variance, so detected seams on top would count it twice, and on those files the detector
+  over-flags (9 "seams" for 3 joins on the NX file). Seams the user types in are still honoured. Validator part L: on a Lipid1-like synthetic the
+  steps move the AIC choice of K from 6 to 13; with the detected seams modelled it is 6 again.
+  The adaptive K stop is replaced (default `K_cap`): every K up to ceil(span/dz) + 3 is scanned,
+  then K = cap+1..cap+3 (cap+8 since 2026-12-14, with a Parratt check) is probed kinematically and a
+  warning names the AIC a larger grid would still buy. Both answer the defect below.
+  Measured on real data (default settings, 2 % step):
+
+  | data | seams | best chi2/N | K probe: AIC a larger grid would buy | distinct EDPs |
+  |---|---|---|---|---|
+  | Lipid1_Data1 | none | 1.773 (K 7) | 36.1 | 22 |
+  | Lipid1_Data1 | 6 detected | **1.051** (K 9, sigma railed at 1.0) | **15.9** | 28 |
+  | NX legacy (`old_rrf.txt`) | none | 0.743 (K 8) | none (-0.1) | 1 |
+  | NX legacy | 5 detected | 0.661 (K 8) | none (-0.6) | 4 |
+
+  On Lipid1 the seams do most of the work, as the free-scale experiment found; ~16 AIC remains
+  (the q >= 0.45 segment). On the legacy NX file they change little. Its best profile is
+  0.037 e/A^3 from the LSS_Reader2 + sidecar answer for the same scans without seams, and
+  0.052 with them, so the seams did not bring the legacy reduction closer to the new one. The two
+  reductions also differ in factor estimation, normalisation and errors (doc 36 part 2), so this is
+  not a truth test. Open: estimate the step size from the data (marginal likelihood) instead of
+  2 %; the sigma rail on Lipid1 with seams.
+- **Real-data campaign and fixes (2026-12-11 / 2026-12-14).** A separate session ran the stock export
+  on 23 real scans (TIM1/TIM3/TIM4 lipid-only and protein-loaded films, 4 DOPC-bilayer bundle sets;
+  report and repro scripts in the stock worktree, `XModFit-edpscan/edpscan_tests/REPORT.md`, untracked).
+  Smoothed profiles agreed with the recorded fits; seven tool problems were found and fixed in both
+  repos (validator part M covers each):
+  - **P6 kinematic a-fit unreliable (root cause of P1 and P4 too).** SLSQP failed on most constrained
+    a-fits: on hTIM3_A2 (K 16) sigma = 5 +- 1e-8 gave chi2 60.7 once and 4280-15124 otherwise, so the
+    shortlist, the basins and the K probe depended on rounding and on the BLAS thread count (best
+    chi2/N 0.561 / 0.627 / 0.560 at 1 / 2 / 8 threads). Replaced by an exact LSI solve (`grid._lsi`,
+    Lawson-Hanson LSI -> LDP -> NNLS, SVD with column scaling); the outer (sigma, qoff) polish runs in
+    unit-scaled coordinates from a 29 x 5 grid, also from the sigma minima of the qoff-profiled curve
+    and from the previous K's solutions (nested grids: the best chi2 can no longer rise with K).
+    Now 0.561 at 1 and 8 threads; secondary basins can still differ by thread count.
+  - **P1 empty results, audit skipped.** The audit ran only at K values that already had a certified
+    minimum. Now: if nothing certifies, up to 4 further kinematic basins are polished (AIC order),
+    and the audit runs on every K tried. Two more causes surfaced while re-running: (a) the polish
+    budget was spent in basin order -- one basin's 1024 clipped starts used all 300 polishes and 510
+    physical members of the next basins on the Si/DOPC bilayer were never polished; it is now shared
+    round-robin, physical members first; (b) convergence (Newton decrement <= 1e-3, absolute chi2
+    units) was unreachable at chi2/N ~100, so every K >= 10 polish on that bilayer was "unconverged";
+    the tolerance is now 1e-3 x max(1, chi2/nu).
+  - **P2 accepted minima with cells on the density window.** Not a bound to add: a sigma cap at
+    0.75-1 dz was measured (p1o2) and the cells still alternate, because with sigma > dz an
+    alternation between neighbours is erased by the smoothing (a near-null direction of the profile
+    itself). Flags `interior rail xN` (cells on rho_hi, or on rho_lo below the top vacuum run) and
+    `cells unresolved (sigma > dz)`, plus a warning when the best has them. The plateau proposal now
+    reads the profile averaged per cell when sigma > dz/2, merges boxes thinner than 1.5 sigma and
+    keeps layers within tol/2 of the bulk (it used to drop protein layers at 0.35-0.38): p1o2's
+    representatives went from 8-11 proposed boxes to 2-4 (tail, head, protein).
+  - **P3 the seam prior hid misfits.** The fixed 2 % step inflated the errors 2.3-6.4x. The step is
+    now estimated by maximum likelihood on the kinematic best's residual (`seams.estimate_step`,
+    two passes, bounds 0.1-10 %), and every accepted minimum carries `chi2_diag` (the same model on
+    the error column alone), shown in the dialog with a warning when it exceeds twice the GLS value.
+    Estimated steps: 0.2-0.3 % (Tim4_F2, p1o1, hTIM3_A2), 0.5-0.8 % (p1d1, f7, i2 at K 17), 1.2-1.7 %
+    (p1o2, p3r1, i2 at the cap). The estimate absorbs model misfit: i2 gives 1.66 % at K 9 and 0.70 %
+    at K 17, where the fit is adequate (chi2/N 1.04 GLS, 1.40 on the error column).
+  - **P4 nothing bounded K.** The probe looked 3 cells past the cap. Now 8, seeded through the nested
+    grids, and when it pays, 12 Parratt polishes at its best K measure the real gain: i2 (cap 9)
+    kinematic +3.2 at K 13, Parratt +123.6 (chi2/N 1.05, no railed cell); p3r1 +112 at K 14; the
+    warning quotes both. The cap stays the default -- beyond the span the extra cells can be
+    systematics, which the data alone do not separate -- and K max explores it.
+  - **P5 distinct counts follow the settings.** rho_hi defaults to max(0.62, densest bulk + 0.15)
+    (0.85 on Si, 0.95 on quartz; the fixed 0.62 sat below SiO2 and Si); the report gives the
+    distinct count per K, since larger grids carry more freedom.
+  - **P7 false seams at duplicate q.** A drop must persist to the next point. Bilayer bundle (truth
+    from the sidecars' attenuator index): false seams 13 -> 6, all true joins kept; the remaining
+    false ones are count-time changes inside one attenuator segment, which the error column cannot
+    tell from a join. The TIM/hTIM seam lists are unchanged.
+  - Also: the push moves a FREE value that sits exactly on a bound 1e-4 of its range inside (lmfit's
+    bound transform has zero slope there; the main fit stalled at 22 evaluations from a pushed sigma
+    of 1.0 and a density of 0.62, NX DPPC; nudged, it ran).
+  Results, latest code, same settings as the campaign (audit 24, max polish 300, OMP 2):
+
+  | scan | seams | before | after |
+  |---|---|---|---|
+  | i2_tim3_1000 | none | EMPTY | 9 accepted (shortlist widened to K 8), audit ran |
+  | d6_tim3_1000 | none | EMPTY | K 9, chi2/N 3.26 (recorded XLayersPDB 2.44) |
+  | hTIM4_F2 | none | EMPTY | K 10, 2.32 (recorded 4.21) |
+  | hTIM3_A2 | none / detected | EMPTY / 0.78 | 1.26 / 1.13 (step 0.22 %) |
+  | i2_tim3_1000 | detected | K 9, 2.63 (21.8 on the error column) | K 9, 2.74 (18.9), probe: Parratt +124 at K 13 |
+  | p1o2_tim1 | detected | K 12, 1.36 (5.5) | K 12, 1.41 (4.6) |
+  | Si1_DOPC (bilayer) | none | EMPTY at rho_hi 0.85, 122 at 0.62 | K 11, 106.8 at auto 0.85; probe +1633 kinematic at K 19 |
+
+  Decided (user, 2026-12-14): keep the K cap and warn -- the scan does NOT extend K on its own when
+  the Parratt probe gain is large; the warning quantifies it and K max explores it. Beyond the cap:
+  p3r1 (lipid only, K max 16) picks K 16 at chi2/N 1.01 with a clean, unflagged minimum (sigma 2.15),
+  i.e. the extra cells fit cleanly but K follows K max; Si1_DOPC at K max 19 reaches K 18, chi2/N 102,
+  still railed, 254 distinct; Qz_DOPC (cap) K 15, 7.27, yscale 0.43 (the known TGP_Qz anomaly).
+  Open: the ML seam step is inflated by model misfit at the cap (see above); bilayers on Si need
+  K ~ 19, far past the Patterson cap, and their best minima still rail.
+- **(superseded) the adaptive-K stop was greedy.** It stops after two consecutive cells each buy
+  < 2 in chi2, but the gain is not monotone in K. On Lipid1_Data1 the kinematic best chi2/N by K is
+  1.775 / 1.759 / 1.737 (K = 7-9), then **1.266 at K = 10**, 1.01 (13), 0.92 (15), 0.875 (17), so the
+  run stopped at K = 9 and never saw a better model order (forced K = 15-17: Parratt chi2/N
+  0.91-1.0, ~ dAIC -45). In those larger-K minima the CELL values alternate, but after the sigma
+  smoothing the profiles carry only damped ripples (about 0.01-0.04 e/A^3) out to ~50-60 A, plus a
+  reshaped head region (figure: scratchpad `oscillatory_profiles.png`, script `spike/plot_osc.py`).
+  Their raw step spectrum |G(q)|^2 above q_max is 12-15x its in-band maximum (0.24x for the K = 7
+  best), so most of the added structure lives where there are no data; inside the measured range
+  the three spectra are indistinguishable, and the chi2 gain comes from flattening runs in the K = 7
+  residuals (q 0.1-0.2, 0.28-0.31, 0.43-0.55). Their families are huge (4939 physical members at
+  K <= 17; only 600 polished). Whether they are structure or the grid fitting
+  systematics is not settled. Not changed in the code pending a decision (scan the full K range by
+  AIC vs cap K at the Patterson span and warn when the kinematic scan shows chi2 still falling).
+- Found in passing and since fixed in a separate session (uncommitted): `FastGlobalSearch._install`
+  did not write layer-table cells, so `update_plot` reverted pushed membrane values (doc 13 §6).
+- **Found in passing, not fixed here (upstream file):** `Functions/XRR/XLayers_Triphasic.py:262-263`
+  averages the THIRD phase with `rho[mkeys[1]]` (should be `mkeys[2]`), and `tmu` uses `rho`, in the
+  `aveed` branch.
+- The component-subtraction mode for incoherent mixtures (plan phase 5) and the coherence-
+  diagnostics panel are not built; the heterogeneity measurements below show the diagnostics do
+  not fire on incoherent data.
+
+**Measured in Phase 0 (scratch harness, 2026-12-10):**
+
+| Test | Result |
+|---|---|
+| on-lattice kinematic 2-box, noise-free | a-fit chi2 4e-24; family 8 (m=3), complete, contains the truth |
+| off-lattice 2-box, Parratt, 1 % noise, oversample 1.0 / 1.1 / 1.25 / 1.4 / 1.5 / 2.0 | best chi2/N 7.55 / 0.69 / **0.66** / 0.64 / 0.64 / none (truth 0.81); sigma rails at 1.0, 1.4, 1.5; best-to-truth 0.044 / 0.041 / **0.015** / 0.034 / 0.064 e/A^3; a-fit cond 6e1 / 4e1 / 5e2 / 7e3 / 3e4 |
+| FD Hessian vs exact (kinematic toy) | rel. error 4e-8 at step 1e-5 |
+| Lipid1_Data1, q >= 0.026, oversample 1.25 | 22 distinct certified EDPs (tol 0.01), chi2/N 1.736-1.773 (dchi2 2.9); N=3/N=4 box fits on the same data 1.854/1.77 |
+| audit, Lipid1_Data1, 128 Sobol starts (K = 7, 8) | 102 competitive certified MIN, **all** matched the deterministic set, 0 unmatched |
+| vendored N=2 and N=3 box minima projected onto the grid and polished | all land on deterministic minima (deviation <= 0.003 e/A^3) |
+| incoherent sum of two on-lattice films (kinematic) | fitted exactly (chi2 1e-24) by one family; nearest member 0.050 from the average, 0.087-0.098 from either phase |
+| synthetic Biphasic (lipid / lipid + 35 A protein layer), 1 % noise | see table below |
+
+Synthetic Biphasic: phase 1 = lipid (15 A tail 0.30, 8.5 A head 0.46), phase 2 = the same + a
+35 A layer at 0.40; sigma 3.2; 1 % noise; oversample 1.25; polish capped at 150 members; no audit.
+Distances are translation-aligned max |drho| (e/A^3) of the NEAREST accepted EDP.
+
+| regime | c | best chi2/N | accepted / distinct | to average | to phase 1 | to phase 2 | low-q / high-q resid |
+|---|---|---|---|---|---|---|---|
+| averaged EDP (`aveed`) | 0.2 | 0.574 | 135 / 65 | 0.016 | 0.016 | 0.057 | 0.39 / 0.60 |
+| coherent amplitude sum | 0.5 | 0.925 | 150 / 114 | **0.007** | 0.032 | 0.036 | **1.92** / 0.80 |
+| incoherent | 0.2 | 0.873 | 150 / 87 | 0.006 | 0.013 | 0.055 | 0.98 / 0.86 |
+| incoherent | 0.5 | 0.593 | 86 / 55 | 0.017 | 0.034 | 0.037 | 0.28 / 0.63 |
+| incoherent | 0.8 | 0.847 | 96 / 72 | 0.028 | 0.062 | 0.026 | 0.47 / 0.89 |
+
+What it says:
+- **Incoherent data are fitted exactly as well as coherent data** (chi2/N at the noise level in
+  every case), so nothing in the fit quality flags the regime.
+- The effective profiles are **close to the area average at low c and drift away from it as c
+  grows** (0.006 -> 0.028); at c = 0.8 the nearest EDP is as far from the average as from the
+  majority phase. With a strongly heterogeneous on-lattice pair (part J) the gap is 0.05.
+- **The proposed necessary-condition diagnostics do not fire.** Physical fractions are the same
+  (14-20 % incoherent vs 15-26 % coherent) and there is no low-q excess for the incoherent cases;
+  the only low-q excess is the COHERENT amplitude-sum model (1.92), whose Parratt differs from the
+  averaged-EDP Parratt near q_c. So the diagnostics panel was not built, and the regime must come
+  from outside the curve (domain size vs coherence length, a coverage series, a reference phase).
+- Both films with the protein layer hit the K cap or reported a faint outer peak: the span from
+  the Patterson underestimates a film whose outer layer has low contrast.
+
+**Coarse-to-fine experiment (2026-12-10):** enumerate at Nyquist (oversample 1.0), carry each
+member onto the 1.25x lattice (fine cell = mean of the sharp coarse profile; K_f = ceil(K_c*1.25)
+and +1; two half-cell registrations), polish + certify there, vs the direct 1.25x route with a
+32-start audit per K; one acceptance window (AIC) and identity (tol 0.01) over the union.
+Polishing capped at 300 per route.
+
+| dataset | direct: accepted / distinct, best chi2/N, time | coarse-to-fine: accepted / distinct, best chi2/N, time | overlap |
+|---|---|---|---|
+| synthetic 2-box | 53 / 27, 0.66, 69 s (incl. audit) | **0 / 0** (best 0.58 at a large K, outside the AIC window), 2916 s | none |
+| Lipid1_Data1 | 97 / 22, 1.74 (K <= 9), 252 s | 124 / 84, **0.91 at K = 16**, 2171 s | none: the direct set is outside the c2f-led window |
+| NX DPPC | 66 / 16, 0.38, 196 s | 92 / 50, 0.34, 662 s | 10 shared; 6 direct-only (dAIC 0.4-3.5); 40 c2f-only, **all at K = 10-13**, a range the direct run never reached |
+
+Conclusions: coarse-to-fine is **not** a better default -- 3-40x slower, it found nothing on the
+synthetic case, and at the K the direct route examined it adds nothing (the direct audit was clean
+there). Its Nyquist kinematic stage cannot represent the profile, so chi2 keeps falling with K and
+it lands on oversized grids, with large all-unphysical families (synthetic and DPPC: 0 physical
+members, every start clipped). What it did do is expose the greedy adaptive-K stop above.
+
+**Patching, truncation and seams (2026-12-11).** Asked: is the large-K "improvement" on Lipid1 an
+artefact of the patching? Scripts in the session scratchpad `spike/` (`exp_patch.py`,
+`exp_trunc.py`, `segscale.py`, `stepcheck.py`, `kcurve.py`, `blcheck.py`).
+
+1. *How different K = 15/17 really are inside the data range* (correcting an earlier "on top of
+   each other"): kinematic R/R_F differs from K = 7 by up to 30-35 % (largest near q_max); the
+   Parratt models differ by up to 1.9 sigma, rms 0.9 sigma per point.
+2. *Band-limit penalty* (`Settings.bandlimit`, default 0; in `certify.Objective` only -- the
+   kinematic version made SLSQP return infeasible points and was removed): re-polished with it,
+   the large-K minima shed their out-of-band power at almost no data cost (K = 17: chi2/N 0.911 ->
+   0.932 at lambda = 3, still dAIC ~ -43 vs K = 7). **Their gain is in-band, so the penalty does not
+   separate them.** It also biases: at low truncation it penalises real signal in (q_t, pi/dz]
+   (synthetic, q_t = 0.30, lambda = 1: the chosen profile 0.42 e/A^3 off). Leave it off.
+3. *Synthetic through LSS_Reader2's patching* (2-box film on the NX scan-6..9 plan: real q grids,
+   overlaps, absorber factors, counting levels; 4 seeds; true stitch vs `patching.chain` +
+   `stitch('coincident')` vs the legacy averaged spline merge `reflectivity.patch(method='legacy')`):
+   LSS_Reader2's factors were off by up to 1.6 %, yet **no variant shows the large-K cliff** -- the
+   kinematic chi2-by-K curve flattens at K ~ 7 and full-range AIC picks 7 (once 5); profiles 0.02-
+   0.055 e/A^3 from the truth for every variant. Same with counting-only errors on the stitched
+   output (AIC K 7-9). So on THIS plan the patching does not manufacture structure.
+4. *Seams in Lipid1_Data1* (located from the relative-error drops at attenuator changes: new
+   segments at q = 0.0288, 0.0408, 0.0908, 0.1508, 0.4508): one free scale per segment (+-5 %, the
+   0.15-0.44 segment as anchor) takes K = 7 from chi2/N 1.773 to 1.197 (AIC 158 -> 123), with the
+   SAME steps at every K (-1.6, -2.1, -1.0, -1.3, +1.9 %); the large-K gap shrinks from dAIC 47 to
+   ~16. Injecting those steps into a clean synthetic on Lipid1's grid **reproduces the cliffs**
+   (AIC-best K 6 -> 13-15; half-size steps already move one seed to 13). So the high-K structure on
+   Lipid1 is mostly the cells fitting 1-2 % level steps at the seams.
+5. *q-truncation* (Lipid1, DPPC, clean synthetic on Lipid1's grid; q_t = 0.30 ... full; per K a
+   Parratt-level polish; rules: greedy stop, full AIC, span cap K <= span/dz + 3):
+   - clean synthetic: full AIC = span cap at every q_t (K 3-6), truncated profiles within
+     0.008-0.05 e/A^3 of the full one; the greedy stop over-picks (K 6-8).
+   - Lipid1 as is: full AIC always runs to K 9-13 and disagrees with the span cap (K 7-8); neither
+     predicts the full-range profile or the held-out high-q data reliably (held-out chi2/N 18-5600).
+   - **Lipid1 with the segment scales: full AIC = span cap at every truncated q_t (K 6-8), the curve
+     goes flat after K ~ 6-8 like the synthetic, and held-out prediction improves 10-100x** (q_t
+     0.35 / 0.40: 11 / 9 vs 850-5600 / 30-815). At full range a smaller step remains at K 9 -> 10
+     (chi2/N 1.09 -> 0.83), i.e. in the last segment (q >= 0.45, background-dominated, relative
+     errors 1-18 %) -- the next suspect.
+   - DPPC (LSS_Reader2, generous errors): full AIC = span cap from q_t = 0.40 up.
+
+**What predicts the less-truncated model:** handling the seams. With the steps modelled, full AIC
+and the span cap agree and are stable under truncation; without them nothing is. Consequences for
+the tool: (i) use the covariance sidecar's stitch term when present (the tool currently reads only
+the diagonal error column, see §6); (ii) for files without one, offer per-segment scale nuisances
+(seams typed in or detected from the error-bar jumps); (iii) cap K at the Patterson span + 3 and
+warn when a larger K keeps paying, rather than a full AIC scan; (iv) keep the band-limit penalty
+off.
+
+**The NX sidecar on real data (2026-12-11).** NX DPPC, scans 6-9, LSS_Reader2 `new_rrf.txt` with
+`new_rrf.cov.json` (terms: stitch; 87 points; C condition number 6.8e3, correlations up to 0.96):
+
+| errors | best chi2/N | K | yscale | accepted / distinct | distinct vs tolerance (x0.5/1/2/4) |
+|---|---|---|---|---|---|
+| **full covariance (GLS)** | **0.81** | 9 | 1.020 | 16 / **4** | **4 / 4 / 4 / 4** |
+| exported error column (sqrt diag C) | 0.41 | 8 | 1.032 | 47 / 15 | 16 / 15 / 13 / 6 |
+| counting only (sigma_meas) | 3.30 | 8 | 1.110 | 32 / 7 | 8 / 7 / 4 / 4 |
+
+- Only the GLS fit has a calibrated chi2/N: the error column puts the stitch variance on every
+  point independently (chi2/N 0.41), counting-only ignores it (3.3, and yscale 1.11 absorbs the
+  levels).
+- The covariance concentrates the answer: 4 distinct EDPs, the same count at every identity
+  tolerance, against 15 with a strongly tolerance-dependent count.
+- The best profiles agree to 0.016 (GLS vs counting-only) and 0.038 e/A^3 (GLS vs the column).
+- No large-K drop in any treatment (kinematic chi2/N flattens after K = 7), consistent with the
+  NX-plan synthetic. The GLS best rails at rho_hi = 0.62 (MIN-BOUND); worth a rerun with a higher
+  ceiling for the dense DPPC head.
+
+- **v2 workflow (adopted by the user 2026-12-15; replaces "keep cap and warn").** Evidence, scripts and
+  logs: stock `edpscan_tests/WORKFLOW_V2.md` and `DWBA_PARRATT_HOMOMETRY.md`.
+  - **Why.** The Patterson 5 %-peak span measures the distance between the strongest steps (24-44 A
+    on protein films), not the film (55-66 A). It does so even on the recorded model's own noise-free
+    curve. The Born model of the right profile misfits by chi2/N 7-26, so kinematic model order is
+    blind to the tail. The tail signal sits at q < 0.1. A free scale hid part of the misfit:
+    Parratt at the old cap needed yscale 1.24 / 1.15.
+  - **Model order.** The Patterson span is now only a floor. Parratt AIC with the scale bounded to
+    [0.95, 1.10], nested seeds (K-1 best padded) plus kinematic seeds (clipped when no member is
+    physical). Stop after 3 K without dAIC >= 2; hard cap 3x the floor. Keep K\* and K\*+-1 when
+    within dAIC 2.
+    - Measured on 7 scans: picks 12-18, within -3..+1 cells of the grid that holds the recorded
+      XLayersPDB EDP. The v1 cap was 9-14.
+    - v1 returned NOTHING on Tim4_F2 (K 16) and hTIM4_F2 (K 17): dense films have no physical
+      kinematic member at small K. v2 finds chi2/N 0.96 / 0.92 there.
+  - **Exact families** (`edpscan/exact.py`). For the best distinct parents (default 3):
+    1. Track the zeros of the continued Parratt amplitude from the weak-scattering limit.
+    2. Flip them, with every factor normalised so that B(0) = 1 (r(0) = -1 must be preserved).
+    3. Invert each flipped amplitude onto the same grid by a complex fit.
+    4. Polish 'near' partners (residual < 1/pt); the acceptance window decides.
+
+    Notes:
+    - The amplitude is a numba transfer matrix on the grid's slicing. Pure-bulk slices are dropped,
+      otherwise round-off loses deep zeros.
+    - Measured on 4 scans at K_rec (2^8 patterns each): every tracked pattern inverts. The kinematic
+      family overstates the physical partner count (d6 27 vs 18, f7 54 vs 41).
+    - On coarse grids an exact partner is often not a one-sigma grid profile: K 6 gives 4/16 exact,
+      K 10 21/64, K 12 64/64.
+  - **Ruled out (measured):**
+    - fixing the scale at 1 for the kinematic K test (the gains were a coarse-grid artefact);
+    - first-order DWBA as a ranking of homometric partners (rank correlation 0.38 vs Parratt);
+    - the certified convex DWBA relaxation (cvxpy + Clarabel, now pinned in cmc-py39) as a K
+      decider: valid and tight at K_rec, but too loose at the cap (i2 104.3 vs 104.8 needed).
+  - **Different bulks** (math session, `math_bulk/REPORT.md`, 2026-12-15). Exact flip homometry
+    survives the substrate. Every partner on the same support is a set of flips: (b) at the zero level,
+    with the factorisation step a sketch. Realisability is numerical (c). The thickness and the
+    interface jumps are invariant. The literature appears to leave this open.
+    - Partners also differ in the evanescent transmission below q_c, a phase-breaking lever (TRXF /
+      standing waves) that equal media lack.
+    - The tool still verifies each partner numerically, so it never relies on the proof.
+
+## 7. Claims to verify (audit hooks)
+
+| # | Claim | Asserted by | Suggested check |
+|---|---|---|---|
+| 37.1 | The a-fit route is complete for Axis 1 + the (K, sigma, qoff) profile: the audit never finds a missed accepted minimum | measured on 2 synthetic + 2 real datasets only | run the audit with 256+ starts on TIM3 lipid references and a bilayer |
+| 37.2 | Oversample 1.25 is a good default | measured on one synthetic and two real lipid datasets | sweep on a bilayer (span ~60 A) and a protein-loaded curve |
+| 37.3 | Inverting an incoherent mixture yields effective profiles that are neither the average nor a phase | our derivation (Fejer-Riesz) + part J; no published statement found (literature search 2026-12-05) | a citation-verification pass on Majkrzak 2014 / Kirby 2012 / Helm 1991 |
+| 37.4 | Uniform z-weighting beats band and metric weighting for seeding box fits | one dataset (Lipid1_Data1) | repeat on DPPC and a bilayer |
+| 37.5 | FastGlobalSearch's layer values are reverted by update_plot | CONFIRMED and fixed 2026-12-10 (check F6b in `validate_fastscan_gui.py`, separate session) | -- |
+| 37.6 | The large-K solutions on Lipid1_Data1 (chi2/N 0.9 at K 15-17) are fitting systematics, not structure | MOSTLY CONFIRMED 2026-12-11: 1-2 % seam steps explain ~35 of the 47 AIC points and reproduce the cliffs on synthetic data; ~16 AIC left, apparently in the q >= 0.45 segment | test the last segment (background subtraction) on raw frames; a second scan of the same film |
+| 37.7 | The SLSQP failures (P6) also affected every result recorded before 2026-12-14 (Phase-0 numbers, the coarse-to-fine and truncation studies, the NX tables) | inferred: constrained a-fits were common wherever the unconstrained fit was infeasible | re-run validator parts B/I and the NX sidecar table with the LSI solver; compare counts |
+| 37.8 | The ML seam step reflects the stitching, not model misfit | refuted in part 2026-12-14: i2 gives 1.66 % at K 9 and 0.70 % at K 17 | estimate on the Parratt best or with free per-segment scales; check against a sidecar's stitch term on LSS_Reader2 data |
+| 37.9 | Flipping the zeros of the continued amplitude gives ALL profiles with the same reflectivity for a film between two DIFFERENT bulks | `math_bulk/REPORT.md` (2026-12-15):
+<br>- literature: apparently open;
+<br>- flips are exact (b): Blaschke pairs in k, unimodular on the whole real axis, including the window;
+<br>- necessity at the level of zeros (b), with the factorisation only sketched (d);
+<br>- realisability on the same support (c): least squares + GLM, partners to 1e-7;
+<br>- thickness and interface jumps invariant (b/c).
+<br>Rules: continue across q > q_c; never flip a zero reached through the window; include the imaginary-axis zeros (flip alone, F(0) = 1; `exact.py` does). | prove sufficiency (Cohen-Kappeler / Egorova et al. characterisation); write out the Hadamard step |
+| 37.10 | The v2 stopping rule (3 K without dAIC >= 2, scale in [0.95, 1.10]) picks the right model order | 7 TIM protein scans only, against the grid of the recorded XLayersPDB EDP | lipid-only references, bilayers, and a synthetic with known extent |
+
+## 8. Consolidation candidates
+
+- `fastscan/homometry.py` and `edpscan` both wrap the vendored pipeline; `fastscan`'s N-box seeds
+  could come from `edpscan` (an XPR membrane seed = an EDP fit of the XPR box table). Keep both
+  until the XPR seeding is re-measured with grid seeds.
+- `edpscan/parratt.parratt_numba` duplicates `Functions/XRR/XLayers.parratt_numba` on purpose
+  (import side effects); part G pins them equal.
