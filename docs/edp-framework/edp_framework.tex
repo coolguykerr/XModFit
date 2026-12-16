@@ -1,0 +1,425 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{graphicx,booktabs,xcolor,caption,enumitem}
+\usepackage[most]{tcolorbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\definecolor{c1}{HTML}{257DE0}
+\definecolor{c2}{HTML}{F47230}
+\definecolor{c3}{HTML}{00B894}
+\definecolor{c4}{HTML}{6A4CE2}
+\newtcolorbox{idea}[1][]{colback=c1!5,colframe=c1!60!black,boxrule=0.6pt,arc=2pt,left=6pt,right=6pt,top=4pt,bottom=4pt,title={#1},fonttitle=\bfseries\small}
+\newtcolorbox{caveat}[1][]{colback=c2!6,colframe=c2!70!black,boxrule=0.6pt,arc=2pt,left=6pt,right=6pt,top=4pt,bottom=4pt,title={#1},fonttitle=\bfseries\small}
+\captionsetup{font=small,labelfont=bf}
+\setlist{itemsep=2pt,topsep=3pt}
+\graphicspath{{figs/}}
+\newcommand{\RRF}{R/R_F}
+\newcommand{\dd}{\mathrm{d}}
+
+\title{\textbf{Electron-density profiles from specular reflectivity:\\ homometry, model order and exact zero flips}\\[4pt]
+\large The mathematics behind the model-independent EDP tool, for a physics reader}
+\author{XModJointFit notes}
+\date{15 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{idea}[The whole story in six sentences]
+\begin{enumerate}[leftmargin=*]
+\item A reflectivity curve measures $|r(q)|^2$, the squared modulus of a complex reflection amplitude, so the phase is lost
+and many electron-density profiles (EDPs) fit the same data equally well.
+\item In the kinematic (Born) picture those look-alikes are \emph{homometric partners}: they come from flipping the zeros of a
+polynomial built from the density steps, which leaves $|r|$ unchanged.
+\item The Born picture is accurate except at low $q$. That is exactly where a protein film's slow tail into the water leaves its
+signature, so Born-based tools (including the Patterson function) underestimate the film thickness.
+\item The exact (Parratt) amplitude has the \emph{same kind} of symmetry: its complex zeros can be flipped too, and every flip gives
+a different film with the identical reflectivity at \emph{every} $q$, including the critical edge.
+\item Flips never change the film thickness, so thickness is not a homometry question. It is a \emph{model-order} question,
+answered by asking how many grid cells the data pay for in an exact (Parratt) fit.
+\item The tool therefore chooses the grid size with Parratt fits, then enumerates each solution's exact zero-flip family. The
+partners it reports are indistinguishable by this measurement; only extra information (a second contrast, a reference
+layer, an evanescent-field measurement, or a structural model) can choose between them.
+\end{enumerate}
+\end{idea}
+
+\tableofcontents
+\bigskip
+
+%=====================================================================================================
+\section{What a reflectivity curve measures, and what it hides}
+
+A film at the air/water interface is described, for specular reflectivity, by its laterally averaged electron density
+$\rho(z)$. Above the film is air ($\rho_t = 0$); below it is water ($\rho_b = 0.334$~e/\AA$^3$). The incoming X-ray wave is
+reflected by every change in density, and the measured reflectivity is
+\begin{equation}
+R(q) = |r(q)|^2, \qquad q = \frac{4\pi}{\lambda}\sin\theta ,
+\end{equation}
+where $r(q)$ is the complex reflection amplitude. It is customary to divide by the Fresnel reflectivity $R_F(q)$ of a bare,
+perfectly sharp air/water interface, which takes out the steep $q^{-4}$ fall-off and the total-reflection plateau below the
+critical momentum transfer
+\begin{equation}
+q_c = 4\sqrt{\pi r_e (\rho_b - \rho_t)} \approx 0.0218~\text{\AA}^{-1} \quad\text{(water)} .
+\end{equation}
+Figure~\ref{fig:basics} shows a lipid-monolayer-like profile, its gradient, and $\RRF$. Throughout this note \textbf{the two
+bulk densities are taken as known}. The unknown is the film in between.
+
+\begin{figure}[h]
+\centering\includegraphics[width=\linewidth]{f1_basics}
+\caption{(a) A lipid-monolayer-like EDP: chain region at 0.30, headgroups at 0.46~e/\AA$^3$, 3~\AA\ roughness. (b) Its gradient:
+reflectivity responds to \emph{where the density changes}, not to the density itself. (c) $\RRF$ from the exact Parratt
+calculation and from the kinematic (Born) approximation. For this thin, smooth film the two agree closely except near $q_c$.}
+\label{fig:basics}
+\end{figure}
+
+\paragraph{The phase problem.} The amplitude $r(q) = |r(q)|\,e^{i\varphi(q)}$ has a modulus and a phase. The detector only
+sees $|r|^2$. If we knew $\varphi(q)$ we could, in principle, invert $r(q)$ back to $\rho(z)$ uniquely. Without it, distinct
+profiles can share the same $|r(q)|$ at every $q$. Such profiles are called \emph{homometric}. This note is about how
+many there are, how to find all of them, and what decides the film thickness.
+
+%=====================================================================================================
+\section{The kinematic (Born) picture}
+
+\subsection{The master formula}
+When reflection is weak (well above $q_c$), each density step reflects a small wavelet, and the wavelets simply add with the
+phase $e^{iqz}$ set by their depth. This gives the familiar \emph{master formula}
+\begin{equation}
+\frac{R(q)}{R_F(q)} \;\approx\; \left| \frac{1}{\Delta\rho}\int \frac{\dd\rho}{\dd z}\, e^{iqz}\,\dd z \right|^2 ,
+\qquad \Delta\rho = \rho_b - \rho_t .
+\label{eq:master}
+\end{equation}
+It says that $\RRF$ is the squared Fourier transform of the \emph{gradient} of the profile, normalised so that a single sharp
+step gives exactly 1.
+
+\subsection{The Patterson function measures distances between steps}
+The inverse Fourier transform of a squared modulus is an autocorrelation. Applied to \eqref{eq:master}, the inverse transform
+of $\RRF$ is (up to resolution smearing) the \emph{Patterson function}
+\begin{equation}
+G(z) = \frac{1}{\Delta\rho^2}\int \rho'(u)\,\rho'(u+z)\,\dd u .
+\end{equation}
+$G(z)$ has a peak at every distance that separates two density steps, weighted by the \emph{product} of the two step heights.
+Phase information is gone (only differences of positions survive), but distances remain. The classical use is to read off
+the film thickness from the outermost significant Patterson peak.
+
+\begin{figure}[h]
+\centering\includegraphics[width=\linewidth]{f2_patterson}
+\caption{(a) Patterson functions of a lipid monolayer (synthetic) and a protein film (i2, real data). The rule ``outermost peak above
+5~\% of the maximum'' gives 24~\AA\ for i2. (b) The XLayersPDB fit of the same data extends about 60~\AA: the protein density
+decays slowly into the water. A slow, shallow gradient contributes a tiny product $\rho'(u)\rho'(u+z)$, so it barely shows in
+$G(z)$. Even on a model's own noise-free curve, the Patterson rule measures the distance between the \emph{strongest} steps, not
+the film extent.}
+\label{fig:patterson}
+\end{figure}
+
+\begin{caveat}[Why the Patterson span fails for protein films]
+For a lipid monolayer both ends of the film are sharp (air/chains, heads/water), so ``distance between strongest steps'' and
+``film thickness'' coincide. A protein layer ends in a slow decay: on the seven TIM scans the Patterson span was 24--44~\AA\ while
+the fitted films extended 55--66~\AA. The span is still a valid \emph{lower bound} on the thickness, and that is how the tool
+now uses it.
+\end{caveat}
+
+%=====================================================================================================
+\section{A grid, a polynomial, and its zeros}
+
+\subsection{Resolution sets the grid}
+Data that stop at $q_{\max}$ cannot resolve features finer than about $\pi/q_{\max}$. The tool therefore describes the film on
+a grid of $K$ cells of width $\Delta z = \pi/(1.25\,q_{\max})$ (about 4.6~\AA\ for $q_{\max}=0.55$~\AA$^{-1}$), with one density
+per cell and a common roughness $\sigma$. A grid profile is the same thing as a box model whose box edges are pinned to the
+lattice. The model is a list of $K+1$ density \emph{steps} $g_0,\dots,g_K$ at $z_i = i\,\Delta z$, with
+\begin{equation}
+\sum_i g_i = \Delta\rho \quad\text{(fixed, because the bulks are known).}
+\end{equation}
+
+\subsection{The amplitude is a polynomial}
+Each erf-smoothed step contributes $g_i\, e^{iqz_i} e^{-q^2\sigma^2/2}$ to the integral in \eqref{eq:master}, so
+\begin{equation}
+\frac{R}{R_F} \approx \frac{e^{-q^2\sigma^2}}{\Delta\rho^2}\,\bigl|P(x)\bigr|^2, \qquad
+P(x) = \sum_{i=0}^{K} g_i\, x^i, \qquad x = e^{iq\Delta z} .
+\label{eq:poly}
+\end{equation}
+As $q$ runs along the real axis, $x$ runs around the \emph{unit circle} in the complex plane. Like every polynomial, $P$ factors
+into its zeros:
+\begin{equation}
+P(x) = g_K \prod_{j=1}^{K} (x - x_j) .
+\end{equation}
+Because the $g_i$ are real, the zeros are either real or come in complex-conjugate pairs.
+
+%=====================================================================================================
+\section{Kinematic homometry: flipping zeros}
+
+Here is the key geometric fact. For any point $x$ on the unit circle,
+\begin{equation}
+|x - x_j| = |x_j|\,\bigl|x - 1/x_j^*\bigr| \qquad (|x| = 1) .
+\end{equation}
+So replacing a zero $x_j$ by its mirror image $1/x_j^*$ through the unit circle changes $|P(x)|$ on the circle only by a constant
+factor. That factor is fixed by the condition $\sum g_i = \Delta\rho$. The data $\RRF$ do not change at all, but the polynomial,
+and therefore the step list $g_i$ and the profile, do (Figure~\ref{fig:kin}).
+
+\begin{figure}[h]
+\centering\includegraphics[width=\linewidth]{f3_kin_homometry}
+\caption{Kinematic homometry on a 6-cell grid. (a) Two quite different profiles. (b) Their kinematic $\RRF$ are identical to machine
+precision. (c) The zeros of $P(x)$ for both. Profile B is obtained from A by reflecting zeros through the unit circle (arrows); the
+unit circle itself is the real-$q$ axis where the data live.}
+\label{fig:kin}
+\end{figure}
+
+\begin{idea}[Counting the family]
+Each independent flip doubles the number of solutions. With $m$ flippable zero groups (a conjugate pair counts as one group)
+there are $2^m$ homometric profiles. For the 6-cell example, $m=4$ gives 16 members, of which 8 respect a physical density
+window. On a 15-cell protein grid, $2^8 = 256$ members is typical. Most are unphysical (negative density, or denser than
+any lipid or protein), which is the first, cheap filter.
+\end{idea}
+
+\paragraph{The kinematic fit is convex.} Equation \eqref{eq:poly} is linear in the autocorrelation coefficients
+$a_k = \sum_i g_i g_{i+k}$: $\RRF \propto a_0 + 2\sum_k a_k \cos(qk\Delta z)$. Fitting the $a_k$ is a linear least-squares problem.
+The only constraint is that the resulting $A(\omega) = a_0 + 2\sum_k a_k\cos(k\omega)$ is non-negative, and by the
+Fej\'er--Riesz theorem every such $A$ factors into some $|P|^2$. The tool uses this convex fit as a fast, search-free way to propose
+candidate solutions. It then factors each candidate into its whole $2^m$ family.
+
+%=====================================================================================================
+\section{Why the Born picture is not enough}
+
+Equation~\eqref{eq:master} neglects multiple scattering and refraction. Near $q_c$ the X-rays are strongly reflected and refracted,
+and the Born result is wrong by much more than the error bars. Figure~\ref{fig:born} makes the point on real data: one good
+profile for the i2 film fits the data at $\chi^2/N = 1.19$ when its reflectivity is computed exactly (Parratt), and at
+$\chi^2/N = 7.3$ when computed with Born. On the other protein films the Born error was 7--26 in $\chi^2/N$, 33--70~\% of it at
+$q < 0.1$~\AA$^{-1}$.
+
+\begin{figure}[h]
+\centering\includegraphics[width=\linewidth]{f4_born_fail}
+\caption{(a) The same i2 profile, computed exactly (Parratt) and kinematically (Born), against the data. (b) The difference in units
+of the error bar. The Born error is largest at low $q$, exactly where a slowly decaying protein tail leaves its signature.}
+\label{fig:born}
+\end{figure}
+
+Two consequences followed, and both were measured:
+\begin{itemize}
+\item \textbf{Born cannot judge thickness.} The kinematic fit absorbs its own model error by bending the autocorrelation. It then fits
+nearly as well with too few cells as with enough. Kinematic AIC gains for enlarging the grid were 0--23, whatever was done with the
+intensity scale. Parratt gains on the same data were 120--265.
+\item \textbf{Born partners are not exact partners.} Two kinematic partners have identical Born reflectivities but, computed
+exactly, can differ by $\chi^2/N = 1.2$ versus 6.4 on the same data.
+\end{itemize}
+The question is then whether homometry survives in the exact theory, or whether low-$q$ dynamical effects remove it.
+
+%=====================================================================================================
+\section{Exact homometry inside the Parratt formalism}
+
+\subsection{The amplitude as a function of complex $q$}
+The Parratt recursion (equivalently, the transfer-matrix solution of the wave equation
+$\psi'' + [k_z^2 - 4\pi r_e\rho(z)]\psi = 0$ with $k_z = q/2$) produces the complex amplitude $r(q)$. Nothing in it requires $q$ to be
+real. Inside the film only $\cos(k_jh)$, $\sin(k_jh)/k_j$ and $k_j\sin(k_jh)$ appear, which are even in the local wavenumber $k_j$, so
+$r(q)$ continues smoothly into the complex $q$ plane. It is like the polynomial $P$, except that it has infinitely many zeros. The
+data are the values of $|r|$ along the real axis.
+
+\subsection{A flip is a factor of modulus one}
+Take a zero $q_j$ of $r(q)$. A real profile forces zeros to come in mirror pairs $(q_j, -q_j^*)$. Define
+\begin{equation}
+B(q) = \frac{(q - q_j^*)(q + q_j)}{(q - q_j)(q + q_j^*)} .
+\end{equation}
+On the real axis $|B(q)| = 1$ exactly: numerator and denominator are complex conjugates of each other. Multiplying $r(q)$ by $B(q)$
+moves the zero pair to its mirror image across the real axis (Figure~\ref{fig:flip}). The new function has \emph{exactly} the same
+modulus at every real $q$. No approximation is made: $r$ is the exact Parratt amplitude, so multiple scattering, refraction and
+the critical edge are all included.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.62\linewidth]{f8_flip_sketch}
+\caption{The complex $q$ plane. Data live on the real axis. A flip moves a zero pair
+$(q_j,-q_j^*)$ (filled) to $(q_j^*,-q_j)$ (open). A zero on the imaginary axis is its own mirror partner and flips alone. When the
+bulks differ, the total-reflection window $|q|<q_c$ is a branch cut. Zeros reached by continuing through that window are not
+flipped.}\label{fig:flip}
+\end{figure}
+
+\paragraph{One normalisation rule.} Every reflection amplitude obeys $r(0) = -1$ (total reflection with a phase of $\pi$). A flip
+factor must therefore satisfy $B(0)=1$. The pair factor above does. For a self-paired zero on the imaginary axis, the bare factor
+$(q-q_j^*)/(q-q_j)$ equals $-1$ at $q=0$ and must be multiplied by $-1$. Without that sign, the flipped amplitude cannot belong to any
+film. Our first numerical test failed this way and was diagnosed by exactly this argument.
+
+\subsection{Does every flip correspond to a real film?}
+For a film with the \emph{same} medium on both sides this is a theorem of inverse scattering theory. The zeros of the reflection
+coefficient parametrise the potential, i.e.\ the EDP. Any choice of flips gives a real profile of the same thickness, and every
+profile with the same $|r|$ arises this way (Korotyaev 2005; Korotyaev \& Mokeev, Thm.~2.6; Aktosun \& Sacks 2000). For a film between
+\emph{air and water} the literature appears silent. A dedicated analysis this month (\texttt{math\_bulk/REPORT.md}) found:
+\begin{itemize}
+\item the flips are exact symmetries of $|r|$ on the whole real axis, including the total-reflection window (exact algebra);
+\item every partner on the same support is a set of flips (proven at the level of zeros, with one factorisation step only sketched);
+\item realisability: every flip tested is realised by a real film on the same support (numerical, by two independent methods);
+\item the film thickness and the interface jumps are invariant.
+\end{itemize}
+The tool does not rely on the theorem. Every partner it reports is checked numerically by inverting it back onto the grid.
+
+\subsection{Following each zero from weak to strong scattering}
+To connect the exact zeros to the kinematic ones, scale the whole profile, $\rho \to \lambda\rho$, and track the zeros as
+$\lambda$ goes from 0.01 (weak scattering, where Born is exact) to 1 (the real film). Figure~\ref{fig:tracks} shows the result for
+the i2 film. Every zero starts at its kinematic root and moves by only 0.001--0.004~\AA$^{-1}$. The largest shift belongs to the
+zero nearest $q_c$.
+
+\begin{figure}[h]
+\centering\includegraphics[width=\linewidth]{f5_zero_tracks}
+\caption{(a) Zeros of the exact amplitude for the i2 film (filled) and the kinematic roots they grow out of (open). They are
+nearly on top of each other, so each exact zero inherits its kinematic label. (b) The flip factor $B(q)$ for one in-band zero: its
+modulus is exactly 1, so the data cannot see it, while its phase winds by $2\pi$ across the zero pair, and that phase is what
+changes the profile.}
+\label{fig:tracks}
+\end{figure}
+
+\begin{idea}[Why low-$q$ ``phase information'' does not break homometry]
+It is often said that dynamical effects near $q_c$ carry phase information. They do, but it is information about the phase of the
+\emph{kinematic} amplitude, which is why kinematic partners stop being exact partners. The phase of the \emph{exact} amplitude stays
+invisible, and the exact amplitude has its own zeros to flip. The symmetry group survives with the same size and the same labels;
+dynamical effects only nudge each partner (by 0.002--0.014~e/\AA$^3$ on i2).
+\end{idea}
+
+\subsection{From a flipped amplitude back to a profile}
+The flipped amplitude $\tilde r = r\,B$ is a target with its phase known. The tool fits the grid's cell densities, roughness and a
+translation to the real and imaginary parts of $\tilde r$ on the measured $q$ range. With the phase known this fit is nearly unique and
+converges easily (Figure~\ref{fig:family}). On fine grids (14--15 cells) every flip of every tested film inverted to within the
+noise. On coarse grids an exact partner is a smooth profile that a single-roughness grid can only approximate: 6 cells gave 4 of
+16 exact, 12 cells gave 64 of 64. The tool keeps such ``near'' partners, polishes them, and lets the usual $\chi^2$ acceptance
+decide.
+
+\begin{figure}[h]
+\centering\includegraphics[width=\linewidth]{f6_exact_family}
+\caption{The exact family of one i2 solution (15 cells, 256 flip patterns, all inverted). (a) The physical partner differs
+visibly in the protein region. Two flip patterns give it: 00001000 and 00001010 invert to profiles within 0.001~e/\AA$^3$ of each
+other. The extra flip in the second is of the zero at $q \approx 0.627$~\AA$^{-1}$, just beyond the measured range and almost on the
+real axis, so its effect on $r(q)$ falls outside the data. Flips of zeros the data cannot reach do not create distinguishable
+structures. (b) Most partners need negative density and are discarded. (c) The partner's reflectivity differs from the parent's
+by a few percent of an error bar: the two profiles are indistinguishable by this measurement.}
+\label{fig:family}
+\end{figure}
+
+%=====================================================================================================
+\section{Film thickness is a model-order question}
+
+Flips never change the thickness of a film. Thickness therefore cannot be decided by homometry; it has to come from asking how
+many grid cells the data are willing to pay for. The tool compares grid sizes $K$ by the Akaike criterion
+\begin{equation}
+\mathrm{AIC}(K) = \chi^2_{\min}(K) + 2\,(K+3),
+\end{equation}
+where $\chi^2_{\min}(K)$ is the best \emph{exact} (Parratt) fit on a $K$-cell grid. The three extra parameters are roughness,
+$q$-offset and intensity scale. Two details matter (Figure~\ref{fig:order}):
+\begin{itemize}
+\item \textbf{Nested seeds.} The best fit at $K-1$, padded with one empty or bulk cell, is the same profile on a $K$-cell grid, so
+$\chi^2_{\min}(K)$ can only go down. Each $K$ also gets fresh starts from the kinematic fit. These are clipped into the density
+window when no kinematic family member is physical, which happens for dense films and left the old tool with no solution at all on
+two of them.
+\item \textbf{A bounded intensity scale.} With the scale free, a too-small grid compensates its missing tail by rescaling the
+whole curve (by up to 1.24--1.37 on the protein scans), and AIC keeps falling as $K$ grows. Bounding the scale to
+$[0.95, 1.10]$ gives a clear minimum followed by a plateau.
+\end{itemize}
+The rule is to start at the Patterson floor and stop after three grid sizes that fail to improve AIC by at least 2. On seven protein
+scans it chose 12--18 cells, within $-3$ to $+1$ cells of the grid that holds the recorded XLayersPDB profiles. The old
+Patterson-based cap allowed only 9--14.
+
+\begin{figure}[h]
+\centering\includegraphics[width=\linewidth]{f7_model_order}
+\caption{(a) AIC versus grid size for seven protein scans, relative to the chosen $K^*$ (circles), on a symmetric-log scale. Large
+gains up to $K^*$, then a plateau. (b) With a free intensity scale, AIC keeps improving past the right size, by drifting the
+scale (labels) far from 1. A bounded scale stops this.}
+\label{fig:order}
+\end{figure}
+
+\paragraph{What did not work, and why.} A distorted-wave (DWBA) treatment about the bare water surface reproduces the exact
+reflectivity of good profiles nearly to within the noise. It also allows a convex relaxation solved to global optimality, giving a
+certified lower bound on $\chi^2_{\min}(K)$. That bound was valid and nearly tight at the right $K$, but too loose at small $K$ to rule
+those grids out. Model order therefore comes from real Parratt fits, with the convex bound kept only as a safety check.
+
+%=====================================================================================================
+\section{The workflow, step by step}
+
+\begin{center}
+\begin{tikzpicture}[node distance=5mm and 6mm,
+  box/.style={draw=c1!70!black,fill=c1!6,rounded corners=2pt,align=center,text width=31mm,minimum height=11mm,font=\small},
+  outbox/.style={draw=c3!70!black,fill=c3!8,rounded corners=2pt,align=center,text width=31mm,minimum height=11mm,font=\small},
+  arr/.style={-{Stealth[length=2.2mm]},thick,draw=black!60}]
+\node[box] (data) {$\RRF$ data,\\known bulks};
+\node[box,right=of data] (pat) {Patterson:\\floor on $K$};
+\node[box,right=of pat] (order) {Parratt model order\\(bounded scale,\\nested + kinematic seeds)};
+\node[box,right=of order] (kept) {keep $K^*$\\(and $K^*\pm1$ if close)};
+\node[box,below=of kept] (enum) {enumerate parents:\\kinematic families\\+ random audit};
+\node[box,left=of enum] (cert) {polish + certify\\(full Hessian)};
+\node[box,left=of cert] (exact) {exact zero-flip family\\of the best parents};
+\node[outbox,left=of exact] (rep) {report: families,\\bands, flags;\\push EDP to a model};
+\draw[arr] (data)--(pat); \draw[arr] (pat)--(order); \draw[arr] (order)--(kept); \draw[arr] (kept)--(enum);
+\draw[arr] (enum)--(cert); \draw[arr] (cert)--(exact); \draw[arr] (exact)--(rep);
+\end{tikzpicture}
+\end{center}
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Inputs.} $\RRF$ in the fit window, the two bulk densities, grid spacing $\Delta z = \pi/(1.25\,q_{\max})$.
+\item \textbf{Errors.} The error column, plus either a supplied covariance or, for files without stitching metadata, the
+scan seams: joins found from abrupt drops in the relative error, each given an unknown multiplicative step (a covariance whose
+step size is estimated from the data by maximum likelihood). A flexible grid would otherwise bend into the steps.
+\item \textbf{Patterson.} Displayed, and used only as the smallest grid size, $\lceil \text{span}/\Delta z\rceil$.
+\item \textbf{Model order.} Parratt AIC with the stopping rule above.
+\item \textbf{Parents at the kept grid sizes.} Kinematic family members, polished with Parratt, plus a seeded random audit that
+checks the enumeration missed nothing. Every endpoint is certified as a true local minimum: full finite-difference Hessian
+positive definite on the free cells, Newton decrement small. A cell pinned on the density window counts as a minimum only if
+moving it inward would not lower $\chi^2$ (the Karush--Kuhn--Tucker condition), tested together with the free cells.
+\item \textbf{Exact families.} For the best distinct parents, all zero flips, inverted onto the grid and polished. Exact partners
+have the parent's reflectivity, so they cannot be told apart by these data.
+\item \textbf{Report.} Distinct EDPs, grouped by family, with $\chi^2$, uncertainty bands and warning flags. Any EDP can be pushed
+into a layer model (XLayers, XLayersPDB, \dots) as a starting point.
+\end{enumerate}
+
+%=====================================================================================================
+\section{Examples on real data}
+\label{sec:examples}
+\input{examples.tex}
+
+%=====================================================================================================
+\section{What one curve cannot decide, and how to decide it}
+
+\begin{itemize}
+\item \textbf{Members of an exact family.} By construction they have the same reflectivity. The physical density window removes
+most of them. The rest are genuinely undetermined by this curve.
+\item \textbf{A second measurement with a changed known part} breaks the symmetry: a different subphase contrast, or a change
+of reference layer (Aktosun \& Sacks; Majkrzak \& Berk's reference-layer method). In XModJointFit terms that is a joint fit, which
+is the coverage- and reference-variation idea.
+\item \textbf{The evanescent field.} When the bulks differ, flips also change the transmitted, evanescent wave below $q_c$, which
+the reflectivity cannot see. A measurement sensitive to that field, such as total-reflection fluorescence from a label or ion, or
+X-ray standing waves, carries phase information the reflectivity lacks.
+\item \textbf{A structural model.} A protein template (XLayersPDB) admits only a few profiles, so most homometric partners
+cannot be represented by it. That is why such fits look unique. The uniqueness comes from the model, not from the data, and the
+exact-flip machinery can quantify it.
+\item \textbf{Caveat: lateral heterogeneity.} Everything here assumes one laterally averaged profile. If protein-covered and
+bare patches reflect incoherently, the curve is a sum of reflectivities, and single-profile solutions become ``effective''
+profiles that are neither the average nor any patch.
+\end{itemize}
+
+%=====================================================================================================
+\appendix
+\section{Formulas used by the tool}
+
+\paragraph{Transfer matrix.} On slices of thickness $h$ with $U_j = 4\pi r_e(\rho_j-\rho_t)$ and $k_j^2 = k_z^2 - U_j$,
+$(\psi,\psi')$ is propagated upward from the substrate, where $\psi = e^{ik_bz}$ and $k_b = k_z\sqrt{1 - 4\pi r_e\Delta\rho/k_z^2}$.
+At the top edge, $\psi = A + B$ and $\psi' = ik_z(A-B)$, and $r = B/A$. Slices of pure bulk are dropped; the air slices are
+restored as the exact phase $e^{2ik_z\Delta}$.
+
+\paragraph{Flip factors.} For a pair: $B(q) = \dfrac{(q - q_j^*)(q + q_j)}{(q - q_j)(q + q_j^*)}$. For a self-paired zero:
+$B(q) = -\dfrac{q - q_j^*}{q - q_j}$. Both have $|B|=1$ on the real axis and $B(0)=1$.
+
+\paragraph{Kinematic roots.} $q_j = -i\ln(x_j)/\Delta z$ for the zeros $x_j$ of $P(x)$. Zeros with $\mathrm{Re}\,q_j>0$ form
+pairs with $-q_j^*$; zeros on the imaginary axis are self-paired.
+
+\paragraph{Acceptance.} Certified minima with $\mathrm{AIC} \le \mathrm{AIC}_{\text{best}} + T\max(1,\chi^2_{\text{best}}/\nu)$
+are accepted, with $T = 10$. Identity between profiles is the translation-aligned maximum density difference, tolerance
+0.01~e/\AA$^3$.
+
+\section*{Sources}
+\small
+\begin{itemize}
+\item E.~Korotyaev, \emph{Inverse resonance scattering on the real line}, Inverse Problems \textbf{21}, 325 (2005).
+\item E.~Korotyaev and D.~Mokeev, \emph{Inverse resonance scattering for massless Dirac operators on the real line}, arXiv:2009.07031.
+\item T.~Aktosun and P.~Sacks, Inverse Problems \textbf{14}, 211 (1998); Inverse Problems \textbf{16}, 821 (2000); SIAM J.\ Appl.\ Math.\ \textbf{60}, 1340 (2000).
+\item C.~F.~Majkrzak and N.~F.~Berk, Phys.\ Rev.\ B \textbf{52}, 10827 (1995) (reference layers).
+\item This project: \texttt{handoff/37-model-independent-edp.md}, \texttt{math\_bulk/REPORT.md}, and the stock export's
+\texttt{edpscan\_tests/WORKFLOW\_V2.md} and \texttt{DWBA\_PARRATT\_HOMOMETRY.md}.
+\end{itemize}
+\end{document}

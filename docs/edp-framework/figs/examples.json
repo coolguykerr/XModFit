@@ -1,0 +1,581 @@
+[
+ {
+  "name": "dppc",
+  "label": "DPPC monolayer (in-tree fixture)",
+  "q": [
+   0.02625,
+   0.45
+  ],
+  "N": 80,
+  "dz": 5.585053606381854,
+  "floor": 5,
+  "kstar": 8,
+  "kept": [
+   8,
+   9
+  ],
+  "chi2n": 0.40061541359419695,
+  "ys": 1.0302396283816724,
+  "acc": 108,
+  "distinct": 32,
+  "fams": [
+   {
+    "parent": 191,
+    "K": 8,
+    "units": 5,
+    "lost": 0,
+    "used": 5,
+    "patterns": 32,
+    "inverted": 23,
+    "near": 32,
+    "max_resid": 0.5142619461557709,
+    "physical": 0,
+    "added": 0,
+    "matched": 0,
+    "zero_shift": 0.002471491232389017
+   },
+   {
+    "parent": 107,
+    "K": 8,
+    "units": 5,
+    "lost": 0,
+    "used": 5,
+    "patterns": 32,
+    "inverted": 25,
+    "near": 32,
+    "max_resid": 0.29029664042415426,
+    "physical": 0,
+    "added": 0,
+    "matched": 0,
+    "zero_shift": 0.0024359159552383575
+   },
+   {
+    "parent": 141,
+    "K": 9,
+    "units": 6,
+    "lost": 0,
+    "used": 6,
+    "patterns": 64,
+    "inverted": 56,
+    "near": 64,
+    "max_resid": 0.15816024066598017,
+    "physical": 0,
+    "added": 0,
+    "matched": 0,
+    "zero_shift": 0.002507653231788566
+   }
+  ],
+  "time": 252.73509430885315,
+  "flags": [
+   "rho-railed",
+   "interior rail x1",
+   "clipped start"
+  ],
+  "warnings": [
+   "COMPLETENESS: 1 accepted minima were found only by the audit, not by the enumeration",
+   "the best minimum has cells on the density window inside the film (rho-railed, interior rail x1, clipped start): the cells are not a structure -- read the profile, and treat a fit that needs a railed cell as a sign of systematic error or too fine a grid",
+   "scan seams modelled as a stitch covariance: 4 seam(s) at q = 0.0400, 0.1000, 0.1900, 0.2100, step 0.10 % per join (estimated from the data; no sidecar) -- the estimate sits on its bound (0.1-10 %)"
+  ],
+  "partner": {
+   "n_partner": 0,
+   "n_partner_cert": 0
+  },
+  "seams": [
+   0.04,
+   0.1,
+   0.19,
+   0.21
+  ],
+  "step": 0.0010000000000000002,
+  "step_bound": true,
+  "diag": 0.40133187154694794
+ },
+ {
+  "name": "i2_tim3_1000",
+  "label": "TIM3 i2",
+  "q": [
+   0.026,
+   0.55
+  ],
+  "N": 78,
+  "dz": 4.569589314312426,
+  "floor": 6,
+  "kstar": 13,
+  "kept": [
+   13,
+   14
+  ],
+  "chi2n": 1.024883407364086,
+  "ys": 1.0398447789502754,
+  "acc": 369,
+  "distinct": 149,
+  "fams": [
+   {
+    "parent": 88,
+    "K": 14,
+    "units": 8,
+    "lost": 0,
+    "used": 8,
+    "patterns": 256,
+    "inverted": 256,
+    "near": 256,
+    "max_resid": 0.016987103098903576,
+    "physical": 0,
+    "added": 0,
+    "matched": 0,
+    "zero_shift": 0.0026235683412491467
+   },
+   {
+    "parent": 377,
+    "K": 14,
+    "units": 8,
+    "lost": 0,
+    "used": 8,
+    "patterns": 256,
+    "inverted": 256,
+    "near": 256,
+    "max_resid": 0.00800515467010609,
+    "physical": 2,
+    "added": 1,
+    "matched": 1,
+    "zero_shift": 0.002704357803061233
+   },
+   {
+    "parent": 424,
+    "K": 14,
+    "units": 8,
+    "lost": 0,
+    "used": 8,
+    "patterns": 256,
+    "inverted": 256,
+    "near": 256,
+    "max_resid": 0.023001099239156313,
+    "physical": 9,
+    "added": 4,
+    "matched": 5,
+    "zero_shift": 0.002717250687564343
+   }
+  ],
+  "time": 1088.5840501785278,
+  "flags": [
+   "rho-railed",
+   "interior rail x1"
+  ],
+  "warnings": [
+   "1048 polish starts (44 physical members); only 300 were polished, shared across the 6 kinematic basins with physical members first -- raise \"max members polished\" for more",
+   "COMPLETENESS: 12 accepted minima were found only by the audit, not by the enumeration -- most likely members the polish cap left unpolished: raise \"max members polished\"",
+   "the best minimum has cells on the density window inside the film (rho-railed, interior rail x1): the cells are not a structure -- read the profile, and treat a fit that needs a railed cell as a sign of systematic error or too fine a grid",
+   "on the error column alone the best fits at chi2/N 2.99 (1.02 with the covariance): the covariance absorbs much of the misfit -- check the reflectivity plot",
+   "scan seams modelled as a stitch covariance: 5 seam(s) at q = 0.0400, 0.0900, 0.1500, 0.2600, 0.4500, step 1.66 % per join (estimated from the data; no sidecar)"
+  ],
+  "partner": {
+   "n_partner": 7,
+   "n_partner_cert": 7,
+   "dev": 0.04719322154970995,
+   "cert": true,
+   "pattern": "00000010"
+  },
+  "seams": [
+   0.04,
+   0.09,
+   0.15,
+   0.26,
+   0.45
+  ],
+  "step": 0.01663048625954056,
+  "step_bound": false,
+  "diag": 2.9880302548829882
+ },
+ {
+  "name": "f7_tim1_1500",
+  "label": "TIM1 f7",
+  "q": [
+   0.026,
+   0.55
+  ],
+  "N": 78,
+  "dz": 4.569589314312426,
+  "floor": 10,
+  "kstar": 13,
+  "kept": [
+   13,
+   14
+  ],
+  "chi2n": 1.0760901564650125,
+  "ys": 1.0306105300962352,
+  "acc": 336,
+  "distinct": 114,
+  "fams": [
+   {
+    "parent": 34,
+    "K": 14,
+    "units": 8,
+    "lost": 1,
+    "used": 7,
+    "patterns": 128,
+    "inverted": 94,
+    "near": 128,
+    "max_resid": 0.08077648020155839,
+    "physical": 3,
+    "added": 0,
+    "matched": 3,
+    "zero_shift": 0.0033736097813178226
+   },
+   {
+    "parent": 110,
+    "K": 14,
+    "units": 8,
+    "lost": 1,
+    "used": 7,
+    "patterns": 128,
+    "inverted": 128,
+    "near": 128,
+    "max_resid": 0.03690202759059115,
+    "physical": 0,
+    "added": 0,
+    "matched": 0,
+    "zero_shift": 0.0033856387511629407
+   },
+   {
+    "parent": 218,
+    "K": 14,
+    "units": 8,
+    "lost": 1,
+    "used": 7,
+    "patterns": 128,
+    "inverted": 122,
+    "near": 128,
+    "max_resid": 0.05549090557737203,
+    "physical": 5,
+    "added": 2,
+    "matched": 3,
+    "zero_shift": 0.0034064153583833467
+   }
+  ],
+  "time": 1137.564480304718,
+  "flags": [
+   "rho-railed",
+   "interior rail x1",
+   "empty leading cell"
+  ],
+  "warnings": [
+   "the outermost Patterson peak is faint; the span (43.0 A) is uncertain",
+   "1256 polish starts (0 physical members); only 300 were polished, shared across the 6 kinematic basins with physical members first -- raise \"max members polished\" for more",
+   "exact family of parent 34 (K=14): 1 zero(s) could not be tracked; their flips were not enumerated",
+   "exact family of parent 110 (K=14): 1 zero(s) could not be tracked; their flips were not enumerated",
+   "exact family of parent 218 (K=14): 1 zero(s) could not be tracked; their flips were not enumerated",
+   "COMPLETENESS: 13 accepted minima were found only by the audit, not by the enumeration -- most likely members the polish cap left unpolished: raise \"max members polished\"",
+   "the best minimum has cells on the density window inside the film (rho-railed, interior rail x1, empty leading cell): the cells are not a structure -- read the profile, and treat a fit that needs a railed cell as a sign of systematic error or too fine a grid",
+   "scan seams modelled as a stitch covariance: 5 seam(s) at q = 0.0400, 0.0900, 0.1500, 0.2200, 0.4500, step 0.76 % per join (estimated from the data; no sidecar)"
+  ],
+  "partner": {
+   "n_partner": 8,
+   "n_partner_cert": 8,
+   "dev": 0.06565666052353997,
+   "cert": true,
+   "pattern": "1000111"
+  },
+  "seams": [
+   0.04,
+   0.09,
+   0.15,
+   0.22,
+   0.45
+  ],
+  "step": 0.0075697164955904166,
+  "step_bound": false,
+  "diag": 2.024640670382471
+ },
+ {
+  "name": "p3r2_tim3",
+  "label": "TIM3 p3r2",
+  "q": [
+   0.026,
+   0.55
+  ],
+  "N": 78,
+  "dz": 4.569589314312426,
+  "floor": 6,
+  "kstar": 11,
+  "kept": [
+   11,
+   12
+  ],
+  "chi2n": 0.9790734376704535,
+  "ys": 1.020200359116532,
+  "acc": 330,
+  "distinct": 50,
+  "fams": [
+   {
+    "parent": 350,
+    "K": 11,
+    "units": 6,
+    "lost": 0,
+    "used": 6,
+    "patterns": 64,
+    "inverted": 64,
+    "near": 64,
+    "max_resid": 0.023632316435534505,
+    "physical": 17,
+    "added": 0,
+    "matched": 17,
+    "zero_shift": 0.002636442996013455
+   },
+   {
+    "parent": 278,
+    "K": 11,
+    "units": 6,
+    "lost": 0,
+    "used": 6,
+    "patterns": 64,
+    "inverted": 64,
+    "near": 64,
+    "max_resid": 0.022434141819123583,
+    "physical": 17,
+    "added": 0,
+    "matched": 17,
+    "zero_shift": 0.002631276905978551
+   },
+   {
+    "parent": 232,
+    "K": 11,
+    "units": 6,
+    "lost": 0,
+    "used": 6,
+    "patterns": 64,
+    "inverted": 64,
+    "near": 64,
+    "max_resid": 0.01090411338961684,
+    "physical": 19,
+    "added": 0,
+    "matched": 19,
+    "zero_shift": 0.0026198452691759064
+   }
+  ],
+  "time": 723.9164183139801,
+  "flags": [
+   "empty leading cell"
+  ],
+  "warnings": [
+   "328 polish starts (24 physical members); only 300 were polished, shared across the 6 kinematic basins with physical members first -- raise \"max members polished\" for more",
+   "COMPLETENESS: 1 accepted minima were found only by the audit, not by the enumeration -- most likely members the polish cap left unpolished: raise \"max members polished\"",
+   "on the error column alone the best fits at chi2/N 2.39 (0.98 with the covariance): the covariance absorbs much of the misfit -- check the reflectivity plot",
+   "scan seams modelled as a stitch covariance: 5 seam(s) at q = 0.0400, 0.0900, 0.1500, 0.2200, 0.4500, step 0.80 % per join (estimated from the data; no sidecar)"
+  ],
+  "partner": {
+   "n_partner": 10,
+   "n_partner_cert": 10,
+   "dev": 0.07538025038323738,
+   "cert": true,
+   "pattern": "010000"
+  },
+  "seams": [
+   0.04,
+   0.09,
+   0.15,
+   0.22,
+   0.45
+  ],
+  "step": 0.007954283367301142,
+  "step_bound": false,
+  "diag": 2.3883703299773082
+ },
+ {
+  "name": "Tim4_F2",
+  "label": "TIM4 F2",
+  "q": [
+   0.026,
+   0.58
+  ],
+  "N": 84,
+  "dz": 4.1887902047863905,
+  "floor": 11,
+  "kstar": 16,
+  "kept": [
+   16,
+   17
+  ],
+  "chi2n": 0.9496987568042592,
+  "ys": 0.95,
+  "acc": 363,
+  "distinct": 78,
+  "fams": [
+   {
+    "parent": 63,
+    "K": 16,
+    "units": 9,
+    "lost": 0,
+    "used": 9,
+    "patterns": 512,
+    "inverted": 512,
+    "near": 512,
+    "max_resid": 0.00573581474462881,
+    "physical": 0,
+    "added": 0,
+    "matched": 0,
+    "zero_shift": 0.003583408872543478
+   },
+   {
+    "parent": 344,
+    "K": 16,
+    "units": 9,
+    "lost": 0,
+    "used": 9,
+    "patterns": 512,
+    "inverted": 512,
+    "near": 512,
+    "max_resid": 0.004954784477075845,
+    "physical": 0,
+    "added": 0,
+    "matched": 0,
+    "zero_shift": 0.0035718530861765588
+   },
+   {
+    "parent": 113,
+    "K": 16,
+    "units": 9,
+    "lost": 0,
+    "used": 9,
+    "patterns": 512,
+    "inverted": 512,
+    "near": 512,
+    "max_resid": 0.0034332848611240314,
+    "physical": 1,
+    "added": 0,
+    "matched": 1,
+    "zero_shift": 0.0035592962697403724
+   }
+  ],
+  "time": 2755.760261774063,
+  "flags": [
+   "rho-railed",
+   "scale on bound",
+   "interior rail x3",
+   "cells unresolved (sigma > dz)",
+   "clipped start"
+  ],
+  "warnings": [
+   "the outermost Patterson peak is faint; the span (42.2 A) is uncertain",
+   "the best fit at K*=16 has its scale on the bound (0.950): a normalisation or systematics problem, not structure -- check R/R_F, or widen the scale bounds",
+   "3048 polish starts (0 physical members); only 300 were polished, shared across the 7 kinematic basins with physical members first -- raise \"max members polished\" for more",
+   "COMPLETENESS: 11 accepted minima were found only by the audit, not by the enumeration -- most likely members the polish cap left unpolished: raise \"max members polished\"",
+   "the best minimum has cells on the density window inside the film (rho-railed, scale on bound, interior rail x3, cells unresolved (sigma > dz), clipped start): the cells are not a structure -- read the profile, and treat a fit that needs a railed cell as a sign of systematic error or too fine a grid",
+   "scan seams modelled as a stitch covariance: 7 seam(s) at q = 0.0340, 0.0560, 0.1400, 0.1900, 0.2300, 0.3400, 0.4700, step 0.24 % per join (estimated from the data; no sidecar)"
+  ],
+  "partner": {
+   "n_partner": 1,
+   "n_partner_cert": 1,
+   "dev": 0.04184422263016063,
+   "cert": true,
+   "pattern": "100011101"
+  },
+  "seams": [
+   0.034,
+   0.056,
+   0.14,
+   0.19,
+   0.23,
+   0.34,
+   0.47
+  ],
+  "step": 0.002417442083700731,
+  "step_bound": false,
+  "diag": 1.0017142737736233
+ },
+ {
+  "name": "hTIM4_F2",
+  "label": "hTIM4 F2",
+  "q": [
+   0.026,
+   0.64
+  ],
+  "N": 100,
+  "dz": 3.866575573648976,
+  "floor": 7,
+  "kstar": 15,
+  "kept": [
+   15,
+   16
+  ],
+  "chi2n": 0.8730120254485051,
+  "ys": 1.0440105203156402,
+  "acc": 372,
+  "distinct": 55,
+  "fams": [
+   {
+    "parent": 155,
+    "K": 15,
+    "units": 8,
+    "lost": 0,
+    "used": 8,
+    "patterns": 256,
+    "inverted": 256,
+    "near": 256,
+    "max_resid": 0.0011160829453232602,
+    "physical": 32,
+    "added": 2,
+    "matched": 30,
+    "zero_shift": 0.002939626782866786
+   },
+   {
+    "parent": 138,
+    "K": 15,
+    "units": 8,
+    "lost": 0,
+    "used": 8,
+    "patterns": 256,
+    "inverted": 256,
+    "near": 256,
+    "max_resid": 0.0012247147794084623,
+    "physical": 31,
+    "added": 1,
+    "matched": 30,
+    "zero_shift": 0.002943896341583624
+   },
+   {
+    "parent": 328,
+    "K": 15,
+    "units": 8,
+    "lost": 0,
+    "used": 8,
+    "patterns": 256,
+    "inverted": 256,
+    "near": 256,
+    "max_resid": 0.00036535828845716075,
+    "physical": 36,
+    "added": 0,
+    "matched": 36,
+    "zero_shift": 0.0028995614580876947
+   }
+  ],
+  "time": 2494.128722667694,
+  "flags": [
+   "cells unresolved (sigma > dz)",
+   "clipped start"
+  ],
+  "warnings": [
+   "4328 polish starts (0 physical members); only 300 were polished, shared across the 12 kinematic basins with physical members first -- raise \"max members polished\" for more",
+   "COMPLETENESS: 4 accepted minima were found only by the audit, not by the enumeration -- most likely members the polish cap left unpolished: raise \"max members polished\"",
+   "scan seams modelled as a stitch covariance: 7 seam(s) at q = 0.0350, 0.0425, 0.0900, 0.1900, 0.2200, 0.4100, 0.6100, step 0.66 % per join (estimated from the data; no sidecar)"
+  ],
+  "partner": {
+   "n_partner": 18,
+   "n_partner_cert": 17,
+   "dev": 0.056476050332725625,
+   "cert": true,
+   "pattern": "10001110"
+  },
+  "seams": [
+   0.035,
+   0.0425,
+   0.09,
+   0.19,
+   0.22,
+   0.41,
+   0.61
+  ],
+  "step": 0.006599736309040806,
+  "step_bound": false,
+  "diag": 1.6898895570629417
+ }
+]

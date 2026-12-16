@@ -51,7 +51,7 @@ autocorrelation of the step vector (`edpscan/grid.py` module docstring):
 At fixed (K, sigma, qoff) the data fix `c = yscale*a` by weighted least squares; realisability
 `A >= 0` on `omega in [0, pi]` (Fejer-Riesz) is a set of linear inequalities, so the constrained
 problem is a convex constrained least squares (`afit`; solved exactly by `grid._lsi`, Lawson-Hanson
-LSI -> LDP -> NNLS -- SLSQP until 2026-12-14, when it was found to fail on most constrained fits, ง6).
+LSI -> LDP -> NNLS -- SLSQP until 2026-12-14, when it was found to fail on most constrained fits, ยง6).
 yscale is what is left after imposing `A(0) = drho^2`. `afit_basins` profiles the chi2 over
 (sigma, qoff) on a 29 x 5 grid, polishes the 2-D local minima and the sigma minima of the
 qoff-profiled curve (plus the previous K's solutions: the grids are nested), and dedups by
@@ -493,6 +493,60 @@ off.
     - Partners also differ in the evanescent transmission below q_c, a phase-breaking lever (TRXF /
       standing waves) that equal media lack.
     - The tool still verifies each partner numerically, so it never relies on the proof.
+- **Certificate fix: railed minima (2026-12-15).** `certify.certify` took the gradient, the decrement
+  and the whole Hessian at a copy of the point with every railed coordinate (a cell on the density
+  window, room < 4 stencil steps) shifted 2 steps inward. The unit-cube curvature is ~1e7, so that
+  shift alone put a gradient of ~1e2 into the free coordinates and a fake decrement of 2e-3..7e-3
+  (tol ~1.5e-3) into every railed endpoint. At the true point the decrement is ~1e-7, and taking the
+  Newton step lowers chi2 by the same amount. Railed endpoints were therefore never certified.
+  - Found by the v2 example runs: f7's 40 physical exact partners fit as well as the best EDP
+    (chi2/N 1.195-1.198 vs 1.198) and none was accepted.
+  - Fix: the free-free Hessian block, the free gradient and f0 are evaluated at u. Only stencils
+    along a railed coordinate use the shifted copy (`fd_hessian_railed`).
+  - New KKT test on railed coordinates. A railed coordinate whose inward one-sided slope descends
+    joins the active set, and the Newton decrement is taken over that set with the full Hessian;
+    coordinates whose step points outward are dropped again. A per-coordinate slope test misses
+    descent along a stiff coupled valley (toy: 1e-6 vs the true 1).
+  - The certificate dict gains `kkt` and `kkt_active`.
+  - Re-certifying every saved endpoint of the 6 example runs (no re-polish):
+
+    | run | certified old -> new | accepted old -> new | KKT failures |
+    |---|---|---|---|
+    | DPPC | 183 -> 233 | 93 -> 112 | 0 |
+    | i2 | 338 -> 429 | 289 -> 371 | 0 |
+    | p3r2 | 368 -> 424 | 329 -> 373 | 0 |
+    | f7 | 71 -> 403 | 30 -> 353 | 0 |
+    | Tim4_F2 | 27 -> 370 | 22 -> 344 | 0 |
+    | hTIM4_F2 | 65 -> 474 | 27 -> 396 | 0 |
+
+    No endpoint lost its certificate, and the best EDP changes on 4 of the 6 runs, because the lowest-AIC
+    endpoints were the railed ones.
+  - v1/v2 results before this fix undercount accepted EDPs and exact partners wherever cells rail,
+    which on dense protein films is nearly all of them. The "nothing certified" fallbacks (widening,
+    extra basins) also fired more often than they should have. Validator part H gains 4 toy checks
+    (railed stiff minimum; KKT failure along a coupled valley; inward slope; outward slope).
+- **Seam-mode example runs (2026-12-15).** The 6 example runs were repeated with the fixed
+  certificate, once without seams and once with detected seams (`edpscan_tests/run_v2.py NAME seam`,
+  stock worktree; seams detected on the full file, kept inside the fitted q range, ML step, GLS).
+  These are the runs `docs/edp-framework/make_examples.py` plots. User's reasoning: for the
+  model-independent tool the seams are the right freedom when no covariance exists, whereas in a
+  rigid model (XLayersPDB/XPR) they are extra freedom that can absorb model misfit.
+
+  | run | step/join | K* no seam -> seam | chi2/N seam (error column) | best vs recorded EDP, beyond the rise |
+  |---|---|---|---|---|
+  | DPPC | 0.10 % (lower bound) | 8 -> 8 | - | unchanged |
+  | i2 | 1.66 % | 13 -> 13 | 1.02 (2.99) | 0.036 -> 0.035 |
+  | f7 | 0.76 % | 14 -> 13 | 1.08 (2.02) | 0.051 -> 0.050 |
+  | p3r2 | 0.80 % | 13 -> 11 | 0.98 (2.39) | 0.064 -> 0.047 |
+  | Tim4_F2 | 0.24 % | 16 -> 16 | 0.95 (1.00) | 0.039 -> 0.021 |
+  | hTIM4_F2 | 0.66 % | 18 -> 15 | 0.87 (1.69) | 0.028 -> 0.009 |
+
+  - Seams bring the best EDP closer to the recorded fit on the TIM4 films and p3r2, and narrow the
+    accepted set (hTIM4: 400 accepted / 118 distinct, spread 0.142 -> 372 / 55, spread 0.082).
+  - p3r2 still zigzags (sigma 1.78 A); Tim4_F2's scale sits on its 0.95 bound.
+  - The XPR side of the same question is in `xpr-seeding-study/XPR_SEAMS_REPORT.md` (not part of
+    this repo): seams move XPR's best pose only on near-ties, and XPR's own ML step (0.6-3.8 %)
+    absorbs rigid-model misfit, so take the step from this tool or from stitching metadata.
 
 ## 7. Claims to verify (audit hooks)
 

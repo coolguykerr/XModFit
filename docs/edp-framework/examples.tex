@@ -1,0 +1,41 @@
+Each dataset below was run through the v2 tool with the dialog defaults, except 16 audit starts per kept grid size, at most 300 polished members, and three exact families. The TIM scans use the $q$ window of their recorded XLayersPDB fits. \textbf{Scan seams are modelled}, as the dialog does by default for files without stitching metadata: the joins between attenuator scans are found from abrupt drops in the relative error, and each join gets an unknown multiplicative step entered as a covariance (a random walk of log steps), whose size is estimated from the data by maximum likelihood. The fit is then a generalised least-squares fit with that covariance; the table also gives the best EDP\textquotesingle s $\chi^2/N$ on the error column alone, which is higher by however much of the misfit the seams absorb. In each figure: (a) all accepted EDPs (shaded envelope), up to six distinct representatives (thin), the best one (thick), the exact-flip partner that differs most from the best one (dashed; legend gives the largest density difference in e/\AA$^3$), and the published XLayersPDB profile (dotted), all aligned by translation. A partner is any polished flip whose AIC lies inside the acceptance window and whose profile differs from the best by at least the identity tolerance (0.01~e/\AA$^3$); (b) the data (error-column bars) with the best EDP\textquotesingle s reflectivity (and the partner\textquotesingle s, which lies on top of it); (c) the Parratt model-order curve.
+
+\begin{center}\footnotesize\resizebox{\linewidth}{!}{%
+\begin{tabular}{lccccccccccl}
+\toprule
+dataset & $q$ range (\AA$^{-1}$) & joins & step/join & floor & $K^*$ & $\chi^2/N$ & $\chi^2/N$ (error col.) & scale & accepted & distinct & exact families: patterns/exact/near/physical \\
+\midrule
+DPPC monolayer (in-tree fixture) & 0.026--0.450 & 4 & 0.10\%$^\dagger$ & 5 & 8 & 0.40 & 0.40 & 1.030 & 108 & 32 & 32/23/9/0; 32/25/7/0; 64/56/8/0 \\
+TIM3 i2 & 0.026--0.550 & 5 & 1.66\% & 6 & 13 & 1.02 & 2.99 & 1.040 & 369 & 149 & 256/256/0/0; 256/256/0/2; 256/256/0/9 \\
+TIM1 f7 & 0.026--0.550 & 5 & 0.76\% & 10 & 13 & 1.08 & 2.02 & 1.031 & 336 & 114 & 128/94/34/3; 128/128/0/0; 128/122/6/5 \\
+TIM3 p3r2 & 0.026--0.550 & 5 & 0.80\% & 6 & 11 & 0.98 & 2.39 & 1.020 & 330 & 50 & 64/64/0/17; 64/64/0/17; 64/64/0/19 \\
+TIM4 F2 & 0.026--0.580 & 7 & 0.24\% & 11 & 16 & 0.95 & 1.00 & 0.950 & 363 & 78 & 512/512/0/0; 512/512/0/0; 512/512/0/1 \\
+hTIM4 F2 & 0.026--0.640 & 7 & 0.66\% & 7 & 15 & 0.87 & 1.69 & 1.044 & 372 & 55 & 256/256/0/32; 256/256/0/31; 256/256/0/36 \\
+\bottomrule
+\end{tabular}}
+\end{center}
+{\footnotesize $^\dagger$ on the lower bound of the step (0.1\%): the data show no measurable seam steps.}
+
+\begin{figure}[h]\centering\includegraphics[width=\linewidth]{ex_dppc}
+\caption{DPPC monolayer (in-tree fixture): $K^*=8$ (Patterson floor 5), best $\chi^2/N = 0.40$, 108 accepted EDPs, 32 distinct; run time 4~min. No exact-flip partner distinct from the best EDP fell inside the window. Flags on the best EDP: rho-railed, interior rail x1, clipped start.}
+\end{figure}
+
+\begin{figure}[h]\centering\includegraphics[width=\linewidth]{ex_i2_tim3_1000}
+\caption{TIM3 i2: $K^*=13$ (Patterson floor 6), best $\chi^2/N = 1.02$, 369 accepted EDPs, 149 distinct; run time 18~min. Exact-flip partners distinct from the best EDP and inside the window: 7 (7 certified). Flags on the best EDP: rho-railed, interior rail x1.}
+\end{figure}
+
+\begin{figure}[h]\centering\includegraphics[width=\linewidth]{ex_f7_tim1_1500}
+\caption{TIM1 f7: $K^*=13$ (Patterson floor 10), best $\chi^2/N = 1.08$, 336 accepted EDPs, 114 distinct; run time 19~min. Exact-flip partners distinct from the best EDP and inside the window: 8 (8 certified). Flags on the best EDP: rho-railed, interior rail x1, empty leading cell.}
+\end{figure}
+
+\begin{figure}[h]\centering\includegraphics[width=\linewidth]{ex_p3r2_tim3}
+\caption{TIM3 p3r2: $K^*=11$ (Patterson floor 6), best $\chi^2/N = 0.98$, 330 accepted EDPs, 50 distinct; run time 12~min. Exact-flip partners distinct from the best EDP and inside the window: 10 (10 certified). Flags on the best EDP: empty leading cell.}
+\end{figure}
+
+\begin{figure}[h]\centering\includegraphics[width=\linewidth]{ex_Tim4_F2}
+\caption{TIM4 F2: $K^*=16$ (Patterson floor 11), best $\chi^2/N = 0.95$, 363 accepted EDPs, 78 distinct; run time 46~min. Exact-flip partners distinct from the best EDP and inside the window: 1 (1 certified). Flags on the best EDP: rho-railed, scale on bound, interior rail x3, cells unresolved (sigma > dz), clipped start.}
+\end{figure}
+
+\begin{figure}[h]\centering\includegraphics[width=\linewidth]{ex_hTIM4_F2}
+\caption{hTIM4 F2: $K^*=15$ (Patterson floor 7), best $\chi^2/N = 0.87$, 372 accepted EDPs, 55 distinct; run time 42~min. Exact-flip partners distinct from the best EDP and inside the window: 18 (17 certified). Flags on the best EDP: cells unresolved (sigma > dz), clipped start.}
+\end{figure}
