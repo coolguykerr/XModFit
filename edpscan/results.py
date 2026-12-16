@@ -33,6 +33,8 @@ class Settings:
     audit_seed: int = 2024
     lateral: str = 'coherent'            # 'coherent' | 'incoherent' | 'unknown'
     bandlimit: float = 0.0               # lambda of the band-limit penalty on (q_max, pi/dz]; 0 = off
+    curvature: float = 0.0               # lambda of the curvature penalty lambda * N * roughness; 0 = off
+    curvature_auto: bool = False         # choose lambda from the data (largest with dchi2 <= the chi2 spread)
     seams: Optional[List[float]] = None  # first q of each new scan segment (no sidecar); None = not modelled
     seam_step: float = 0.02              # log step per seam (random walk), see edpscan.seams: the
                                          # starting value when seam_step_auto, else the step itself
@@ -77,7 +79,9 @@ class Minimum:
     note: str = ''
     flags: List[str] = field(default_factory=list)
     H: Optional[np.ndarray] = None       # unit-cube Hessian (for bands)
-    penalty: float = 0.0                 # band-limit penalty at the endpoint (chi2 is the data part)
+    penalty: float = 0.0                 # all penalties at the endpoint under the run's final lambdas
+                                         # (chi2 is the data part); never used for acceptance or K
+    roughness: float = float('nan')      # int rho''^2 / that of one interface blurred at 1/q_max (scale-free)
     chi2_diag: float = float('nan')      # with a covariance: chi2 of the same model on the error column alone
     family: int = -1                     # v2: index (into minima) of the parent whose exact family contains it
     pattern: str = ''                    # v2: flip pattern relative to that parent ('' = the parent itself)
@@ -113,13 +117,34 @@ class ScanResult:
 
     @staticmethod
     def aic(m):
-        """chi2 (+ band-limit penalty) + 2p, p = K cells + sigma + qoff + yscale (the ranking)."""
+        """DATA chi2 + 2p, p = K cells + sigma + qoff + yscale: model order and acceptance.
+
+        Penalties never enter it (2026-12-16): a regulator may rank solutions the data cannot tell
+        apart, but must not decide which ones fit the data."""
+        return m.chi2 + 2.0 * (m.K + 3)
+
+    @staticmethod
+    def score(m):
+        """aic + penalties: the regularised (preferred) ranking; equals aic with penalties off."""
         return m.chi2 + getattr(m, 'penalty', 0.0) + 2.0 * (m.K + 3)
 
     @property
     def best_minimum(self):
+        """The preferred certified minimum (lowest score); the best fit when penalties are off."""
+        c = [m for m in self.minima if m.certified]
+        return min(c, key=self.score) if c else None
+
+    @property
+    def best_fit(self):
+        """The certified minimum with the lowest data AIC (defines the acceptance window)."""
         c = [m for m in self.minima if m.certified]
         return min(c, key=self.aic) if c else None
+
+    def prior_weight(self, m):
+        """exp(-(penalty - smallest accepted penalty)/2): the regulator's preference for m among the
+        accepted solutions (likelihood x prior with chi2 = -2 ln L). 1 = most preferred."""
+        pens = [getattr(self.minima[i], 'penalty', 0.0) for i in self.accepted] or [0.0]
+        return float(np.exp(-0.5 * (getattr(m, 'penalty', 0.0) - min(pens))))
 
     @property
     def best_chi2(self):
@@ -127,8 +152,8 @@ class ScanResult:
         return b.chi2 if b is not None else np.nan
 
     def chi2_window(self):
-        """the acceptance window, in AIC units"""
-        b = self.best_minimum
+        """the acceptance window, in (data) AIC units"""
+        b = self.best_fit
         if b is None:
             return np.nan
         return self.aic(b) + self.settings.accept_T * max(1.0, b.chi2 / max(self.nu, 1))

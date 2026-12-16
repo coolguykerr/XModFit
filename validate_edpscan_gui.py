@@ -199,6 +199,11 @@ def main():
        'K_min %s, bandlimit %s' % (dlg._settings().K_min, dlg._settings().bandlimit))
     dlg.kminSpin.setValue(0); dlg.blSpin.setValue(0.0)
     ok('...and their "auto"/"off" settings give None / 0', dlg._settings().K_min is None and dlg._settings().bandlimit == 0.0)
+    dlg.curvSpin.setValue(2.5)
+    ok('the curvature penalty reaches the settings', dlg._settings().curvature == 2.5 and not dlg._settings().curvature_auto)
+    dlg.curvAuto.setChecked(True)
+    ok('...and "auto" too (the lambda box is then disabled)', dlg._settings().curvature_auto and not dlg.curvSpin.isEnabled())
+    dlg.curvAuto.setChecked(False); dlg.curvSpin.setValue(0.0)
     dlg.seamEdit.setText('')
     dlg.seamChk.setChecked(False)
     dlg.covChk.setChecked(True)
@@ -240,7 +245,9 @@ def main():
     fam = res.audit.get('families') or []
     ok('one exact family enumerated, reported, and shown in the family column',
        len(fam) == 1 and 'Exact family of #' in dlg.report.toPlainText()
-       and dlg.table.horizontalHeaderItem(9).text() == 'family', str(fam))
+       and dlg.table.horizontalHeaderItem(9).text() == 'family'
+       and dlg.table.horizontalHeaderItem(11).text() == 'roughness' and dlg.table.horizontalHeaderItem(12).text() == 'prior wt',
+       str(fam))
 
     say('\n--- G4  EDP fit (synchronously) ---')
     ok('fit button enabled for a coherent result', dlg.fitBtn.isEnabled())

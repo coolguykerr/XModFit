@@ -31,6 +31,10 @@ P  large grids and live reporting (2026-12-16, the dialog hung at "model order: 
    de-duplication leaves no near-duplicates; a scan at a fixed large K reaches its first
    polish quickly and Cancel stops it inside a polish; progress never decreases and the
    live snapshots (data, Patterson, endpoints) arrive with consistent arrays.
+Q  penalties (2026-12-16): roughness is 1 for one interface blurred at 1/q_max and scales as
+   sigma^-3; exact homometric partners have the same roughness (the regulator cannot pick a
+   phase partner); acceptance and K use the data AIC only, the penalties only rank (score,
+   prior weights); "auto" picks the largest lambda within the chi2 tolerance.
 
 Run:  "C:/Users/kerr/.conda/envs/cmc-py39/python.exe" validate_edpscan.py [--part ABC...]
 """
@@ -72,7 +76,7 @@ RT, RB = 0.0, 0.334
 def _parts():
     if '--part' in sys.argv:
         return set(sys.argv[sys.argv.index('--part') + 1].upper())
-    return set('ABCDEFGHIJKLMNOP')
+    return set('ABCDEFGHIJKLMNOPQ')
 
 
 def part_A():
@@ -816,6 +820,69 @@ def part_P():
           'best sent %.4f, best in the result %.4f' % (best_snap, best_res))
 
 
+def part_Q():
+    print('Part Q: penalties rank, the data accept')
+    from edpscan import grid as GR, certify as CE, results as RS, scan as SC
+    try:
+        from edpscan import _vendor as V
+    except ImportError:                          # XModJointFit: the vendored functions live in fastscan
+        from fastscan import _xrr_vendor as V
+    q = np.linspace(0.02, 0.5, 80)
+    st = RS.Settings(rho_top=RT, rho_bottom=RB)
+    gr = GR.Grid(1, 4.0, RT, RB)
+    lo, hi = CE.bounds_for(gr, st)
+    obj = CE.Objective(q, np.ones_like(q), np.full_like(q, 0.01), gr, lo, hi)
+    r1 = obj.roughness(np.r_[RB, 2.0, 0.0])
+    r2 = obj.roughness(np.r_[RB, 4.0, 0.0])
+    check('roughness: one interface blurred at 1/q_max = 1; twice as broad = 1/8',
+          abs(r1 - 1.0) < 1e-3 and abs(r2 - 0.125) < 1e-4, '%.5f, %.5f' % (r1, r2))
+    rng = np.random.default_rng(3)
+    K, dz = 10, 4.0
+    cells = np.clip(0.33 + 0.15 * rng.standard_normal(K), 0.0, 0.6)
+    g = np.diff(np.r_[RT, cells, RB])
+    a = np.correlate(g, g, 'full')[len(g) - 1:]
+    mem, m = V.spectral_members(a, g.sum())
+    grK = GR.Grid(K, dz, RT, RB)
+    loK, hiK = CE.bounds_for(grK, RS.Settings(rho_top=RT, rho_bottom=RB, rho_lo=-5, rho_hi=5))
+    objK = CE.Objective(q, np.ones_like(q), np.full_like(q, 0.01), grK, loK, hiK, curvature=1.0)
+    rs = [objK.roughness(np.r_[np.cumsum(x)[:-1] + RT, 1.5, 0.0]) for x in mem]
+    dev = max(float(np.max(np.abs(np.cumsum(x)[:-1] - np.cumsum(g)[:-1]))) for x in mem)
+    check('exact homometric partners have the same roughness (%d members that differ by up to %.2f e/A^3)'
+          % (len(mem), dev), (max(rs) - min(rs)) < 1e-9 * max(rs), 'spread %.2e' % (max(rs) - min(rs)))
+    path = os.path.join(ROOT, 'edpscan', 'testdata', 'new_rrf.txt')
+    if not os.path.isfile(path):
+        print('    fixture missing, the scan checks of part Q skipped')
+        return
+    d = np.loadtxt(path)
+    base = dict(rho_top=RT, rho_bottom=RB, K_min=8, K_max=8, audit_n=0, exact_family=False, max_polish=40)
+    res = SC.run_scan(d[:, 0], d[:, 1], d[:, 2], RS.Settings(curvature=1.0, **base))
+    acc = [res.minima[i] for i in res.accepted]
+    win = res.chi2_window()
+    check('with a penalty: aic is the data part, score adds the penalty',
+          all(abs(RS.ScanResult.aic(m_) - (m_.chi2 + 2 * (m_.K + 3))) < 1e-9 and
+              abs(RS.ScanResult.score(m_) - RS.ScanResult.aic(m_) - m_.penalty) < 1e-9 for m_ in res.minima)
+          and any(m_.penalty > 0 for m_ in res.minima))
+    acc_i = set(res.accepted)                 # indices: Minimum == compares arrays
+    out = [i for i, m_ in enumerate(res.minima) if m_.certified and RS.ScanResult.aic(m_) <= win and i not in acc_i]
+    check('acceptance = certified and DATA AIC within the window of the best fit (none left out)',
+          not out and all(RS.ScanResult.aic(m_) <= win for m_ in acc), '%d accepted, %d left out' % (len(acc), len(out)))
+    w = [res.prior_weight(m_) for m_ in acc]
+    check('preferred = lowest score; prior weights in (0, 1] with 1 for the least penalised',
+          res.best_minimum is min([m_ for m_ in res.minima if m_.certified], key=RS.ScanResult.score)
+          and all(0 < x <= 1 for x in w) and abs(max(w) - 1) < 1e-12, '%.3g..%.3g' % (min(w), max(w)))
+    ra = SC.run_scan(d[:, 0], d[:, 1], d[:, 2], RS.Settings(curvature_auto=True, **base))
+    ci = ra.audit.get('curvature') or {}
+    sc = ci.get('scan') or []
+    ok_sc = bool(sc) and all(s_['dchi2'] <= ci['tol'] for s_ in sc if s_['lam'] <= ci['lam']) and \
+        (sc[-1]['lam'] == ci['lam'] or sc[-1]['dchi2'] > ci['tol'])
+    check('auto: the largest lambda in the scan within the chi2 tolerance', ok_sc and ra.settings.curvature == ci['lam'],
+          'lambda %s, tol %.2f, scan %s' % (ci.get('lam'), ci.get('tol', np.nan),
+                                            [(s_['lam'], round(s_['dchi2'], 2)) for s_ in sc]))
+    check('auto: K and acceptance as without the regulator (data only)',
+          ra.audit['model_order']['K_star'] == 8 and ra.best_fit is not None
+          and all(RS.ScanResult.aic(ra.minima[i]) <= ra.chi2_window() for i in ra.accepted))
+
+
 if __name__ == '__main__':
     parts = _parts()
     res = None
@@ -835,4 +902,5 @@ if __name__ == '__main__':
     if 'N' in parts: part_N()
     if 'O' in parts: part_O(res)
     if 'P' in parts: part_P()
+    if 'Q' in parts: part_Q()
     sys.exit(finish())

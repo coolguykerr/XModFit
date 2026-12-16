@@ -361,6 +361,18 @@ class EDPEnumerator(QDialog):
                                'zigzag), not structure the data require. Measured: lambda 1 raised chi2/N 1.21 -> '
                                '1.27 and cut the profile roughness 60 % on a TIM3 film. off = no penalty.')
         f.addRow('band-limit penalty', self.blSpin)
+        self.curvSpin = self._dspin(0.0, 1000.0, 0.0, 3, 0.1)
+        self.curvSpin.setSpecialValueText('off')
+        self.curvSpin.setToolTip('curvature penalty lambda: adds lambda * N * roughness to the objective, roughness = '
+                                 'int rho\'\'^2 dz relative to one interface blurred at 1/q_max (1 = as curved as a '
+                                 'single resolution-limited interface). It prefers profiles with fewer or smaller '
+                                 'wiggles, and broader interfaces. It ranks the solutions; it never decides which '
+                                 'ones fit the data (acceptance and K use the data alone).')
+        self.curvAuto = QCheckBox('auto')
+        self.curvAuto.setToolTip('choose lambda from the data: the largest whose regularised fit of the best EDP stays '
+                                 'within one standard deviation of chi2 (sqrt(2 nu)) of the unregularised fit')
+        self.curvAuto.toggled.connect(lambda on: self.curvSpin.setEnabled(not on))
+        f.addRow('curvature penalty', self._pair(self.curvSpin, self.curvAuto))
         self.ysLo = self._dspin(0.1, 1.0, 0.95, 3, 0.01); self.ysHi = self._dspin(1.0, 10.0, 1.10, 3, 0.01)
         self.ysLo.setToolTip('bounds on the profiled intensity scale in every Parratt fit. A free scale runs away '
                              'on grids that are too small (1.2-1.4) and keeps the model order growing.')
@@ -563,7 +575,8 @@ class EDPEnumerator(QDialog):
         return ES_RES.Settings(rho_top=self.rtSpin.value(), rho_bottom=self.rbSpin.value(), E=self.eSpin.value(),
                                qmin=(self.qminSpin.value() or None), oversample=self.osSpin.value(),
                                K_min=(self.kminSpin.value() or None), K_max=(self.kmaxSpin.value() or None),
-                               bandlimit=self.blSpin.value(),
+                               bandlimit=self.blSpin.value(), curvature=self.curvSpin.value(),
+                               curvature_auto=self.curvAuto.isChecked(),
                                ys_lo=self.ysLo.value(), ys_hi=self.ysHi.value(),
                                exact_family=self.famChk.isChecked(), family_parents=self.famSpin.value(),
                                seams=self._seams(), seam_step=self.seamStep.value() / 100.0,
@@ -758,14 +771,14 @@ class EDPEnumerator(QDialog):
         if self.res is None:
             return []
         if self.showAll.isChecked():
-            return sorted(range(len(self.res.minima)), key=lambda i: self.res.aic(self.res.minima[i]))
+            return sorted(range(len(self.res.minima)), key=lambda i: self.res.score(self.res.minima[i]))
         return list(self.res.reps)
 
     def _fill_table(self):
         res = self.res
         rows = self._rows()
         cols = ['chi2/N', 'chi2/N (error column)', 'dAIC', 'K', 'sigma', 'qoff', 'yscale', 'label', 'origin',
-                'family', 'n', 'flags']
+                'family', 'n', 'roughness', 'prior wt', 'flags']
         self.table.blockSignals(True)
         self.table.clear()
         self.table.setColumnCount(len(cols))
@@ -774,9 +787,10 @@ class EDPEnumerator(QDialog):
         if res is None:
             self.table.blockSignals(False)
             return
-        bm = res.best_minimum
+        bm = res.best_fit                       # dAIC is a data quantity: relative to the best fit
         best = res.aic(bm) if bm is not None else 0.0
         acc = set(res.accepted)
+        pen_on = bool((res.audit.get('penalties') or {}).get('curvature') or res.settings.bandlimit)
         csize = {}
         for i in res.accepted:
             csize[res.minima[i].cluster] = csize.get(res.minima[i].cluster, 0) + 1
@@ -787,6 +801,8 @@ class EDPEnumerator(QDialog):
                     '%.2f' % (res.aic(m) - best), str(m.K), '%.2f' % m.sigma,
                     '%+.5f' % m.qoff, '%.3f' % m.yscale, m.label + ('' if m.converged else ' (unconv)'),
                     m.origin, self._family_text(i, m), str(csize.get(m.cluster, '')) if i in acc else '',
+                    '%.3g' % getattr(m, 'roughness', float('nan')),
+                    ('%.3g' % res.prior_weight(m)) if (pen_on and i in acc) else '',
                     ', '.join(m.flags)]
             for c, t in enumerate(vals):
                 it = QTableWidgetItem(t)
@@ -949,6 +965,18 @@ class EDPEnumerator(QDialog):
                      % (fs['parent'], fs['K'], fs['units'], fs['lost'], fs['patterns'], fs['inverted'],
                         fs.get('near', fs['inverted']) - fs['inverted'], fs['max_resid'], fs['physical'],
                         fs['added'], fs['matched'], fs['zero_shift']))
+        pn = res.audit.get('penalties') or {}
+        if pn.get('curvature') or pn.get('bandlimit'):
+            ci = res.audit.get('curvature') or {}
+            L.append('Penalties: band-limit %s, curvature %s%s. They order the table (preferred first) and set the '
+                     '"prior wt" column, exp(-(penalty - smallest)/2); they never decide acceptance or K, which use '
+                     'the data alone. Both depend on the profile only through |F(k)|^2, so exact homometric partners '
+                     'score the same: they separate families with more or fewer wiggles, not phase partners.'
+                     % (('lambda %g' % pn['bandlimit']) if pn.get('bandlimit') else 'off',
+                        ('lambda %g' % pn['curvature']) if pn.get('curvature') else 'off',
+                        (' (chosen from the data: largest lambda with dchi2 &le; %.1f at K=%d; %s)'
+                         % (ci['tol'], ci['K'], ', '.join('%g: %+.1f' % (d_['lam'], d_['dchi2']) for d_ in ci['scan'])))
+                        if ci.get('auto') else ''))
         kp = res.audit.get('k_probe')
         if kp:                                     # files written by v1
             L.append('(v1 file) K cap %d; probed K = %s beyond it: best kinematic AIC change %+.1f.'

@@ -24,10 +24,17 @@ DECREMENT_TOL = 1e-3          # chi2 units
 class Objective(object):
     """Profiled (yscale) Parratt chi2 over u = [cell rho (K), sigma, qoff], plus the optional
     band-limit penalty lambda * N * mean(kinematic R/R_F over (q_max, pi/dz]) as extra
-    residuals (linear in the steps, so the objective stays smooth and certifiable).
+    residuals (linear in the steps, so the objective stays smooth and certifiable), and the
+    optional curvature penalty lambda_c * N * roughness, roughness = int rho''(z)^2 dz over that of
+    one interface of the same contrast blurred at the data resolution 1/q_max (1 = as curved as a
+    single resolution-limited interface). rho'' of the erf profile is analytic and linear in the
+    steps, so this term is smooth too. Both penalties depend on the profile only through its power
+    spectrum |F(k)|^2, which exact homometric partners share: they cannot prefer one exact partner
+    over another (measured: spread 6e-16 across a 64-member family).
     ``chi2`` is the TOTAL (what is minimised and certified); ``chi2_data`` the data part."""
 
-    def __init__(self, q, r, e, grid, lo, hi, bandlimit=0.0, ys_bounds=(None, None), checkpoint=None):
+    def __init__(self, q, r, e, grid, lo, hi, bandlimit=0.0, ys_bounds=(None, None), checkpoint=None,
+                 curvature=0.0):
         from .grid import unmeasured_band
         # checkpoint(): called on every residual evaluation; the scan passes one that raises
         # Cancelled, so Cancel acts inside a long polish or certificate, not only between them
@@ -49,6 +56,26 @@ class Objective(object):
         if len(self.qu):
             self._Eu = np.exp(1j * np.outer(self.qu, grid.zpos))
             self._wu = np.sqrt(self.bandlimit * len(self.q) / len(self.qu))
+        # curvature: rho'' on a z grid covering every step +- 5 sigma_max
+        self.curvature = float(curvature)
+        zp = np.asarray(grid.zpos, float)
+        smax = float(self.hi[grid.K]) if len(self.hi) > grid.K else 8.0
+        self._hc = min(grid.dz / 4.0, 0.5)
+        self._zc = np.arange(zp.min() - 5 * smax, zp.max() + 5 * smax + self._hc, self._hc)
+        self._Xc = self._zc[:, None] - zp[None, :]
+        s_res = 1.0 / float(self.q.max())
+        self._Rref = abs(grid.contrast) ** 2 / (4.0 * np.sqrt(np.pi) * s_res ** 3)
+
+    def _curv(self, u):
+        """rho''(z) on the curvature grid."""
+        g, s, _ = self.unpack(u)
+        X = self._Xc
+        return (np.exp(-0.5 * (X / s) ** 2) / (np.sqrt(2 * np.pi) * s) * (-X / s ** 2)) @ g
+
+    def roughness(self, u):
+        """int rho''^2 dz / (contrast^2 / (4 sqrt(pi) sigma_res^3)), sigma_res = 1/q_max."""
+        v = self._curv(u)
+        return float(v @ v) * self._hc / self._Rref
 
     @property
     def n(self):
@@ -75,9 +102,12 @@ class Objective(object):
         m = self.model(u)
         ys = self._ys(m)
         rd = self.noise.w(ys * m - self.r)
+        parts = [rd]
         if len(self.qu):
-            return np.concatenate([rd, self._penalty_resid(u, ys)])
-        return rd
+            parts.append(self._penalty_resid(u, ys))
+        if self.curvature > 0:
+            parts.append(np.sqrt(self.curvature * len(self.q) * self._hc / self._Rref) * self._curv(u))
+        return np.concatenate(parts) if len(parts) > 1 else rd
 
     def chi2(self, u):
         rr = self.resid(u)

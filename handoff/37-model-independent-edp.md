@@ -598,6 +598,26 @@ off.
     the user's open decision), and `data.lateral_default` -> incoherent for models with
     `averaging == 'incoherent'` (XLayers_Periodic_Dist). The film's contents are not recorded
     here at the user's request.
+  - Penalties restructured, curvature regulator (same day). `ScanResult.aic` is now the DATA
+    chi2 + 2p only; model order and acceptance use it. `ScanResult.score` = aic + penalties is the
+    preferred order (table order, cluster representatives, family parents, `best_minimum`);
+    `best_fit` (lowest data AIC) defines the window; `prior_weight` = exp(-(penalty - smallest
+    accepted)/2) is a new table column, with `roughness`. Before this, the band-limit penalty sat
+    in the acceptance AIC, so a regulator could have removed data-equivalent solutions.
+  - Curvature penalty `Settings.curvature` (lambda * N * roughness; roughness = int rho''^2 dz
+    over one interface blurred at 1/q_max, so 1 = a single resolution-limited interface, sigma^-3
+    scaling) in `certify.Objective`: analytic rho'' of the erf profile, linear in the steps, so
+    the objective stays smooth and certifiable. `curvature_auto`: after the (unregularised) model
+    order, the largest lambda of 0.003..100 whose polish of the K* best keeps dchi2 <= sqrt(2 nu)
+    max(1, chi2/nu); every endpoint's penalty and roughness is then recomputed under the final
+    lambdas. DPPC K=8: auto picked 10 (dchi2 4.5 vs tolerance 11.8), prior weights 0.005-1 across
+    15 accepted, none removed.
+  - Both penalties depend on the profile only through |F(k)|^2 (curvature = int k^2 |F|^2
+    exp(-k^2 sigma^2) dk), so exact homometric partners score the same (measured: spread 6e-16
+    across 64 members; a cell second-difference version differed by 4 %, hence the integral
+    form). They separate families with more or fewer wiggles (different |F|^2), never phase
+    partners. Caveat: curvature also penalises sharp interfaces, not only oscillation.
+  - Validator part Q (7 checks), GUI checks for the controls and columns.
 
 ## 7. Claims to verify (audit hooks)
 

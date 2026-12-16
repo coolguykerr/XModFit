@@ -237,14 +237,19 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
     # -- shared machinery -------------------------------------------------------------------------
     minima = []
     objs = {}
+    # the curvature lambda in force: with "auto" the model order runs without it and the strength
+    # is chosen from the data after K* is known (below)
+    lam = dict(c=0.0 if st.curvature_auto else float(st.curvature))
 
-    def objective(K):
-        if K not in objs:
+    def objective(K, curvature=None):
+        c = lam['c'] if curvature is None else float(curvature)
+        key = (K, c)
+        if key not in objs:
             grid = GR.Grid(K, dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E)
             lo, hi = CE.bounds_for(grid, st)
-            objs[K] = CE.Objective(q, r, e, grid, lo, hi, bandlimit=st.bandlimit, ys_bounds=ys_b,
-                                   checkpoint=chk)
-        return objs[K]
+            objs[key] = CE.Objective(q, r, e, grid, lo, hi, bandlimit=st.bandlimit, ys_bounds=ys_b,
+                                     checkpoint=chk, curvature=c)
+        return objs[key]
 
     def polish_u(K, u0, origin, basin=-1, extra_flags=()):
         obj = objective(K)
@@ -255,7 +260,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         mm = Minimum(K=K, dz=dz, g=g1, sigma=s1, qoff=q1, yscale=obj.yscale(u), chi2=cd, penalty=chi2 - cd,
                      label=cert['label'], eigmin=cert['eigmin'], cond=cert['cond'],
                      decrement=cert['decrement'], agree=cert['agree'], converged=cert['converged'],
-                     origin=origin, basin=basin, note=note, H=cert['H'])
+                     origin=origin, basin=basin, note=note, H=cert['H'], roughness=obj.roughness(u))
         mm.flags = _flags(mm, st, obj.grid.contrast) + list(extra_flags)
         snap_min(mm)
         return mm
@@ -266,7 +271,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         """Live preview of one endpoint (see ``snapshot`` in the docstring)."""
         if snapshot is None:
             return
-        a = float(ScanResult.aic(mm))
+        a = float(ScanResult.score(mm))
         now = time.time()
         if not (force or a < live['best'] or now - live['t'] >= 0.5):
             return
@@ -383,6 +388,35 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
                         'problem, not structure -- check R/R_F, or widen the scale bounds' % (K_star, bstar.yscale))
     timings['model_order'] = time.time() - t0
 
+    # -- curvature strength from the data ("auto") ----------------------------------------------
+    # The largest lambda whose regularised fit of the K* best stays within one standard deviation
+    # of chi2 (sqrt(2 nu), scaled by chi2/nu when the fit is worse than the errors) of the
+    # unregularised one: smoother than that and the data notice. K was chosen without it.
+    curv_info = None
+    if st.curvature_auto:
+        t0 = time.time()
+        obj0 = objective(K_star, 0.0)
+        u0 = np.r_[bstar.rho_cells(st.rho_top), bstar.sigma, bstar.qoff]
+        chi0 = obj0.chi2_data(u0)
+        nu0 = max(len(q) - (K_star + 3), 1)
+        tol = np.sqrt(2.0 * nu0) * max(1.0, chi0 / nu0)
+        chosen, uprev, log = 0.0, u0, []
+        grid_l = (0.003, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0)
+        for n_l, L in enumerate(grid_l):
+            tick(0.45, 'curvature strength: lambda %g (%d/%d)' % (L, n_l + 1, len(grid_l)))
+            objL = objective(K_star, L)
+            uL = CE.polish(objL, uprev).x
+            d = objL.chi2_data(uL) - chi0
+            log.append(dict(lam=L, dchi2=float(d), roughness=float(objL.roughness(uL))))
+            if d > tol:
+                break
+            chosen, uprev = L, uL
+        lam['c'] = chosen
+        st = replace(st, curvature=float(chosen))
+        curv_info = dict(auto=True, lam=float(chosen), tol=float(tol), K=int(K_star),
+                         roughness0=float(obj0.roughness(u0)), scan=log)
+        timings['curvature'] = time.time() - t0
+
     # -- enumeration at the kept K (kinematic families, v1 machinery) -------------------------------
     t0 = time.time()
     kin_kept = [s_ for s_ in kin if s_['K'] in kept_K]
@@ -465,7 +499,9 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
 
     # -- audit ---------------------------------------------------------------------------------
     audit = dict(n=0, seed=st.audit_seed, per_K={}, audit_only=[], summary=None, k_probe=None,
-                 seam_step=seam_info, widened=[int(kin[i]['K']) for i in widened],
+                 seam_step=seam_info, curvature=curv_info,
+                 penalties=dict(bandlimit=float(st.bandlimit), curvature=float(lam['c'])),
+                 widened=[int(kin[i]['K']) for i in widened],
                  model_order=dict(aic={int(k): v for k, v in order.items()},
                                   certified={int(k): bool(v) for k, v in order_cert.items()},
                                   K_floor=int(K_floor), K_hard=int(K_hard), K_star=int(K_star),
@@ -530,7 +566,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         from . import exact as EX
         t0 = time.time()
         cand = sorted((i for i, m in enumerate(minima) if m.certified and m.K in kept_K),
-                      key=lambda i: ScanResult.aic(minima[i]))
+                      key=lambda i: ScanResult.score(minima[i]))
         parents, pprof = [], []
         for i in cand:
             p = prof(minima[i])
@@ -594,6 +630,14 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
     # larger K always lowers raw chi2, so raw chi2 would let the most over-resolved grid
     # define "best" (measured on the NX DPPC fixture). The adaptive-K stop uses the same
     # 2-per-cell rule, so the two are consistent.
+    # every endpoint's penalties and roughness under the FINAL lambdas (model-order endpoints of an
+    # "auto" run were polished without the curvature term): the preferred ranking compares like
+    # with like. Acceptance and K never use them.
+    for m_ in minima:
+        ob_ = objective(m_.K)
+        u_ = np.r_[m_.rho_cells(st.rho_top), m_.sigma, m_.qoff]
+        m_.penalty = float(ob_.chi2(u_) - ob_.chi2_data(u_)) if (ob_.curvature > 0 or len(ob_.qu)) else 0.0
+        m_.roughness = float(ob_.roughness(u_))
     cert = [m for m in minima if m.certified]
     if not cert:
         nrail = sum(1 for m in minima if any(f.startswith('interior rail') for f in m.flags))
@@ -609,7 +653,9 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         nu = max(len(q) - (bm.K + 3), 1)
         win = best + st.accept_T * max(1.0, bm.chi2 / nu)
         accepted = [i for i, m in enumerate(minima) if m.certified and aic(m) <= win]
-        accepted.sort(key=lambda i: aic(minima[i]))
+        # in the preferred order (= data AIC with penalties off), so each identity cluster is
+        # represented by its most preferred member
+        accepted.sort(key=lambda i: (ScanResult.score(minima[i]), aic(minima[i])))
         profs = [prof(minima[i]) for i in accepted]
         rep_local, lab = FA.cluster_profiles(profs, st.dedup_tol, max_shift, SAMPLES_PER_CELL)
         for k, i in enumerate(accepted):
