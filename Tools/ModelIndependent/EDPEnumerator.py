@@ -103,6 +103,8 @@ class EDPEnumerator(QDialog):
         self._thread = None
         self._worker = None
         self._revert = None
+        self._seam_text = {}                     # dataset path -> its seams field (detected or typed)
+        self._seam_path = None                   # the dataset the seams field currently belongs to
         self._live = None
         self._t_start = None
         self._t_last = None
@@ -160,6 +162,14 @@ class EDPEnumerator(QDialog):
         self.seamGroup.setEnabled(not has_cov)
         self.seamGroup.setTitle('Scan seams (files without a sidecar)%s' % (' -- the sidecar is used' if has_cov else ''))
         self.seamGroup.setToolTip(why)
+        if p.path != self._seam_path:
+            # Another dataset: the field holds the previous file's seams. Keep them for that file,
+            # and give this one what it had before (typed or detected), else detect afresh. Until
+            # 2026-12-16 the old seams stayed and were modelled at the wrong q.
+            if self._seam_path is not None:
+                self._seam_text[self._seam_path] = self.seamEdit.text()
+            self.seamEdit.setText(self._seam_text.get(p.path, ''))
+            self._seam_path = p.path
         if not detect and not has_cov and not getattr(self, '_seam_user', False):
             # a sidecar exists but is not used: no automatic seams (they would double-count the
             # stitch variance the error column already carries); typed-in seams still count

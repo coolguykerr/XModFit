@@ -570,6 +570,11 @@ off.
   - Validator part P (10 checks) and dialog checks (stock G3 live view + G3c Cancel; fork G3
     live view). Open: why the user's file had a 37-cell floor (Patterson span); check its
     Patterson tab, which now draws at the start of the run.
+  - Seams per dataset (same day): the dialog auto-detected seams only when the field was empty,
+    so after switching datasets the previous file's seams stayed and were modelled at the wrong
+    q. The field is now kept per dataset path (detected or typed) and re-detected for a file
+    seen for the first time; Detect restores the detected list after an edit. GUI checks in
+    both validators.
 
 ## 7. Claims to verify (audit hooks)
 

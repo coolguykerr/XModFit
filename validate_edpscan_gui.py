@@ -150,6 +150,30 @@ def main():
     dlg.seamChk.setChecked(True)
     dlg.seamEdit.setText('0.035, 0.09, 0.17')
     ok('seams the user types in are still honoured', dlg._seams() == [0.035, 0.09, 0.17])
+
+    def _select(row):
+        w.dataListWidget.clearSelection()
+        w.dataListWidget.setCurrentRow(row)
+        w.dataListWidget.item(row).setSelected(True)
+        app.processEvents()
+        dlg.refresh()
+    seams_new = dlg.seamEdit.text()
+    _select(1)                                  # old_rrf.txt: no sidecar, the field held new_rrf's seams
+    sm = dlg._seams()
+    ok('switching to old_rrf.txt detects its own seams (the three joins among them)',
+       dlg.prep.path.endswith('old_rrf.txt') and sm is not None and len(sm) >= 3
+       and all(any(abs(x - t) < 0.006 for x in sm) for t in (0.035, 0.09, 0.17)) and dlg.seamEdit.text() != seams_new,
+       dlg.seamEdit.text())
+    detected_old = dlg.seamEdit.text()
+    dlg.seamEdit.setText('0.05, 0.1')
+    _select(0)
+    ok('back on new_rrf.txt its own seams field returns', dlg.prep.path.endswith('new_rrf.txt')
+       and dlg.seamEdit.text() == seams_new, dlg.seamEdit.text())
+    _select(1)
+    ok('old_rrf.txt keeps the seams typed for it', dlg.seamEdit.text() == '0.05, 0.1', dlg.seamEdit.text())
+    dlg.seamBtn.click()
+    ok('Detect restores the detected list', dlg.seamEdit.text() == detected_old, dlg.seamEdit.text())
+    _select(0)
     st_ = dlg._settings()
     ok('the settings carry the seams, the scale bounds and the exact-family switch',
        st_.seams == dlg._seams() and (st_.ys_lo, st_.ys_hi) == (0.95, 1.10) and st_.exact_family is True
