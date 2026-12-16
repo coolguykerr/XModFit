@@ -8,10 +8,12 @@ cells. Identity here is therefore translation-aligned (:func:`aligned_deviation`
 import numpy as np
 
 
-def factor(a, contrast):
-    """``(members, m, info)`` -- the exact homometric family of ``a`` (vendored)."""
+def factor(a, contrast, max_units=None):
+    """``(members, m, info)`` -- the exact homometric family of ``a`` (vendored).
+    ``max_units``: above it no members are built (``info['not_expanded']``)."""
     from fastscan import _xrr_vendor as V
-    mem, m, info = V.spectral_members(np.asarray(a, float), float(contrast), return_info=True)
+    mem, m, info = V.spectral_members(np.asarray(a, float), float(contrast), return_info=True,
+                                      max_units=max_units)
     return [np.asarray(g, float) for g in mem], int(m), info
 
 

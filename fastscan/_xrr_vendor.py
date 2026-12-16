@@ -90,7 +90,7 @@ def _cluster(vals, tol):
 
 
 def _spectral_members_at(a, contrast, sig_tol=0.04, circ_tol=1e-5,
-                         allow_zero_contrast=False):
+                         allow_zero_contrast=False, max_units=None):
     """Enumerate the exact homometric family (Axis 1) of a step vector from its
     autocorrelation coefficients a_0..a_M.
 
@@ -177,48 +177,71 @@ def _spectral_members_at(a, contrast, sig_tol=0.04, circ_tol=1e-5,
     m = len(units)
     info['n_units'] = m
     info['n_oncircle'] = len(oncirc)
+    capped = max_units is not None and m > max_units
+    if capped:
+        # Not expanded: building 2^m members (and de-duplicating them) is the cost a caller's
+        # cap exists to avoid. The cap used to be applied only AFTER the enumeration, and
+        # 2^17-2^18 members at K=37 hung the edpscan dialog (2026-12-16). Two members are
+        # still built (no flip, every unit flipped) so a caller has starts to work from.
+        subsets = [(), tuple(range(m))]
+    else:
+        subsets = (sub for nf in range(m + 1) for sub in combinations(range(m), nf))
 
     members = []
-    for nf in range(m + 1):
-        for sub in combinations(range(m), nf):
-            chosen = list(base)
-            for k, u in enumerate(units):
-                chosen += [1.0 / x for x in u] if k in sub else list(u)
-            if len(chosen) != M:
-                info['warnings'].append(
-                    f"factor has degree {len(chosen)}, expected {M}: multiple/ill-conditioned "
-                    "roots lost -- member skipped")
-                continue
-            poly = np.poly(chosen) if chosen else np.array([1.0])
-            if np.max(np.abs(poly.imag)) > 1e-6 * max(np.max(np.abs(poly.real)), 1e-12):
-                info['warnings'].append("non-real factor produced -- root grouping failed")
-                continue
-            cf = poly[::-1].real
-            s = np.sqrt(a[0] / max(np.sum(cf ** 2), 1e-300))
-            cf = cf * s
-            if abs(cf.sum() - contrast) > abs(cf.sum() + contrast):
+    for sub in subsets:
+        chosen = list(base)
+        for k, u in enumerate(units):
+            chosen += [1.0 / x for x in u] if k in sub else list(u)
+        if len(chosen) != M:
+            info['warnings'].append(
+                f"factor has degree {len(chosen)}, expected {M}: multiple/ill-conditioned "
+                "roots lost -- member skipped")
+            continue
+        poly = np.poly(chosen) if chosen else np.array([1.0])
+        if np.max(np.abs(poly.imag)) > 1e-6 * max(np.max(np.abs(poly.real)), 1e-12):
+            info['warnings'].append("non-real factor produced -- root grouping failed")
+            continue
+        cf = poly[::-1].real
+        s = np.sqrt(a[0] / max(np.sum(cf ** 2), 1e-300))
+        cf = cf * s
+        if abs(cf.sum() - contrast) > abs(cf.sum() + contrast):
+            cf = -cf
+        if allow_zero_contrast and abs(contrast) < 1e-12 * max(scale, 1e-12):
+            nz = np.flatnonzero(np.abs(cf) > 1e-12 * scale)
+            if len(nz) and cf[nz[0]] < 0:
                 cf = -cf
-            if allow_zero_contrast and abs(contrast) < 1e-12 * max(scale, 1e-12):
-                nz = np.flatnonzero(np.abs(cf) > 1e-12 * scale)
-                if len(nz) and cf[nz[0]] < 0:
-                    cf = -cf
-            members.append(cf)
+        members.append(cf)
 
     # --- de-duplicate with a tolerance SCALED to the profile magnitude ---
+    # A duplicate is within dtol in EVERY coefficient, so only kept members whose first
+    # coefficient is within dtol of g[0] can match: a sorted index on it gives the same
+    # greedy result as the all-pairs scan without its O(n^2) cost (2^14 members: minutes).
+    import bisect
     dtol = max(1e-4 * scale, 1e-12)
     uniq = []
+    keys = []                                  # sorted (u[0], index into uniq)
     for g in members:
-        if not any(len(u) == len(g) and np.max(np.abs(u - g)) <= dtol for u in uniq):
+        dup = False
+        for k in range(bisect.bisect_left(keys, (g[0] - dtol, -1)), len(keys)):
+            if keys[k][0] > g[0] + dtol:
+                break
+            u = uniq[keys[k][1]]
+            if len(u) == len(g) and np.max(np.abs(u - g)) <= dtol:
+                dup = True
+                break
+        if not dup:
+            bisect.insort(keys, (float(g[0]), len(uniq)))
             uniq.append(g)
     info['n_before_dedupe'] = len(members)
     info['n_after_dedupe'] = len(uniq)
-    info['n_skipped'] = 2 ** m - len(members)
+    info['n_skipped'] = (len(subsets) if capped else 2 ** m) - len(members)
+    info['not_expanded'] = capped
     info['circ_tol'] = circ_tol
     return uniq, m, info
 
 
 def spectral_members(a, contrast, sig_tol=0.04, circ_tol=1e-5,
-                     allow_zero_contrast=False, return_info=False):
+                     allow_zero_contrast=False, return_info=False, max_units=None):
     """Exact homometric family (Axis 1) from autocorrelation coefficients a_0..a_M.
 
     Wraps the core factorization in a progressive relaxation of `circ_tol`. A root of
@@ -230,13 +253,17 @@ def spectral_members(a, contrast, sig_tol=0.04, circ_tol=1e-5,
     Returns (members, m) or (members, m, info). `m` is the number of independent
     conjugation-closed zero-flip units, so |family| = 2^m before de-duplication --
     check info['family_complete'] before relying on that identity.
+
+    ``max_units``: when m exceeds it, build only the unflipped and the fully flipped member
+    (info['not_expanded'] = True, family_complete False) instead of all 2^m.
     """
     best = None
     for ct in (circ_tol, 1e-4, 1e-3, 1e-2):
         if ct < circ_tol:
             continue
         try:
-            uniq, m, info = _spectral_members_at(a, contrast, sig_tol, ct, allow_zero_contrast)
+            uniq, m, info = _spectral_members_at(a, contrast, sig_tol, ct, allow_zero_contrast,
+                                                 max_units=max_units)
         except ValueError:
             raise
         if best is None or info['n_skipped'] < best[2]['n_skipped'] \
@@ -249,8 +276,11 @@ def spectral_members(a, contrast, sig_tol=0.04, circ_tol=1e-5,
         info['warnings'].append(
             f"circ_tol relaxed {circ_tol:g} -> {info['circ_tol']:g} to recover complete "
             "factors from a clustered/multiple root")
-    info['family_complete'] = (info['n_skipped'] == 0)
-    if not info['family_complete']:
+    info['family_complete'] = (info['n_skipped'] == 0) and not info.get('not_expanded')
+    if info.get('not_expanded'):
+        info['warnings'].append(f"2^{m} members exceed the cap 2^{max_units}: only the unflipped "
+                                "and the fully flipped member were built")
+    elif not info['family_complete']:
         info['warnings'].append(
             f"{info['n_skipped']} factor(s) unrecoverable; |family| = 2^m does NOT hold here")
     return ((uniq, m, info) if return_info else (uniq, m))

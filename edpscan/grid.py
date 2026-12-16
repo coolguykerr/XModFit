@@ -292,7 +292,7 @@ def _local_minima_2d(M):
     return out
 
 
-def afit_basins(q, r, e, grid, sig_b, qoff_b, n_sig=29, n_qoff=5, bandlimit=0.0, starts=()):
+def afit_basins(q, r, e, grid, sig_b, qoff_b, n_sig=29, n_qoff=5, bandlimit=0.0, starts=(), checkpoint=None):
     """Profile the a-fit chi2 over (sigma, qoff): grid scan, local minima, bounded polish.
 
     ``starts``: extra (sigma, qoff) polish starts -- the scan passes the previous K's
@@ -301,13 +301,18 @@ def afit_basins(q, r, e, grid, sig_b, qoff_b, n_sig=29, n_qoff=5, bandlimit=0.0,
     The polish works in unit-scaled (sigma, qoff) coordinates: the two differ by ~1e3 in
     scale, which a finite-difference gradient in raw units handles badly.
 
+    ``checkpoint(done, total, phase)``: progress and cancellation hook, called before every
+    a-fit; ``phase`` is 'grid' (the (sigma, qoff) grid scan) or 'basins' (the polish starts).
+
     Each returned dict is one kinematic (Axis-2) solution at this K."""
+    chk = checkpoint if checkpoint is not None else (lambda done, total, phase: None)
     sig_grid = np.linspace(sig_b[0], sig_b[1], n_sig)
     has_q = qoff_b[1] > qoff_b[0]
     qoff_grid = np.linspace(qoff_b[0], qoff_b[1], n_qoff) if has_q else np.array([qoff_b[0]])
     M = np.full((len(sig_grid), len(qoff_grid)), np.inf)
     for i, s in enumerate(sig_grid):
         for j, qo in enumerate(qoff_grid):
+            chk(i * len(qoff_grid) + j, M.size, 'grid')
             d = afit(q, r, e, grid, s, qo, bandlimit=bandlimit)
             if d['ok']:
                 M[i, j] = d['obj']
@@ -320,7 +325,10 @@ def afit_basins(q, r, e, grid, sig_b, qoff_b, n_sig=29, n_qoff=5, bandlimit=0.0,
         qo = q0 + float(x[1]) * (q1 - q0) if has_q else qoff_grid[0]
         return s, qo
 
+    at = [0, 1]                               # (current polish start, number of starts)
+
     def f(x):
+        chk(at[0], at[1], 'basins')
         d = afit(q, r, e, grid, *unpack(x), bandlimit=bandlimit)
         return d['obj'] if d['ok'] else 1e30
 
@@ -336,7 +344,9 @@ def afit_basins(q, r, e, grid, sig_b, qoff_b, n_sig=29, n_qoff=5, bandlimit=0.0,
     pts = [(sig_grid[i], qoff_grid[j]) for (i, j) in sorted(ij)]
     pts += [(float(np.clip(s, s0, s1)), float(np.clip(qo, q0, q1))) for s, qo in starts]
     sols = []
-    for s, qo in pts:
+    at[1] = len(pts)
+    for n_pt, (s, qo) in enumerate(pts):
+        at[0] = n_pt
         x0 = [(s - s0) / (s1 - s0)] + ([(qo - q0) / (q1 - q0)] if has_q else [])
         res = minimize(f, x0, method='L-BFGS-B', bounds=[(0.0, 1.0)] * len(x0),
                        options=dict(ftol=1e-13, gtol=1e-9, eps=1e-7))

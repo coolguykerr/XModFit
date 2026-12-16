@@ -85,22 +85,37 @@ def _interior_rails(cells, st, tol=1e-4):
     return int(np.sum(hi) + np.sum(lo[top:]))
 
 
-def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, verbose=False, C=None):
+def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, verbose=False, C=None,
+             snapshot=None):
     """Run the grid route on ``(q, R/R_F, err)``. Returns a :class:`ScanResult`.
 
     ``C`` (N x N, aligned with the input arrays, R/R_F units): the full covariance, e.g. an
     LSS_Reader2 sidecar assembled with ``data.covariance_for``. When given, every residual is
-    whitened by its Cholesky factor (GLS) and ``e`` is only used to pick the window."""
+    whitened by its Cholesky factor (GLS) and ``e`` is only used to pick the window.
+
+    ``progress(frac, msg)``: frac never decreases. ``cancel()``: polled on every objective
+    evaluation and every kinematic a-fit, so a True return stops the scan (``Cancelled``)
+    within about one Parratt evaluation. ``snapshot(dict)``: live results while the scan runs,
+    for plotting -- ``kind`` 'data' (windowed q, R/R_F, err, seams), 'patterson' (z, G, span)
+    and 'minimum' (one polished endpoint: K, chi2n, aic, label, certified, stage, z, rho, qq,
+    model), the latter throttled to a new best AIC or one every 0.5 s."""
     st = settings or Settings()
     t_start = time.time()
     timings = {}
     warnings = []
 
-    def tick(frac, msg):
+    last = [0.0]
+
+    def chk(*_):
         if cancel is not None and cancel():
             raise Cancelled()
+
+    def tick(frac, msg):
+        chk()
+        frac = max(float(frac), last[0])     # never moves backwards
+        last[0] = frac
         if progress is not None:
-            progress(float(frac), msg)
+            progress(frac, msg)
         if verbose:
             print('[%5.1f%%] %s' % (100 * frac, msg), flush=True)
 
@@ -127,6 +142,9 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
     tick(0.0, 'Patterson')
     pat = GR.patterson_span(q, r, e)
     span = pat['span']
+    if snapshot is not None:
+        snapshot(dict(kind='data', q=q.copy(), r=r.copy(), e=e_diag.copy(), seams=list(st.seams or [])))
+        snapshot(dict(kind='patterson', z=np.asarray(pat['z']), G=np.asarray(pat['G']), span=float(span)))
     if pat['faint_outer']:
         warnings.append('the outermost Patterson peak is faint; the span (%.1f A) is uncertain' % span)
     dz = np.pi / (st.oversample * qmax)
@@ -144,9 +162,23 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
     ys_b = (st.ys_lo, st.ys_hi)
     kaic = lambda s: s['obj'] + 2.0 * (s['K'] + 3)           # same AIC ranking as acceptance
 
-    def kin_at(K, noise, starts):
+    def kin_at(K, noise, starts, report=None):
+        """``report(sub, msg)``: progress inside this K, sub in [0, 1)."""
         grid = GR.Grid(K, dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E)
-        sols = GR.afit_basins(q, r, noise, grid, sig_b, qoff_b, starts=starts)
+        ck = [0.0]
+
+        def hook(done, total, phase):
+            chk()
+            now = time.time()
+            if report is None or now - ck[0] < 0.25:
+                return
+            ck[0] = now
+            if phase == 'grid':
+                report(0.7 * done / max(total, 1), 'K=%d: kinematic scan %d/%d' % (K, done + 1, total))
+            else:
+                report(0.7 + 0.3 * done / max(total, 1), 'K=%d: kinematic basin %d/%d' % (K, done + 1, total))
+
+        sols = GR.afit_basins(q, r, noise, grid, sig_b, qoff_b, starts=starts, checkpoint=hook)
         for s_ in sols:
             s_['grid'] = grid
         return sols
@@ -162,8 +194,10 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         info = {}
         for _ in range(2):
             kin0, prev0 = [], []
-            for K in range(K_lo, min(K_lo + 3, K_hard) + 1):
-                sols = kin_at(K, e, prev0)
+            Ks0 = list(range(K_lo, min(K_lo + 3, K_hard) + 1))
+            for n0, K in enumerate(Ks0):
+                sols = kin_at(K, e, prev0, report=lambda sub, msg, n0=n0, n=len(Ks0):
+                              tick(0.03 * (n0 + sub) / n, 'seam step: ' + msg))
                 kin0.extend(sols)
                 prev0 = [(s_['sigma'], s_['qoff']) for s_ in sols] or prev0
             if not kin0:
@@ -198,7 +232,8 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         if K not in objs:
             grid = GR.Grid(K, dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E)
             lo, hi = CE.bounds_for(grid, st)
-            objs[K] = CE.Objective(q, r, e, grid, lo, hi, bandlimit=st.bandlimit, ys_bounds=ys_b)
+            objs[K] = CE.Objective(q, r, e, grid, lo, hi, bandlimit=st.bandlimit, ys_bounds=ys_b,
+                                   checkpoint=chk)
         return objs[K]
 
     def polish_u(K, u0, origin, basin=-1, extra_flags=()):
@@ -212,7 +247,30 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
                      decrement=cert['decrement'], agree=cert['agree'], converged=cert['converged'],
                      origin=origin, basin=basin, note=note, H=cert['H'])
         mm.flags = _flags(mm, st, obj.grid.contrast) + list(extra_flags)
+        snap_min(mm)
         return mm
+
+    live = dict(best=np.inf, t=0.0)
+
+    def snap_min(mm, force=False):
+        """Live preview of one endpoint (see ``snapshot`` in the docstring)."""
+        if snapshot is None:
+            return
+        a = float(ScanResult.aic(mm))
+        now = time.time()
+        if not (force or a < live['best'] or now - live['t'] >= 0.5):
+            return
+        live['best'] = min(live['best'], a)
+        live['t'] = now
+        gr = GR.Grid(mm.K, dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E)
+        z = np.arange(-4.0 * st.sig_hi, mm.K * dz + 4.0 * st.sig_hi, dz / 4.0)
+        qq = np.linspace(q.min(), q.max(), 300)
+        snapshot(dict(kind='minimum', K=int(mm.K), chi2n=float(mm.chi2) / len(q), aic=a, label=mm.label,
+                      certified=bool(mm.certified), stage=mm.origin, sigma=float(mm.sigma),
+                      z=z, rho=gr.profile(mm.g, mm.sigma, z=z),
+                      qq=qq, model=mm.yscale * gr.parratt_rrf(qq, mm.g, mm.sigma, mm.qoff)))
+
+    capped_K = {}                    # K -> largest m of a family too large to expand
 
     def members_of(s):
         """Polish starts from a kinematic solution: its physical members, or every member
@@ -220,17 +278,15 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         physical member at small K, and v1 then seeded nothing -- the empty Tim4_F2 result)."""
         if 'members' in s:
             return s['members']
-        mem, m, info = FA.factor(s['a'], s['grid'].contrast)
+        mem, m, info = FA.factor(s['a'], s['grid'].contrast, max_units=st.m_cap)
         s['m'] = m
         s['family_size'] = len(mem)
         s['family_complete'] = bool(info.get('family_complete', True))
         s['factor_warnings'] = list(info.get('warnings', []))
         if m > st.m_cap:
-            warnings.append('K=%d sigma=%.2f: family 2^%d exceeds the cap 2^%d; not expanded'
-                            % (s['K'], s['sigma'], m, st.m_cap))
-            s['n_physical'] = 0
-            s['members'] = []
-            return []
+            # only the unflipped and the fully flipped member were built (factor's cap); they
+            # are still starts, so a large K is fitted instead of having nothing to polish
+            capped_K[s['K']] = max(capped_K.get(s['K'], 0), m)
         phys = FA.physical_members(mem, st.rho_top, st.rho_lo, st.rho_hi)
         s['n_physical'] = len(phys)
         s['members'] = [(g_, False) for g_ in phys] if phys else [(g_, True) for g_ in mem]
@@ -244,9 +300,17 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
     prev_sq = []
     best_aic, K_star, stall = np.inf, None, 0
     K = K_lo
+
+    def mo_tick(K, sub, msg):
+        # The loop ends K_stall grid sizes after the best AIC so far (or at K_hard), so that
+        # is the expected end; the bar measures against it and moves inside each K as well.
+        k_end = K_hard if fixed_range else min(K_hard, (K_star if K_star is not None else K) + st.K_stall)
+        f = (K - K_lo + min(max(sub, 0.0), 0.999)) / max(k_end - K_lo + 1, 1)
+        tick(0.03 + 0.42 * min(f, 1.0), 'model order [K %d..%d]: %s' % (K_lo, k_end, msg))
+
     while K <= K_hard:
-        tick(0.03 + 0.42 * min(1.0, (K - K_lo) / max(K_hard - K_lo, 1)), 'model order: K=%d' % K)
-        sols = kin_at(K, e, prev_sq)
+        mo_tick(K, 0.0, 'K=%d' % K)
+        sols = kin_at(K, e, prev_sq, report=lambda sub, msg, K=K: mo_tick(K, 0.25 * sub, msg))
         for s_ in sols:
             s_['index'] = len(kin)
             kin.append(s_)
@@ -259,7 +323,8 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
             c = pb.rho_cells(st.rho_top)
             starts.append((np.r_[st.rho_top, c, pb.sigma, pb.qoff], 'order:nested', -1, ()))
             starts.append((np.r_[c, st.rho_bottom, pb.sigma, pb.qoff], 'order:nested', -1, ()))
-        for s_ in sorted(sols, key=lambda t: t['obj'])[:st.n_kin_basins]:
+        for nb, s_ in enumerate(sorted(sols, key=lambda t: t['obj'])[:st.n_kin_basins]):
+            mo_tick(K, 0.25 + 0.05 * nb, 'K=%d: homometric family of basin %d' % (K, nb + 1))
             sc = []
             for j, (g_, clipped) in enumerate(members_of(s_)):
                 u0 = np.clip(np.r_[obj.grid.cells_from_g(g_), s_['sigma'], s_['qoff']], obj.lo + 1e-9, obj.hi - 1e-9)
@@ -270,8 +335,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
                 starts.append((u0, 'order:kinematic', s_['index'], ('clipped start',) if clipped else ()))
         here = []
         for n, (u0, origin, basin, fl) in enumerate(starts):
-            tick(0.03 + 0.42 * min(1.0, (K - K_lo) / max(K_hard - K_lo, 1)),
-                 'model order: K=%d, start %d/%d' % (K, n + 1, len(starts)))
+            mo_tick(K, 0.4 + 0.6 * n / max(len(starts), 1), 'K=%d, polish + certify start %d/%d' % (K, n + 1, len(starts)))
             mm = polish_u(K, u0, origin, basin, fl)
             here.append(mm)
             minima.append(mm)
@@ -370,6 +434,11 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
                                '' if any(m_.certified for m_ in minima if m_.K in kept_K)
                                else ', still without a certified minimum'))
     timings['polish'] = time.time() - t0
+    if capped_K:
+        warnings.append('homometric families too large to enumerate (2^m > 2^%d) at K = %s (m up to %d): each '
+                        'was seeded from 2 members (no flip, all flipped), so the enumeration at those K is '
+                        'not exhaustive -- the audit and the exact families still apply'
+                        % (st.m_cap, ', '.join(str(k) for k in sorted(capped_K)), max(capped_K.values())))
 
     # -- identity machinery --------------------------------------------------------------
     Kmax = max([m.K for m in minima] + [s['K'] for s in kin])
@@ -411,13 +480,14 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
             hits = 0
             for uu in U:
                 done += 1
-                tick(0.7 + 0.25 * done / max(tot, 1), 'audit %d/%d' % (done, tot))
+                tick(0.62 + 0.18 * done / max(tot, 1), 'audit %d/%d' % (done, tot))
                 u, chi2, cert, note = CE.polish_and_certify(obj, lo + uu * (hi - lo))
                 g1, s1, q1 = obj.unpack(u)
                 mm = Minimum(K=Ka, dz=dz, g=g1, sigma=s1, qoff=q1, yscale=obj.yscale(u), chi2=obj.chi2_data(u), penalty=chi2 - obj.chi2_data(u),
                              label=cert['label'], eigmin=cert['eigmin'], cond=cert['cond'],
                              decrement=cert['decrement'], agree=cert['agree'], converged=cert['converged'],
                              origin='audit', note=note, H=cert['H'])
+                snap_min(mm)
                 p = prof(mm)
                 match = None
                 for j, pe in enumerate(enum_prof):
@@ -467,7 +537,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
             grid = objective(pm.K).grid
 
             def fprog(a, b, n_p=n_p):
-                tick(0.8 + 0.17 * (n_p + a / max(b, 1)) / max(len(parents), 1),
+                tick(0.8 + 0.18 * (n_p + a / max(b, 1)) / max(len(parents), 1),
                      'exact family %d/%d: pattern %d/%d' % (n_p + 1, len(parents), a + 1, b))
 
             fam = EX.family(grid, pm.g, pm.sigma, pm.qoff, q, r, e.e, st.rho_lo, st.rho_hi, sig_b,

@@ -26,6 +26,11 @@ L  seams without metadata: detection on the legacy NX file finds the three true 
    the stitch covariance has the random-walk structure; on a synthetic multi-scan
    measurement with injected level steps, detection finds every seam and modelling the
    seams brings the kinematic AIC choice of K back to the clean value.
+P  large grids and live reporting (2026-12-16, the dialog hung at "model order: K=37"): a
+   family over the cap is not enumerated (two seed members, homometric to the parent); the
+   de-duplication leaves no near-duplicates; a scan at a fixed large K reaches its first
+   polish quickly and Cancel stops it inside a polish; progress never decreases and the
+   live snapshots (data, Patterson, endpoints) arrive with consistent arrays.
 
 Run:  "C:/Users/kerr/.conda/envs/cmc-py39/python.exe" validate_edpscan.py [--part ABC...]
 """
@@ -67,7 +72,7 @@ RT, RB = 0.0, 0.334
 def _parts():
     if '--part' in sys.argv:
         return set(sys.argv[sys.argv.index('--part') + 1].upper())
-    return set('ABCDEFGHIJKLMNO')
+    return set('ABCDEFGHIJKLMNOP')
 
 
 def part_A():
@@ -708,6 +713,91 @@ def part_O(res):
           str(r5.audit['model_order']))
 
 
+def part_P():
+    print('Part P: large grids, cancellation, progress, live snapshots')
+    from fastscan import _xrr_vendor as V
+    from edpscan import scan as SC, results as RS
+    rng = np.random.default_rng(7)
+    # (1) a family over the cap: m is counted, 2 seed members are built, nothing else
+    g = np.diff(np.r_[0.0, np.clip(0.33 + 0.12 * rng.standard_normal(37), 0.0, 0.62), RB])
+    a = np.correlate(g, g, 'full')[len(g) - 1:]
+    t = time.time()
+    mem, m, info = V.spectral_members(a, g.sum(), return_info=True, max_units=10)
+    dt = time.time() - t
+    check('a family over the cap is not enumerated (m counted, <= 2 members, fast)',
+          m > 10 and 1 <= len(mem) <= 2 and info.get('not_expanded') and not info['family_complete'] and dt < 5,
+          'm %d, %d members, %.2f s' % (m, len(mem), dt))
+    ac = [np.correlate(x, x, 'full')[len(x) - 1:] for x in mem]
+    check('...and its seed members are homometric to the parent',
+          all(np.max(np.abs(c - a)) < 1e-6 * a[0] for c in ac), str([float(np.max(np.abs(c - a))) for c in ac]))
+    # (2) de-duplication: a mirror-symmetric profile has a doubled root pair, so flipping either
+    # copy gives the same member; the duplicates collapse and none within dtol remain
+    gs = np.r_[0.05, 0.25, 0.05]
+    a2 = np.correlate(gs, gs, 'full')[len(gs) - 1:]
+    mem2, m2, info2 = V.spectral_members(a2, gs.sum(), return_info=True)
+    dtol = 1e-4 * np.sqrt(a2[0])
+    close = [(i, j) for i in range(len(mem2)) for j in range(i) if np.max(np.abs(mem2[i] - mem2[j])) <= dtol]
+    check('de-duplication: a palindromic profile collapses members, no near-duplicates remain',
+          info2['n_after_dedupe'] < info2['n_before_dedupe'] and not close and len(mem2) == info2['n_after_dedupe'],
+          '%d -> %d, m %d' % (info2['n_before_dedupe'], info2['n_after_dedupe'], m2))
+    g3 = rng.uniform(-0.1, 0.3, 12)
+    a3 = np.correlate(g3, g3, 'full')[len(g3) - 1:]
+    mem3, m3, info3 = V.spectral_members(a3, g3.sum(), return_info=True)
+    check('de-duplication: a generic profile keeps all 2^m members', len(mem3) == 2 ** m3 and info3['family_complete'],
+          '%d members, m %d' % (len(mem3), m3))
+    path = os.path.join(ROOT, 'edpscan', 'testdata', 'new_rrf.txt')
+    if not os.path.isfile(path):
+        print('    fixture missing, the scan checks of part P skipped')
+        return
+    d = np.loadtxt(path)
+    # (3) a fixed large K: the first polish is reached quickly, Cancel lands inside it
+    st = RS.Settings(rho_top=RT, rho_bottom=RB, K_min=36, K_max=36, audit_n=0, exact_family=False, max_polish=8)
+    ev = dict(t0=time.time(), t_first=None, t_cancel=None, fr=[])
+
+    def prog(f, msg):
+        ev['fr'].append(f)
+        if ev['t_first'] is None and 'polish + certify start' in msg:
+            ev['t_first'] = time.time()
+
+    def canc():
+        if ev['t_first'] is not None and time.time() - ev['t_first'] > 1.0:
+            if ev['t_cancel'] is None:
+                ev['t_cancel'] = time.time()
+            return True
+        return False
+    stopped = None
+    try:
+        SC.run_scan(d[:, 0], d[:, 1], d[:, 2], st, dataset='dppc', progress=prog, cancel=canc)
+    except SC.Cancelled:
+        stopped = time.time()
+    check('K = 36: the first polish starts within 120 s (the old code enumerated 2^m members first)',
+          ev['t_first'] is not None and ev['t_first'] - ev['t0'] < 120,
+          '%.1f s' % ((ev['t_first'] or np.nan) - ev['t0']))
+    check('...and Cancel stops the scan inside the polish (< 2 s)',
+          stopped is not None and ev['t_cancel'] is not None and stopped - ev['t_cancel'] < 2.0,
+          'stopped %.2f s after the request' % ((stopped or np.nan) - (ev['t_cancel'] or np.nan)))
+    check('...progress never decreased', all(b >= a for a, b in zip(ev['fr'], ev['fr'][1:])))
+    # (4) a short complete run: monotone progress to 1, snapshots of every kind
+    st = RS.Settings(rho_top=RT, rho_bottom=RB, K_min=8, K_max=8, audit_n=4, exact_family=False, max_polish=10)
+    fr, snaps = [], []
+    res = SC.run_scan(d[:, 0], d[:, 1], d[:, 2], st, dataset='dppc', progress=lambda f, m: fr.append(f),
+                      snapshot=snaps.append)
+    kinds = [s_['kind'] for s_ in snaps]
+    check('progress is monotone and ends at 1', all(b >= a for a, b in zip(fr, fr[1:])) and fr[-1] == 1.0,
+          '%d ticks, last %.3f' % (len(fr), fr[-1]))
+    mins = [s_ for s_ in snaps if s_['kind'] == 'minimum']
+    check('snapshots: data and Patterson once, endpoints while running',
+          kinds.count('data') == 1 and kinds.count('patterson') == 1 and len(mins) > 0,
+          '%s (audit repeats included), %d endpoints in the result' % ({k: kinds.count(k) for k in set(kinds)},
+                                                                       len(res.minima)))
+    best_snap = min(s_['aic'] for s_ in mins)
+    best_res = min(RS.ScanResult.aic(m_) for m_ in res.minima)
+    check('endpoint snapshots: consistent arrays; every new best AIC was sent',
+          all(len(s_['z']) == len(s_['rho']) and len(s_['qq']) == len(s_['model']) for s_ in mins)
+          and best_snap <= best_res + 1e-6 * max(1.0, abs(best_res)),
+          'best sent %.4f, best in the result %.4f' % (best_snap, best_res))
+
+
 if __name__ == '__main__':
     parts = _parts()
     res = None
@@ -726,4 +816,5 @@ if __name__ == '__main__':
     if 'M' in parts: part_M()
     if 'N' in parts: part_N()
     if 'O' in parts: part_O(res)
+    if 'P' in parts: part_P()
     sys.exit(finish())

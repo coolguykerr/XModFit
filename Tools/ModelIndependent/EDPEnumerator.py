@@ -25,7 +25,10 @@ import sys
 import traceback
 
 import numpy as np
-from PyQt5.QtCore import Qt, QObject, QThread, pyqtSignal
+import time
+from collections import deque
+
+from PyQt5.QtCore import Qt, QObject, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QCursor
 from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QLineEdit,
                              QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
@@ -65,6 +68,7 @@ LATERAL = [('coherent', 'Homogeneous / coherent mixture'),
 
 class _Worker(QObject):
     progress = pyqtSignal(float, str)
+    snapshot = pyqtSignal(object)                # live results (``run_scan(snapshot=...)``)
     finished = pyqtSignal(object)
     failed = pyqtSignal(str)
 
@@ -75,7 +79,8 @@ class _Worker(QObject):
 
     def run(self):
         try:
-            out = self.fn(lambda f, m: self.progress.emit(f, m), lambda: self.cancelled)
+            out = self.fn(lambda f, m: self.progress.emit(f, m), lambda: self.cancelled,
+                          lambda d: self.snapshot.emit(d))
             self.finished.emit(out)
         except Exception as ex:                  # noqa: BLE001
             if ES_SCAN is not None and isinstance(ex, ES_SCAN.Cancelled):
@@ -98,6 +103,12 @@ class EDPEnumerator(QDialog):
         self._thread = None
         self._worker = None
         self._revert = None
+        self._live = None
+        self._t_start = None
+        self._t_last = None
+        self._clock = QTimer(self)
+        self._clock.setInterval(1000)
+        self._clock.timeout.connect(self._tick_clock)
 
         lay = QVBoxLayout(self)
         self.guidance = QLabel('')
@@ -303,7 +314,11 @@ class EDPEnumerator(QDialog):
         v.addLayout(h)
         self.prog = QProgressBar(); self.prog.setRange(0, 1000)
         self.status = QLabel(''); self.status.setWordWrap(True)
-        v.addWidget(self.prog); v.addWidget(self.status)
+        self.clock = QLabel('')
+        self.clock.setToolTip('Time since the run started, and since the last progress message. The engine '
+                              'reports at least every few seconds while it works; a single polish at a large '
+                              'grid can take a minute or more.')
+        v.addWidget(self.prog); v.addWidget(self.status); v.addWidget(self.clock)
         h = QHBoxLayout()
         for txt, fn in (('Load...', self._load), ('Save...', self._save), ('Export EDPs...', self._export)):
             bb = QPushButton(txt); bb.clicked.connect(fn); h.addWidget(bb)
@@ -446,14 +461,21 @@ class EDPEnumerator(QDialog):
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.progress.connect(self._on_progress)
+        self._worker.snapshot.connect(self._on_snapshot)
         self._worker.finished.connect(done)
         self._worker.failed.connect(lambda msg: self._on_failed(msg, what))
         self._worker.finished.connect(self._thread.quit)
         self._worker.failed.connect(self._thread.quit)
         self._set_busy(True)
+        self._t_start = self._t_last = time.time()
+        self._tick_clock()
+        self._clock.start()
         self._thread.start()
 
     def _set_busy(self, busy):
+        if not busy:
+            self._clock.stop()
+            self._tick_clock()
         self.runBtn.setEnabled(not busy)
         self.fitBtn.setEnabled(not busy)
         self.cancelBtn.setEnabled(busy)
@@ -463,6 +485,91 @@ class EDPEnumerator(QDialog):
     def _on_progress(self, f, msg):
         self.prog.setValue(int(1000 * f))
         self.status.setText(msg)
+        self._t_last = time.time()
+
+    @staticmethod
+    def _mmss(t):
+        t = int(max(t, 0))
+        return '%d:%02d:%02d' % (t // 3600, t // 60 % 60, t % 60) if t >= 3600 else '%d:%02d' % (t // 60, t % 60)
+
+    def _tick_clock(self):
+        if self._t_start is None:
+            self.clock.setText('')
+            return
+        now = time.time()
+        if self._clock.isActive():
+            self.clock.setText('running %s -- last update %s ago' % (self._mmss(now - self._t_start),
+                                                                    self._mmss(now - self._t_last)))
+        else:
+            self.clock.setText('last run took %s' % self._mmss((self._t_last or now) - self._t_start))
+
+    # ------------------------------------------------------------- live plots (while running)
+    def _reset_live(self):
+        self._live = dict(data=None, best=None, recent=deque(maxlen=30), n=0, n_cert=0, drawn=0.0)
+        if pg:
+            for w in (self.edpPlot, self.rPlot, self.patPlot):
+                w.clear()
+                w.setTitle('')
+
+    def _on_snapshot(self, d):
+        """Live results from the running scan; the final result replaces them."""
+        if self._live is None or not pg:
+            return
+        L = self._live
+        kind = d.get('kind')
+        if kind == 'data':
+            L['data'] = d
+            self._draw_live_reflectivity()
+        elif kind == 'patterson':
+            self.patPlot.clear()
+            z, G = np.asarray(d['z']), np.asarray(d['G'])
+            k = z <= max(3 * d['span'], 60)
+            self.patPlot.plot(z[k], G[k], pen=pg.mkPen(40, 40, 160, width=1.5))
+            self.patPlot.addItem(pg.InfiniteLine(d['span'], angle=90, pen=pg.mkPen(200, 0, 0, style=Qt.DashLine)))
+            self.patPlot.setTitle('Patterson of R/R_F; dashed = span %.1f A (outermost peak)' % d['span'])
+        elif kind == 'minimum':
+            L['n'] += 1
+            L['n_cert'] += int(d['certified'])
+            L['recent'].append(d)
+            key = lambda m: (not m['certified'], m['aic'])
+            if L['best'] is None or key(d) < key(L['best']):
+                L['best'] = d
+            now = time.time()
+            if now - L['drawn'] >= 0.4 or d is L['best']:
+                L['drawn'] = now
+                self._draw_live_edps()
+                self._draw_live_reflectivity()
+
+    def _draw_live_edps(self):
+        L = self._live
+        self.edpPlot.clear()
+        for m in L['recent']:
+            if m is not L['best']:
+                self.edpPlot.plot(m['z'], m['rho'], pen=pg.mkPen(150, 150, 150, 120, width=1))
+        b = L['best']
+        if b is not None:
+            self.edpPlot.plot(b['z'], b['rho'], pen=pg.mkPen(220, 60, 20, width=2.5))
+            self.edpPlot.setTitle('RUNNING -- %d endpoints so far (%d certified); grey = latest, red = best so far '
+                                  '(K=%d, chi2/N %.3f, %s)' % (L['n'], L['n_cert'], b['K'], b['chi2n'],
+                                                               b['label'] if b['certified'] else 'not certified'))
+
+    def _draw_live_reflectivity(self):
+        L = self._live
+        d = L['data']
+        if d is None:
+            return
+        self.rPlot.clear()
+        self.rPlot.plot(d['q'], np.maximum(d['r'], 1e-12), pen=None, symbol='o', symbolSize=5,
+                        symbolBrush=pg.mkBrush(30, 30, 30))
+        for sq in d.get('seams') or []:
+            if d['q'].min() <= sq <= d['q'].max():
+                self.rPlot.addItem(pg.InfiniteLine(sq, angle=90, pen=pg.mkPen(150, 150, 150, style=Qt.DotLine)))
+        b = L['best']
+        if b is not None:
+            self.rPlot.plot(b['qq'], np.maximum(b['model'], 1e-12), pen=pg.mkPen(220, 60, 20, width=2))
+            self.rPlot.setTitle('RUNNING -- best so far: chi2/N %.4f (K=%d, sigma %.2f)' % (b['chi2n'], b['K'], b['sigma']))
+        else:
+            self.rPlot.setTitle('RUNNING -- data (R/R_F, fitted window)')
 
     def _on_failed(self, msg, what):
         self._set_busy(False)
@@ -475,6 +582,7 @@ class EDPEnumerator(QDialog):
     def _cancel(self):
         if self._worker is not None:
             self._worker.cancelled = True
+            self.status.setText('cancelling ... (stops at the next objective evaluation)')
 
     def _run(self):
         why = self._not_ready()
@@ -496,12 +604,14 @@ class EDPEnumerator(QDialog):
                 C = C * f[:, None] * f[None, :]
         name = os.path.basename(p.path)
         self.fits = []
-        self._start_thread(lambda prog, canc: ES_SCAN.run_scan(q, r, e, st, dataset=name, progress=prog, C=C,
-                                                               cancel=canc),
+        self._reset_live()
+        self._start_thread(lambda prog, canc, snap: ES_SCAN.run_scan(q, r, e, st, dataset=name, progress=prog, C=C,
+                                                                     cancel=canc, snapshot=snap),
                            self._scan_done, 'Enumeration')
 
     def _scan_done(self, res):
         self._set_busy(False)
+        self._live = None
         self.res = res
         self.prog.setValue(1000)
         s = res.summary()
@@ -792,7 +902,7 @@ class EDPEnumerator(QDialog):
         blur = self.blurSpin.value()
         refine = self.refineChk.isChecked()
         res = self.res
-        job = lambda prog, canc: ES_FIT.fit_family(func, params, res, z, native=native, weighting=weighting,
+        job = lambda prog, canc, snap=None: ES_FIT.fit_family(func, params, res, z, native=native, weighting=weighting,
                                                    resize=resize, blur_sigma=blur, progress=prog, cancel=canc,
                                                    refine=refine)
         if ES_AD.adapter_for(f).thread_safe:

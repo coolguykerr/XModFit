@@ -27,8 +27,11 @@ class Objective(object):
     residuals (linear in the steps, so the objective stays smooth and certifiable).
     ``chi2`` is the TOTAL (what is minimised and certified); ``chi2_data`` the data part."""
 
-    def __init__(self, q, r, e, grid, lo, hi, bandlimit=0.0, ys_bounds=(None, None)):
+    def __init__(self, q, r, e, grid, lo, hi, bandlimit=0.0, ys_bounds=(None, None), checkpoint=None):
         from .grid import unmeasured_band
+        # checkpoint(): called on every residual evaluation; the scan passes one that raises
+        # Cancelled, so Cancel acts inside a long polish or certificate, not only between them
+        self.checkpoint = checkpoint
         self.q = np.asarray(q, float)
         self.r = np.asarray(r, float)
         self.noise = as_noise(e)
@@ -67,6 +70,8 @@ class Objective(object):
 
     def resid(self, u):
         self.nev += 1
+        if self.checkpoint is not None:
+            self.checkpoint()
         m = self.model(u)
         ys = self._ys(m)
         rd = self.noise.w(ys * m - self.r)
@@ -79,6 +84,8 @@ class Objective(object):
         return float(rr @ rr)
 
     def chi2_data(self, u):
+        if self.checkpoint is not None:
+            self.checkpoint()
         m = self.model(u)
         rd = self.noise.w(self._ys(m) * m - self.r)
         return float(rd @ rd)

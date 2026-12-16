@@ -547,6 +547,29 @@ off.
   - The XPR side of the same question is in `xpr-seeding-study/XPR_SEAMS_REPORT.md` (not part of
     this repo): seams move XPR's best pose only on near-ties, and XPR's own ML step (0.6-3.8 %)
     absorbs rigid-model misfit, so take the step from this tool or from stitching metadata.
+- **Hang at large K, Cancel, progress, live plots (2026-12-16).** The user's first test in stock
+  XModFit sat at 3 % on "model order: K=37" and Cancel did nothing.
+  - Cause: `members_of` called `spectral_members`, which built all 2^m members and de-duplicated
+    them pairwise, BEFORE the `m_cap` (14) test. At K=37 on Tim4_F2 the kinematic basins have
+    m = 17-18, i.e. 1.3e5-2.6e5 members and ~1e10 comparisons. The a-fit itself took 5 s.
+  - Fix: `spectral_members(..., max_units=)` (both `edpscan/_vendor.py` and the fork's
+    `fastscan/_xrr_vendor.py`, kept identical) counts m first; over the cap it builds only the
+    unflipped and the fully flipped member, so a large K still has polish starts. Without them
+    the scan stopped with "no Parratt endpoint" at K=33-37. The run warns once, listing the
+    K whose families were not enumerated. The de-duplication now uses a sorted index on the
+    first coefficient (same greedy result, no O(n^2)).
+  - Cancel was polled only at progress ticks. Now `Objective.resid`/`chi2_data` and every
+    kinematic a-fit call a checkpoint, so Cancel stops within one Parratt evaluation (measured
+    0.00 s mid-polish at K=37, where one polish + certificate takes ~70 s).
+  - Progress never decreases. The model-order bar measures against the expected end
+    (K* + K_stall, or K_hard) and moves inside each K (kinematic scan, basins, families,
+    starts). The audit/family ranges no longer overlap (0.62-0.8, 0.8-0.98).
+  - `run_scan(snapshot=)` sends data, Patterson and polished endpoints (new best AIC, else
+    one per 0.5 s). The dialog draws them live (EDP: latest 30 grey, best so far red; R/R_F:
+    data + best model; Patterson once) and shows "running m:ss -- last update m:ss ago".
+  - Validator part P (10 checks) and dialog checks (stock G3 live view + G3c Cancel; fork G3
+    live view). Open: why the user's file had a 37-cell floor (Patterson span); check its
+    Patterson tab, which now draws at the start of the run.
 
 ## 7. Claims to verify (audit hooks)
 

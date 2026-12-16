@@ -166,9 +166,20 @@ def main():
     st.max_polish = 24
     st.family_parents = 1                       # one exact family: exercises the path, keeps the run short
     p = dlg.prep
-    res = SC.run_scan(p.q, p.r, p.e, st, dataset='dppc', C=p.C)
+    snaps = []
+    res = SC.run_scan(p.q, p.r, p.e, st, dataset='dppc', C=p.C, snapshot=snaps.append)
     ok('the scan ran with the covariance', res.summary().get('covariance') is True)
+    kinds = [d['kind'] for d in snaps]
+    ok('live snapshots sent while running (data, Patterson, endpoints)',
+       'data' in kinds and 'patterson' in kinds and 'minimum' in kinds, str({k: kinds.count(k) for k in set(kinds)}))
+    mod = sys.modules[type(dlg).__module__]
+    dlg._reset_live()
+    for d in snaps:
+        dlg._on_snapshot(d)
+    title = lambda: dlg.edpPlot.getPlotItem().titleLabel.text if mod.pg is not None else ''
+    ok('...the dialog draws them (EDP tab shows the running best)', mod.pg is None or 'RUNNING' in title(), title()[:100])
     dlg._scan_done(res)
+    ok('...and the final result replaces the live view', dlg._live is None and 'RUNNING' not in title(), title()[:100])
     ok('solution table = distinct EDPs', dlg.table.rowCount() == len(res.reps) and len(res.reps) > 0,
        '%d rows' % dlg.table.rowCount())
     dlg.table.selectRow(0)
