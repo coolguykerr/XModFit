@@ -193,6 +193,12 @@ def main():
     ok('the settings carry the seams, the scale bounds and the exact-family switch',
        st_.seams == dlg._seams() and (st_.ys_lo, st_.ys_hi) == (0.95, 1.10) and st_.exact_family is True
        and st_.family_parents == 3)
+    dlg.kminSpin.setValue(9); dlg.blSpin.setValue(1.0)
+    ok('K min and the band-limit penalty reach the settings', dlg._settings().K_min == 9
+       and dlg._settings().bandlimit == 1.0 and dlg._settings().K_max is None,
+       'K_min %s, bandlimit %s' % (dlg._settings().K_min, dlg._settings().bandlimit))
+    dlg.kminSpin.setValue(0); dlg.blSpin.setValue(0.0)
+    ok('...and their "auto"/"off" settings give None / 0', dlg._settings().K_min is None and dlg._settings().bandlimit == 0.0)
     dlg.seamEdit.setText('')
     dlg.seamChk.setChecked(False)
     dlg.covChk.setChecked(True)

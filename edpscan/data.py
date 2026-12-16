@@ -85,6 +85,10 @@ def lateral_default(func):
         if getattr(func, 'coherrent', False):
             return 'coherent'
         return 'incoherent'
+    # models with an explicit lateral-averaging switch (e.g. XLayers_Periodic_Dist: domains of
+    # different repeat number N averaged incoherently) -- one curve, many profiles
+    if str(getattr(func, 'averaging', '')).lower() == 'incoherent':
+        return 'incoherent'
     return 'coherent'
 
 

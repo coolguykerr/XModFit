@@ -26,6 +26,17 @@ class Cancelled(Exception):
     pass
 
 
+def k_range(K_floor, st):
+    """(K_lo, K_hard): the grid sizes the model order may try. Auto: from the Patterson floor
+    up to max(floor + 6, K_hard_factor x floor). A user K min replaces the floor (and still gets
+    6 sizes above it); a user K max caps the range; with only K max below the floor, K max alone."""
+    K_hard = st.K_max if st.K_max is not None else max(K_floor + 6, int(np.ceil(st.K_hard_factor * K_floor)))
+    if st.K_min is not None and st.K_max is None:
+        K_hard = max(K_hard, st.K_min + 6)
+    K_lo = max(1, min(st.K_min if st.K_min is not None else K_floor, K_hard))
+    return K_lo, K_hard
+
+
 def _window_index(q, r, e, st):
     """Indices (into the input arrays, q-sorted) of the points the scan fits."""
     q = np.asarray(q, float); r = np.asarray(r, float); e = np.asarray(e, float)
@@ -155,8 +166,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
     # -3..+1 cells of the grid that holds the recorded XLayersPDB EDP, where the v1 cap was 9-14.
     K_floor = max(2, int(np.ceil(span / dz)))
     fixed_range = st.K_min is not None and st.K_max is not None
-    K_hard = st.K_max if st.K_max is not None else max(K_floor + 6, int(np.ceil(st.K_hard_factor * K_floor)))
-    K_lo = max(1, min(st.K_min if st.K_min is not None else K_floor, K_hard))
+    K_lo, K_hard = k_range(K_floor, st)
     qoff_b = (-st.qoff_max, st.qoff_max)
     sig_b = (st.sig_lo, st.sig_hi)
     ys_b = (st.ys_lo, st.ys_hi)

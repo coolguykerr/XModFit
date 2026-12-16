@@ -275,6 +275,10 @@ def part_F():
     check('raw R divided by R_F', p.normalised_here and np.allclose(p.r, 0.5), '%s' % p.notes)
     fit.y = np.full_like(q, 0.5)                # R/R_F data under a model set to raw R
     p = DA.from_host(h)
+    class _PeriodicLike(object):
+        averaging = 'incoherent'
+    check('a model averaging domains incoherently (XLayers_Periodic_Dist) suggests the incoherent regime',
+          DA.lateral_default(_PeriodicLike()) == 'incoherent')
     check('R/R_F data under a raw-R model: not divided again, with a note',
           not p.normalised_here and np.allclose(p.r, 0.5) and any('look like R/R_F' in n for n in p.notes),
           '%s' % p.notes)
@@ -782,6 +786,15 @@ def part_P():
           stopped is not None and ev['t_cancel'] is not None and stopped - ev['t_cancel'] < 2.0,
           'stopped %.2f s after the request' % ((stopped or np.nan) - (ev['t_cancel'] or np.nan)))
     check('...progress never decreased', all(b >= a for a, b in zip(ev['fr'], ev['fr'][1:])))
+    # (3b) the K range: auto, a user K min (above and below the floor), a user K max
+    S_ = lambda **k: RS.Settings(rho_top=RT, rho_bottom=RB, **k)
+    check('K range: auto = floor .. max(floor + 6, 3 x floor)', SC.k_range(10, S_()) == (10, 30), str(SC.k_range(10, S_())))
+    check('K range: a K min below the floor starts there, cap unchanged', SC.k_range(37, S_(K_min=12)) == (12, 111),
+          str(SC.k_range(37, S_(K_min=12))))
+    check('K range: a K min above the cap still gets 6 sizes above it', SC.k_range(5, S_(K_min=40)) == (40, 46),
+          str(SC.k_range(5, S_(K_min=40))))
+    check('K range: K min and K max fix the range', SC.k_range(37, S_(K_min=12, K_max=20)) == (12, 20))
+    check('K range: only a K max below the floor scans that K', SC.k_range(37, S_(K_max=12)) == (12, 12))
     # (4) a short complete run: monotone progress to 1, snapshots of every kind
     st = RS.Settings(rho_top=RT, rho_bottom=RB, K_min=8, K_max=8, audit_n=4, exact_family=False, max_polish=10)
     fr, snaps = [], []

@@ -588,6 +588,16 @@ off.
     data points light on pyqtgraph's black background (excluded points dim), brighter
     Patterson curve, and `data.from_host` keeps R/R_F data as R/R_F when the model is set to
     raw R (it used to divide by R_F a second time, silently).
+  - K min, band-limit control, incoherent default (same day). A user's thick multilayer film
+    (a K floor near 37 at q_max 0.8) gave zigzag EDPs. A "truncation-ringing" span rule was
+    TESTED AND REJECTED: keeping only Patterson peaks that persist when q_max is cut to
+    0.8-0.9x left that film's outer peak in place (it is stable, so not ringing) and on
+    Tim4_F2 dropped the 42 A peak for 26 A, the wrong way for a 55-66 A film. Added instead:
+    a K min control (`scan.k_range`: a user K min replaces the floor and keeps 6 sizes above
+    it), the band-limit penalty lambda in the dialog (default off; the default itself is still
+    the user's open decision), and `data.lateral_default` -> incoherent for models with
+    `averaging == 'incoherent'` (XLayers_Periodic_Dist). The film's contents are not recorded
+    here at the user's request.
 
 ## 7. Claims to verify (audit hooks)
 

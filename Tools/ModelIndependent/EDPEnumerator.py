@@ -341,13 +341,26 @@ class EDPEnumerator(QDialog):
         f.addRow('grid oversample', self.osSpin)
         self.sigLo = self._dspin(0.3, 10, 1.0, 2, 0.1); self.sigHi = self._dspin(1, 20, 8.0, 2, 0.5)
         f.addRow('sigma min / max (A)', self._pair(self.sigLo, self.sigHi))
-        self.kmaxSpin = QSpinBox(); self.kmaxSpin.setRange(0, 60); self.kmaxSpin.setValue(0)
+        self.kminSpin = QSpinBox(); self.kminSpin.setRange(0, 200); self.kminSpin.setValue(0)
+        self.kminSpin.setSpecialValueText('auto')
+        self.kminSpin.setToolTip('smallest grid size tried. auto = the Patterson floor ceil(span/dz) (shown on the '
+                                 'Patterson tab before a run). Set it when the floor is too large or too small for '
+                                 'the film; the model order then still runs upward from here by AIC.')
+        self.kmaxSpin = QSpinBox(); self.kmaxSpin.setRange(0, 200); self.kmaxSpin.setValue(0)
         self.kmaxSpin.setSpecialValueText('auto')
         self.kmaxSpin.setToolTip('largest grid size tried. auto = model order by Parratt AIC: start at the '
                                  'Patterson floor ceil(span/dz) and stop after 3 grid sizes that do not improve '
                                  'the best AIC by 2 (hard cap 3x the floor). The Patterson span is a floor only: '
                                  'it measures the strongest steps, not a protein film\'s gradual tail.')
-        f.addRow('K max', self.kmaxSpin)
+        f.addRow('K min / max', self._pair(self.kminSpin, self.kmaxSpin))
+        self.blSpin = self._dspin(0.0, 100.0, 0.0, 2, 0.5)
+        self.blSpin.setSpecialValueText('off')
+        self.blSpin.setToolTip('band-limit penalty lambda: adds lambda * N * (mean kinematic R/R_F of the profile over '
+                               '(q_max, pi/dz]) to chi2. That band is carried by the grid but measured by no data '
+                               'point, so it penalises only structure finer than the data resolve (cell-to-cell '
+                               'zigzag), not structure the data require. Measured: lambda 1 raised chi2/N 1.21 -> '
+                               '1.27 and cut the profile roughness 60 % on a TIM3 film. off = no penalty.')
+        f.addRow('band-limit penalty', self.blSpin)
         self.ysLo = self._dspin(0.1, 1.0, 0.95, 3, 0.01); self.ysHi = self._dspin(1.0, 10.0, 1.10, 3, 0.01)
         self.ysLo.setToolTip('bounds on the profiled intensity scale in every Parratt fit. A free scale runs away '
                              'on grids that are too small (1.2-1.4) and keeps the model order growing.')
@@ -549,7 +562,8 @@ class EDPEnumerator(QDialog):
     def _settings(self):
         return ES_RES.Settings(rho_top=self.rtSpin.value(), rho_bottom=self.rbSpin.value(), E=self.eSpin.value(),
                                qmin=(self.qminSpin.value() or None), oversample=self.osSpin.value(),
-                               K_max=(self.kmaxSpin.value() or None),
+                               K_min=(self.kminSpin.value() or None), K_max=(self.kmaxSpin.value() or None),
+                               bandlimit=self.blSpin.value(),
                                ys_lo=self.ysLo.value(), ys_hi=self.ysHi.value(),
                                exact_family=self.famChk.isChecked(), family_parents=self.famSpin.value(),
                                seams=self._seams(), seam_step=self.seamStep.value() / 100.0,
