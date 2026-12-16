@@ -273,6 +273,11 @@ def part_F():
     fit.y = rf.fresnel(q, RT, RB, rf.lam_from_E(10.0)) * 0.5
     p = DA.from_host(h)
     check('raw R divided by R_F', p.normalised_here and np.allclose(p.r, 0.5), '%s' % p.notes)
+    fit.y = np.full_like(q, 0.5)                # R/R_F data under a model set to raw R
+    p = DA.from_host(h)
+    check('R/R_F data under a raw-R model: not divided again, with a note',
+          not p.normalised_here and np.allclose(p.r, 0.5) and any('look like R/R_F' in n for n in p.notes),
+          '%s' % p.notes)
     f.rrf = True
     from Functions.XRR.XLayers_Biphasic import XLayers_Biphasic
     fit.func = XLayers_Biphasic(x=q, coherrent=False)

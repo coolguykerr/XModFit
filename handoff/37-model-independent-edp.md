@@ -580,6 +580,14 @@ off.
     the span with the starting K = ceil(span/dz). It redraws on seam, q min, bulk, energy and
     oversample edits; a result for the selected dataset is never overwritten, and returning to
     that dataset brings its result views back. A run's live view replaces the preview.
+  - Clipped plots (same day, seen on the user's screen): pyqtgraph will not shrink a PlotItem
+    below its title's width, so the long descriptive titles made the plot items 860-880 px wide
+    inside ~500 px tabs; each tab showed the left part of its plot (x axis and data cut off,
+    the view range itself was right). The descriptions now go in a word-wrapped caption under
+    the tabs (`_title`/`caption_of`); plots carry no title. Also a "log R/R_F axis" switch,
+    data points light on pyqtgraph's black background (excluded points dim), brighter
+    Patterson curve, and `data.from_host` keeps R/R_F data as R/R_F when the model is set to
+    raw R (it used to divide by R_F a second time, silently).
 
 ## 7. Claims to verify (audit hooks)
 

@@ -218,6 +218,13 @@ def from_host(host, use_covariance=True):
     if rrf is True and looks_raw(q, y):
         notes.append('the model says R/R_F but the data look like raw R; treated as raw')
         raw = True
+    elif rrf is False and not looks_raw(q, y):
+        # the converse: dividing R/R_F by R_F again would scramble the curve without an error
+        notes.append('the model is set to raw R but the data look like R/R_F (median %.3g over the upper '
+                     'half of q, raw R is below %g there); treated as R/R_F' % (
+                         float(np.median(np.asarray(y, float)[np.asarray(q, float) >= q.min() + 0.5 * (q.max() - q.min())])),
+                         RAW_R_HIGH_Q_MAX))
+        raw = False
     C = C_native = None
     cov_source = ''
     cov = None

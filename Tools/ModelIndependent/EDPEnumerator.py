@@ -225,7 +225,7 @@ class EDPEnumerator(QDialog):
         self.rPlot.clear()
         self.patPlot.clear()
         self.edpPlot.clear()
-        self.edpPlot.setTitle('')
+        self._title(self.edpPlot, '')
         self._preview_shown = True
         try:
             st = self._settings()
@@ -236,33 +236,33 @@ class EDPEnumerator(QDialog):
             qw, rw, ew = q[idx], r[idx], e[idx]
             pat = ES_GRID.patterson_span(qw, rw, ew)
         except Exception as ex:                  # noqa: BLE001
-            self.rPlot.setTitle('PREVIEW unavailable: %s' % ex)
-            self.patPlot.setTitle('')
+            self._title(self.rPlot, 'PREVIEW unavailable: %s' % ex)
+            self._title(self.patPlot, '')
             return
         out = np.ones(len(q), bool)
         out[idx] = False
         good = out & (r > 0)
         if good.any():
             self.rPlot.plot(q[good], r[good], pen=None, symbol='o', symbolSize=4,
-                            symbolBrush=pg.mkBrush(170, 170, 170), symbolPen=None)
+                            symbolBrush=pg.mkBrush(95, 95, 95), symbolPen=None)
         self.rPlot.plot(qw, np.maximum(rw, 1e-12), pen=None, symbol='o', symbolSize=5,
-                        symbolBrush=pg.mkBrush(30, 30, 30))
+                        symbolBrush=pg.mkBrush(225, 225, 225), symbolPen=None)
         seams = self._seams() or []
         for sq in seams:
             if qw.min() <= sq <= qw.max():
                 self.rPlot.addItem(pg.InfiniteLine(sq, angle=90, pen=pg.mkPen(150, 150, 150, style=Qt.DotLine)))
-        self.rPlot.setTitle('PREVIEW -- R/R_F, the %d points the scan fits (q %.4f..%.4f)%s%s'
+        self._title(self.rPlot, 'PREVIEW -- R/R_F, the %d points the scan fits (q %.4f..%.4f)%s%s'
                             % (len(idx), qw.min(), qw.max(),
-                               '; grey = outside the window' if good.any() else '',
+                               '; dim points = outside the window' if good.any() else '',
                                '; dotted = %d modelled seam(s)' % len(seams) if seams else ''))
         z, G = np.asarray(pat['z']), np.asarray(pat['G'])
         span = float(pat['span'])
         dz = np.pi / (st.oversample * qmax)
         k_floor = max(2, int(np.ceil(span / dz)))
         k = z <= max(3 * span, 60)
-        self.patPlot.plot(z[k], G[k], pen=pg.mkPen(40, 40, 160, width=1.5))
-        self.patPlot.addItem(pg.InfiniteLine(span, angle=90, pen=pg.mkPen(200, 0, 0, style=Qt.DashLine)))
-        self.patPlot.setTitle('PREVIEW -- Patterson of R/R_F; dashed = span %.1f A (outermost peak): the model '
+        self.patPlot.plot(z[k], G[k], pen=pg.mkPen(110, 170, 255, width=1.5))
+        self.patPlot.addItem(pg.InfiniteLine(span, angle=90, pen=pg.mkPen(255, 110, 90, style=Qt.DashLine)))
+        self._title(self.patPlot, 'PREVIEW -- Patterson of R/R_F; dashed = span %.1f A (outermost peak): the model '
                               'order starts at K = %d cells of %.2f A%s' % (span, k_floor, dz,
                                                                             ' (outer peak faint: uncertain)'
                                                                             if pat['faint_outer'] else ''))
@@ -468,7 +468,23 @@ class EDPEnumerator(QDialog):
         self.views.addTab(self.rPlot, 'Reflectivity')
         self.views.addTab(self.patPlot, 'Patterson')
         self.views.addTab(self.report, 'Report')
-        top.addWidget(self.views)
+        # Plot descriptions go in a word-wrapped caption under the tabs: pyqtgraph titles do not
+        # wrap, so the longer ones were clipped and off-centre in a narrow plot.
+        self._captions = {}
+        self.caption = QLabel('')
+        self.caption.setWordWrap(True)
+        self.caption.setStyleSheet('padding:2px 4px;')
+        self.views.currentChanged.connect(self._show_caption)
+        self.logChk = QCheckBox('log R/R_F axis')
+        self.logChk.setChecked(True)
+        self.logChk.setToolTip('log or linear R/R_F on the Reflectivity tab')
+        self.logChk.toggled.connect(lambda on: self.rPlot.setLogMode(False, bool(on)) if pg else None)
+        vw = QWidget(); vv = QVBoxLayout(vw); vv.setContentsMargins(0, 0, 0, 0)
+        hb = QHBoxLayout(); hb.addStretch(1); hb.addWidget(self.logChk)
+        vv.addLayout(hb)
+        vv.addWidget(self.views, 1)
+        vv.addWidget(self.caption)
+        top.addWidget(vw)
         right = QWidget(); rv = QVBoxLayout(right)
         self.showAll = QCheckBox('show every endpoint (saddles, uncertified, outside window)')
         self.showAll.stateChanged.connect(self._fill_table)
@@ -562,6 +578,18 @@ class EDPEnumerator(QDialog):
         self._clock.start()
         self._thread.start()
 
+    def _title(self, pw, text):
+        """Describe a plot in the caption under the tabs (shown while its tab is current)."""
+        self._captions[id(pw)] = text or ''
+        if self.views.currentWidget() is pw:
+            self.caption.setText(text or '')
+
+    def caption_of(self, pw):
+        return self._captions.get(id(pw), '')
+
+    def _show_caption(self, *_):
+        self.caption.setText(self._captions.get(id(self.views.currentWidget()), ''))
+
     def _set_busy(self, busy):
         if not busy:
             self._clock.stop()
@@ -599,7 +627,7 @@ class EDPEnumerator(QDialog):
         if pg:
             for w in (self.edpPlot, self.rPlot, self.patPlot):
                 w.clear()
-                w.setTitle('')
+                self._title(w, '')
 
     def _on_snapshot(self, d):
         """Live results from the running scan; the final result replaces them."""
@@ -614,9 +642,9 @@ class EDPEnumerator(QDialog):
             self.patPlot.clear()
             z, G = np.asarray(d['z']), np.asarray(d['G'])
             k = z <= max(3 * d['span'], 60)
-            self.patPlot.plot(z[k], G[k], pen=pg.mkPen(40, 40, 160, width=1.5))
-            self.patPlot.addItem(pg.InfiniteLine(d['span'], angle=90, pen=pg.mkPen(200, 0, 0, style=Qt.DashLine)))
-            self.patPlot.setTitle('Patterson of R/R_F; dashed = span %.1f A (outermost peak)' % d['span'])
+            self.patPlot.plot(z[k], G[k], pen=pg.mkPen(110, 170, 255, width=1.5))
+            self.patPlot.addItem(pg.InfiniteLine(d['span'], angle=90, pen=pg.mkPen(255, 110, 90, style=Qt.DashLine)))
+            self._title(self.patPlot, 'Patterson of R/R_F; dashed = span %.1f A (outermost peak)' % d['span'])
         elif kind == 'minimum':
             L['n'] += 1
             L['n_cert'] += int(d['certified'])
@@ -639,7 +667,7 @@ class EDPEnumerator(QDialog):
         b = L['best']
         if b is not None:
             self.edpPlot.plot(b['z'], b['rho'], pen=pg.mkPen(220, 60, 20, width=2.5))
-            self.edpPlot.setTitle('RUNNING -- %d endpoints so far (%d certified); grey = latest, red = best so far '
+            self._title(self.edpPlot, 'RUNNING -- %d endpoints so far (%d certified); grey = latest, red = best so far '
                                   '(K=%d, chi2/N %.3f, %s)' % (L['n'], L['n_cert'], b['K'], b['chi2n'],
                                                                b['label'] if b['certified'] else 'not certified'))
 
@@ -650,16 +678,16 @@ class EDPEnumerator(QDialog):
             return
         self.rPlot.clear()
         self.rPlot.plot(d['q'], np.maximum(d['r'], 1e-12), pen=None, symbol='o', symbolSize=5,
-                        symbolBrush=pg.mkBrush(30, 30, 30))
+                        symbolBrush=pg.mkBrush(225, 225, 225), symbolPen=None)
         for sq in d.get('seams') or []:
             if d['q'].min() <= sq <= d['q'].max():
                 self.rPlot.addItem(pg.InfiniteLine(sq, angle=90, pen=pg.mkPen(150, 150, 150, style=Qt.DotLine)))
         b = L['best']
         if b is not None:
             self.rPlot.plot(b['qq'], np.maximum(b['model'], 1e-12), pen=pg.mkPen(220, 60, 20, width=2))
-            self.rPlot.setTitle('RUNNING -- best so far: chi2/N %.4f (K=%d, sigma %.2f)' % (b['chi2n'], b['K'], b['sigma']))
+            self._title(self.rPlot, 'RUNNING -- best so far: chi2/N %.4f (K=%d, sigma %.2f)' % (b['chi2n'], b['K'], b['sigma']))
         else:
-            self.rPlot.setTitle('RUNNING -- data (R/R_F, fitted window)')
+            self._title(self.rPlot, 'RUNNING -- data (R/R_F, fitted window)')
 
     def _on_failed(self, msg, what):
         self._set_busy(False)
@@ -841,14 +869,14 @@ class EDPEnumerator(QDialog):
         self.edpPlot.plot(z, prof[sel], pen=pg.mkPen(220, 60, 20, width=2.5))
         lab = 'effective profiles (not structures)' if res.settings.lateral != 'coherent' else \
             'laterally averaged EDPs consistent with the data'
-        self.edpPlot.setTitle('%s -- %d distinct; grey band = envelope, red = selected +/- 1 sigma'
+        self._title(self.edpPlot, '%s -- %d distinct; grey band = envelope, red = selected +/- 1 sigma'
                               % (lab, len(res.reps)))
 
     def _draw_reflectivity(self, sel):
         res = self.res
         self.rPlot.clear()
         self.rPlot.plot(res.q, np.maximum(res.r, 1e-12), pen=None, symbol='o', symbolSize=5,
-                        symbolBrush=pg.mkBrush(30, 30, 30))
+                        symbolBrush=pg.mkBrush(225, 225, 225), symbolPen=None)
         m = res.minima[sel]
         for sq in (res.settings.seams or []):
             if res.q.min() <= sq <= res.q.max():
@@ -856,7 +884,7 @@ class EDPEnumerator(QDialog):
         qq = np.linspace(res.q.min(), res.q.max(), 400)
         self.rPlot.plot(qq, np.maximum(ES_SCAN.model_of(res, m, qq), 1e-12), pen=pg.mkPen(220, 60, 20, width=2))
         cd = getattr(m, 'chi2_diag', float('nan'))
-        self.rPlot.setTitle('chi2/N %.4f%s (K=%d, sigma %.2f, qoff %+.5f, yscale %.3f)'
+        self._title(self.rPlot, 'chi2/N %.4f%s (K=%d, sigma %.2f, qoff %+.5f, yscale %.3f)'
                             % (m.chi2 / len(res.q),
                                (' [%.3f on the error column]' % (cd / len(res.q))) if np.isfinite(cd) else '',
                                m.K, m.sigma, m.qoff, m.yscale))
@@ -866,9 +894,9 @@ class EDPEnumerator(QDialog):
         self.patPlot.clear()
         z, G = np.asarray(res.patterson_z), np.asarray(res.patterson_G)
         k = z <= max(3 * res.span, 60)
-        self.patPlot.plot(z[k], G[k], pen=pg.mkPen(40, 40, 160, width=1.5))
-        self.patPlot.addItem(pg.InfiniteLine(res.span, angle=90, pen=pg.mkPen(200, 0, 0, style=Qt.DashLine)))
-        self.patPlot.setTitle('Patterson of R/R_F; dashed = span %.1f A (outermost peak)' % res.span)
+        self.patPlot.plot(z[k], G[k], pen=pg.mkPen(110, 170, 255, width=1.5))
+        self.patPlot.addItem(pg.InfiniteLine(res.span, angle=90, pen=pg.mkPen(255, 110, 90, style=Qt.DashLine)))
+        self._title(self.patPlot, 'Patterson of R/R_F; dashed = span %.1f A (outermost peak)' % res.span)
 
     def _write_report(self):
         res = self.res
