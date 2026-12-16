@@ -49,11 +49,12 @@ try:
     from edpscan import data as ES_DATA
     from edpscan import edpfit as ES_FIT
     from edpscan import family as ES_FAM
+    from edpscan import grid as ES_GRID
     from edpscan import results as ES_RES
     from edpscan import scan as ES_SCAN
     from edpscan import seams as ES_SEAMS
 except Exception as _ex:                         # noqa: BLE001
-    ES_AD = ES_DATA = ES_FIT = ES_FAM = ES_RES = ES_SCAN = ES_SEAMS = None
+    ES_AD = ES_DATA = ES_FIT = ES_FAM = ES_GRID = ES_RES = ES_SCAN = ES_SEAMS = None
     _ENGINE_ERR = '%s: %s' % (type(_ex).__name__, _ex)
 
 try:
@@ -105,6 +106,8 @@ class EDPEnumerator(QDialog):
         self._revert = None
         self._seam_text = {}                     # dataset path -> its seams field (detected or typed)
         self._seam_path = None                   # the dataset the seams field currently belongs to
+        self._res_path = None                    # the dataset self.res was computed for
+        self._preview_shown = False              # the views hold the pre-run preview, not self.res
         self._live = None
         self._t_start = None
         self._t_last = None
@@ -192,6 +195,77 @@ class EDPEnumerator(QDialog):
             self.eSpin.setValue(p.E)
             self.lateralCombo.setCurrentIndex([k for k, _ in LATERAL].index(p.lateral))
         self._refresh_fit_tab()
+        if self.res is not None and self._res_path == p.path:
+            if self._preview_shown:              # back on the dataset of the result: show it again
+                self._show_result()
+                self._selected_changed()
+        else:
+            self._draw_preview()
+
+    def _arrays(self, st):
+        """q, R/R_F, err of the selected dataset; when the tool did the Fresnel division itself,
+        it is redone with the bulks/energy in ``st`` (what the scan will fit)."""
+        p = self.prep
+        q, r, e = p.q.copy(), p.r.copy(), p.e.copy()
+        if (st.rho_top, st.rho_bottom, st.E) != (p.rho_top, p.rho_bottom, p.E) and p.normalised_here:
+            from edpscan import parratt as PP
+            rf_old = PP.fresnel(q, p.rho_top, p.rho_bottom, PP.lam_from_E(p.E))
+            rf_new = PP.fresnel(q, st.rho_top, st.rho_bottom, PP.lam_from_E(st.E))
+            r, e = r * rf_old / rf_new, e * rf_old / rf_new
+        return q, r, e
+
+    def _draw_preview(self, *_):
+        """Before a run: the R/R_F the scan will fit (window, seams) and its Patterson with the
+        span, which sets the starting grid size. Not drawn while a run is going, nor over the
+        result of the selected dataset."""
+        if not pg or ES_SCAN is None or self.prep is None or not self.body.isVisibleTo(self) \
+                or (self._thread is not None and self._thread.isRunning()) \
+                or (self.res is not None and self._res_path == self.prep.path):
+            return
+        self.rPlot.clear()
+        self.patPlot.clear()
+        self.edpPlot.clear()
+        self.edpPlot.setTitle('')
+        self._preview_shown = True
+        try:
+            st = self._settings()
+            q, r, e = self._arrays(st)
+            idx, qmin, qmax = ES_SCAN._window_index(q, r, e, st)
+            if len(idx) < 10:
+                raise ValueError('fewer than 10 points in the q window (%.4g..%.4g)' % (qmin, qmax))
+            qw, rw, ew = q[idx], r[idx], e[idx]
+            pat = ES_GRID.patterson_span(qw, rw, ew)
+        except Exception as ex:                  # noqa: BLE001
+            self.rPlot.setTitle('PREVIEW unavailable: %s' % ex)
+            self.patPlot.setTitle('')
+            return
+        out = np.ones(len(q), bool)
+        out[idx] = False
+        good = out & (r > 0)
+        if good.any():
+            self.rPlot.plot(q[good], r[good], pen=None, symbol='o', symbolSize=4,
+                            symbolBrush=pg.mkBrush(170, 170, 170), symbolPen=None)
+        self.rPlot.plot(qw, np.maximum(rw, 1e-12), pen=None, symbol='o', symbolSize=5,
+                        symbolBrush=pg.mkBrush(30, 30, 30))
+        seams = self._seams() or []
+        for sq in seams:
+            if qw.min() <= sq <= qw.max():
+                self.rPlot.addItem(pg.InfiniteLine(sq, angle=90, pen=pg.mkPen(150, 150, 150, style=Qt.DotLine)))
+        self.rPlot.setTitle('PREVIEW -- R/R_F, the %d points the scan fits (q %.4f..%.4f)%s%s'
+                            % (len(idx), qw.min(), qw.max(),
+                               '; grey = outside the window' if good.any() else '',
+                               '; dotted = %d modelled seam(s)' % len(seams) if seams else ''))
+        z, G = np.asarray(pat['z']), np.asarray(pat['G'])
+        span = float(pat['span'])
+        dz = np.pi / (st.oversample * qmax)
+        k_floor = max(2, int(np.ceil(span / dz)))
+        k = z <= max(3 * span, 60)
+        self.patPlot.plot(z[k], G[k], pen=pg.mkPen(40, 40, 160, width=1.5))
+        self.patPlot.addItem(pg.InfiniteLine(span, angle=90, pen=pg.mkPen(200, 0, 0, style=Qt.DashLine)))
+        self.patPlot.setTitle('PREVIEW -- Patterson of R/R_F; dashed = span %.1f A (outermost peak): the model '
+                              'order starts at K = %d cells of %.2f A%s' % (span, k_floor, dz,
+                                                                            ' (outer peak faint: uncertain)'
+                                                                            if pat['faint_outer'] else ''))
 
     def _auto_rho_hi(self, *_):
         if not self._rhohi_user and ES_SCAN is not None:
@@ -293,6 +367,11 @@ class EDPEnumerator(QDialog):
         self.rhoHi.editingFinished.connect(lambda: setattr(self, '_rhohi_user', True))
         self.rtSpin.valueChanged.connect(self._auto_rho_hi)
         self.rbSpin.valueChanged.connect(self._auto_rho_hi)
+        # the pre-run preview follows everything that changes the fitted data or the K floor
+        for sp in (self.rtSpin, self.rbSpin, self.eSpin, self.qminSpin, self.osSpin):
+            sp.valueChanged.connect(self._draw_preview)
+        self.seamEdit.editingFinished.connect(self._draw_preview)
+        self.seamChk.toggled.connect(self._draw_preview)
         f.addRow('rho window', self._pair(self.rhoLo, self.rhoHi))
         self.acceptSpin = self._dspin(0, 1000, 10.0, 1, 1.0)
         self.acceptSpin.setToolTip('accept certified minima with AIC = chi2 + 2(K+3) <= best + T*max(1, chi2/nu). '
@@ -348,6 +427,7 @@ class EDPEnumerator(QDialog):
         self.seamEdit.setText(', '.join('%.5g' % x for x in found))
         self.status.setText('%d seam(s) detected from the error column -- check them on the reflectivity plot'
                             % len(found))
+        self._draw_preview()
 
     def _seams(self):
         """The seams to model, or None (sidecar in use, unticked, or none listed)."""
@@ -613,6 +693,7 @@ class EDPEnumerator(QDialog):
             if C is not None:
                 C = C * f[:, None] * f[None, :]
         name = os.path.basename(p.path)
+        self._run_path = p.path
         self.fits = []
         self._reset_live()
         self._start_thread(lambda prog, canc, snap: ES_SCAN.run_scan(q, r, e, st, dataset=name, progress=prog, C=C,
@@ -623,6 +704,7 @@ class EDPEnumerator(QDialog):
         self._set_busy(False)
         self._live = None
         self.res = res
+        self._res_path = getattr(self, '_run_path', None)
         self.prog.setValue(1000)
         s = res.summary()
         self.status.setText('%d certified minima accepted, %d distinct (tol %.3g)  -- %.0f s'
@@ -720,6 +802,7 @@ class EDPEnumerator(QDialog):
         return p
 
     def _show_result(self):
+        self._preview_shown = False
         self._fill_table()
         self._draw_patterson()
         self._write_report()
@@ -1306,6 +1389,7 @@ class EDPEnumerator(QDialog):
         except Exception:                        # noqa: BLE001
             QMessageBox.warning(self, 'Could not load', traceback.format_exc()[-1500:], QMessageBox.Ok)
             return
+        self._res_path = self.prep.path if self.prep is not None else None
         self.fits = []
         self._show_result()
 

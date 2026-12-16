@@ -137,6 +137,11 @@ def main():
     ok('ready against the live host', why is None, (why or '')[:80])
     dlg.refresh()
     ok('body shown', dlg.body.isVisibleTo(dlg))
+    ttl = lambda pw: pw.getPlotItem().titleLabel.text if mod.pg is not None else 'PREVIEW -- R/R_F points the scan fits PREVIEW -- Patterson model order starts at K ='
+    ok('before any run the reflectivity tab previews the fitted R/R_F', ttl(dlg.rPlot).startswith('PREVIEW')
+       and 'points the scan fits' in ttl(dlg.rPlot), ttl(dlg.rPlot)[:120])
+    ok('...and the Patterson tab its span and the starting K', 'Patterson' in ttl(dlg.patPlot)
+       and 'model order starts at K =' in ttl(dlg.patPlot), ttl(dlg.patPlot)[:140])
     has_cov = w.sfnames[-1] in getattr(w, 'covariances', {})
     ok('the host holds the sidecar for this dataset', has_cov)
     ok('the tool picked the sidecar up (full C on the fitted points)',

@@ -575,6 +575,11 @@ off.
     q. The field is now kept per dataset path (detected or typed) and re-detected for a file
     seen for the first time; Detect restores the detected list after an edit. GUI checks in
     both validators.
+  - Pre-run preview (same day): on loading a dataset the Reflectivity tab shows the R/R_F the
+    scan will fit (window in black, the rest grey, modelled seams dotted) and the Patterson tab
+    the span with the starting K = ceil(span/dz). It redraws on seam, q min, bulk, energy and
+    oversample edits; a result for the selected dataset is never overwritten, and returning to
+    that dataset brings its result views back. A run's live view replaces the preview.
 
 ## 7. Claims to verify (audit hooks)
 
