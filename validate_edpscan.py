@@ -320,6 +320,30 @@ def part_H():
     check('railed -> MIN-BOUND',
           CE.certify(Toy(lambda u: (u[0] - 3) ** 2 + u[1] ** 2, [-2, -2], [2, 2]), np.array([2.0, 0.0]))['label']
           == 'MIN-BOUND')
+    # railed + stiff coupling (2026-12-15): c (u0 + u1 - 3)^2 + u1^2 on [-2, 2]^2 has its minimum on
+    # the bound u0 = 2 (u1 = c/(c+1), outward slope), so the free gradient there is zero. The old
+    # certificate evaluated the gradient at a copy with u0 shifted inward and reported a fake
+    # decrement ~6e-3 (> tol): railed minima on stiff real-data objectives were never certified
+    # (f7 / hTIM4 exact partners).
+    cst = 1e6
+    stiff = lambda a: (lambda u: cst * (u[0] + u[1] - a) ** 2 + u[1] ** 2)
+    cr = CE.certify(Toy(stiff(3.0), [-2, -2], [2, 2]), np.array([2.0, cst / (cst + 1.0)]))
+    check('railed stiff minimum: decrement at the true point, converged',
+          cr['label'] == 'MIN-BOUND' and cr['converged'] and abs(cr['decrement']) < 1e-6 and cr['kkt'] == 0.0,
+          '%s dec %.3g kkt %.3g' % (cr['label'], cr['decrement'], cr['kkt']))
+    # KKT: the same valley with a = 1 has its minimum INSIDE (u0 = 1); at (2, -c/(c+1)) the free
+    # gradient is zero too, but chi2 falls inward along the stiff coupled valley. A per-coordinate
+    # slope test sees only 0.5 s^2 / H_00 ~ 1e-6; the active-set decrement sees the true drop ~1.
+    ck = CE.certify(Toy(stiff(1.0), [-2, -2], [2, 2]), np.array([2.0, -cst / (cst + 1.0)]))
+    check('railed point with descent along a coupled valley is not converged (KKT)',
+          not ck['converged'] and ck['kkt'] > 0.5 and ck['kkt_active'] == 1,
+          'dec %.3g kkt %.3g' % (ck['decrement'], ck['kkt']))
+    ck2 = CE.certify(Toy(lambda u: (u[0] - 1.0) ** 2 + u[1] ** 2, [-2, -2], [2, 2]), np.array([2.0 - 1e-5, 0.0]))
+    check('railed point with an inward descent slope is not converged (KKT)', not ck2['converged'] and ck2['kkt'] > 0.1,
+          'dec %.3g kkt %.3g' % (ck2['decrement'], ck2['kkt']))
+    ok_ = CE.certify(Toy(lambda u: (u[0] - 3.0) ** 2 + u[1] ** 2, [-2, -2], [2, 2]), np.array([2.0, 0.0]))
+    check('railed point with an outward slope passes KKT', ok_['converged'] and ok_['kkt'] == 0.0,
+          'dec %.3g kkt %.3g' % (ok_['decrement'], ok_['kkt']))
     # saddle descent on a real grid objective is exercised in part B; check the helper here
 
     class LSObj(Toy):

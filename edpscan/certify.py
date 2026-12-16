@@ -124,8 +124,37 @@ def fd_hessian(f, u, h):
     return H
 
 
+def fd_hessian_railed(f, u, uc, h, railed):
+    """``fd_hessian`` with the free-free block (and every free diagonal) evaluated at the TRUE
+    point ``u``; only rows/columns of railed coordinates use the inward-shifted point ``uc``
+    (their stencils would leave the box at ``u``). With nothing railed this is fd_hessian(f, u, h)."""
+    n = len(u)
+    H = np.zeros((n, n))
+    f0 = {False: f(u)}
+    if railed.any():
+        f0[True] = f(uc)
+    for i in range(n):
+        base = uc if railed[i] else u
+        ei = np.zeros(n); ei[i] = h[i]
+        H[i, i] = (f(base + ei) - 2.0 * f0[bool(railed[i])] + f(base - ei)) / h[i] ** 2
+        for j in range(i + 1, n):
+            b = uc if (railed[i] or railed[j]) else u
+            ej = np.zeros(n); ej[j] = h[j]
+            H[i, j] = H[j, i] = (f(b + ei + ej) - f(b + ei - ej) - f(b - ei + ej) + f(b - ei - ej)) \
+                / (4.0 * h[i] * h[j])
+    return H
+
+
 def certify(obj, u, rel=REL_STEP):
-    """Full-Hessian certificate at ``u``. Returns a dict (see keys below)."""
+    """Full-Hessian certificate at ``u``. Returns a dict (see keys below).
+
+    The gradient, the decrement and the free-free Hessian block are taken at ``u`` itself.
+    Until 2026-12-15 they were taken at a copy with every railed coordinate shifted 2 stencil
+    steps inward; with unit-cube curvatures ~1e7 that shift alone put a gradient of ~1e2 into
+    the free coordinates and a fake decrement of 2e-3..7e-3 into every endpoint with a cell on
+    the density window (f7/hTIM4 exact partners: true decrement ~1e-7, measured by taking the
+    Newton step). Those endpoints were never certified, so dense-film accepted sets and exact
+    families were undercounted."""
     from fastscan.modes import classify
     u = np.asarray(u, float)
     n = len(u)
@@ -134,16 +163,20 @@ def certify(obj, u, rel=REL_STEP):
     h2 = 0.5 * h1
     room = np.minimum(u - obj.lo, obj.hi - u)
     railed = room < 4.0 * h1
-    # keep every stencil inside the box: a railed coordinate is shifted inward
-    uc = np.clip(u, obj.lo + 2.0 * h1, obj.hi - 2.0 * h1)
+    # stencils along a railed coordinate must stay inside the box: only those use a copy of the
+    # point shifted inward; everything a free coordinate needs is evaluated at u (free
+    # coordinates have room >= 4 h1, so their own stencils stay inside)
+    uc = np.where(railed, np.clip(u, obj.lo + 2.0 * h1, obj.hi - 2.0 * h1), u)
     S = np.diag(span)
-    H2 = S @ fd_hessian(obj.chi2, uc, h2) @ S
+    H2 = S @ fd_hessian_railed(obj.chi2, u, uc, h2, railed) @ S
     # step-size agreement on the diagonal only (2n extra evaluations instead of 2n^2)
-    f0 = obj.chi2(uc)
+    f0 = obj.chi2(u)
+    f0c = obj.chi2(uc) if railed.any() else f0
     d1 = np.empty(n)
     for i in range(n):
+        base, fb = (uc, f0c) if railed[i] else (u, f0)
         ei = np.zeros(n); ei[i] = h1[i]
-        d1[i] = (obj.chi2(uc + ei) - 2.0 * f0 + obj.chi2(uc - ei)) / h1[i] ** 2 * span[i] ** 2
+        d1[i] = (obj.chi2(base + ei) - 2.0 * fb + obj.chi2(base - ei)) / h1[i] ** 2 * span[i] ** 2
     agree = float(np.max(np.abs(d1 - np.diag(H2))) / max(np.max(np.abs(np.diag(H2))), 1e-300))
     free = ~railed
     if free.any():
@@ -160,13 +193,43 @@ def certify(obj, u, rel=REL_STEP):
         if railed[i]:
             continue
         ei = np.zeros(n); ei[i] = h2[i]
-        gvec[i] = (obj.chi2(uc + ei) - obj.chi2(uc - ei)) / (2.0 * h2[i]) * span[i]
+        gvec[i] = (obj.chi2(u + ei) - obj.chi2(u - ei)) / (2.0 * h2[i]) * span[i]
+    # Decrement with KKT on the railed coordinates. A bound is active only if chi2 does not fall
+    # inward; a railed coordinate with an inward descent slope (curvature-corrected one-sided
+    # difference from u) joins the free set. The Newton decrement is then taken over that active
+    # set with the full Hessian -- a per-coordinate test misses descent along a stiff coupled
+    # valley -- and a railed coordinate whose Newton step points outward is dropped again.
+    sgn = np.where(u - obj.lo <= obj.hi - u, 1.0, -1.0)        # inward direction
+    for i in np.where(railed)[0]:
+        ei = np.zeros(n); ei[i] = sgn[i] * h2[i]
+        hu = h2[i] / span[i]
+        gvec[i] = sgn[i] * (obj.chi2(u + ei) - f0 - 0.5 * H2[i, i] * hu * hu) / hu
+    act = free | (railed & (sgn * gvec < 0))
     dec = np.nan
-    if free.any():
+    dec_free = np.nan
+    for _ in range(n + 1):
+        if not act.any():
+            dec = 0.0
+            break
         try:
-            dec = float(0.5 * gvec[free] @ np.linalg.solve(H2[np.ix_(free, free)], gvec[free]))
+            p = np.linalg.solve(H2[np.ix_(act, act)], gvec[act])
         except np.linalg.LinAlgError:
             dec = np.inf
+            break
+        dec = float(0.5 * gvec[act] @ p)
+        step = np.zeros(n); step[act] = -p
+        out = act & railed & (sgn * step < 0)
+        if not out.any():
+            break
+        act &= ~out
+    if free.any():
+        try:
+            dec_free = float(0.5 * gvec[free] @ np.linalg.solve(H2[np.ix_(free, free)], gvec[free]))
+        except np.linalg.LinAlgError:
+            dec_free = np.inf
+    kkt = float(max(dec - dec_free, 0.0)) if np.isfinite(dec) and np.isfinite(dec_free) else \
+        (float(dec) if not free.any() else 0.0)
+    kkt_active = int((act & railed).sum())
     # The tolerance is in units of the misfit scale max(1, chi2/nu): a chi2 drop of 1e-3 means
     # nothing when chi2/nu is 100 (FD gradients carry noise in proportion to chi2 itself), and
     # the absolute 1e-3 left every K >= 10 polish on the Si/DOPC bilayer (chi2/N ~100)
@@ -176,7 +239,7 @@ def certify(obj, u, rel=REL_STEP):
     converged = bool(np.isfinite(dec) and abs(dec) <= dec_tol)
     return dict(label=label, eigmin=eigmin, cond=cond, null=null, H=H2, agree=agree,
                 gnorm=float(np.linalg.norm(gvec)), decrement=dec, converged=converged,
-                railed=railed, dec_tol=dec_tol)
+                railed=railed, dec_tol=dec_tol, kkt=kkt, kkt_active=kkt_active)
 
 
 def polish_and_certify(obj, u0, max_saddle_steps=3, step=0.02):
