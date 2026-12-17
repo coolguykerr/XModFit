@@ -76,7 +76,7 @@ RT, RB = 0.0, 0.334
 def _parts():
     if '--part' in sys.argv:
         return set(sys.argv[sys.argv.index('--part') + 1].upper())
-    return set('ABCDEFGHIJKLMNOPQ')
+    return set('ABCDEFGHIJKLMNOPQR')
 
 
 def part_A():
@@ -923,6 +923,74 @@ def part_Q():
           and np.allclose(ca, c0, rtol=1e-9, atol=1e-9), 'lambda %s' % cir.get('lam'))
 
 
+def part_R():
+    print('Part R: exact-family parents -- auto, skipping known partners, on a saved result')
+    import tempfile
+    from edpscan import results as RS, scan as SC
+    path = os.path.join(ROOT, 'edpscan', 'testdata', 'new_rrf.txt')
+    if not os.path.isfile(path):
+        print('    fixture missing, part R skipped')
+        return
+    d = np.loadtxt(path)
+    base = dict(rho_top=RT, rho_bottom=RB, K_min=8, K_max=8, audit_n=0, max_polish=40)
+    r_nf = SC.run_scan(d[:, 0], d[:, 1], d[:, 2], RS.Settings(exact_family=False, **base))
+    n_nf = len(r_nf.minima)
+    t0 = time.time()
+    rs = SC.add_exact_families(r_nf, parents=0)
+    dt = time.time() - t0
+    fp = rs.audit.get('family_parents') or {}
+    par = [f_['parent'] for f_ in rs.audit['families']]
+    check('saved result: the input is not modified; partners added without searching again',
+          len(r_nf.minima) == n_nf and not r_nf.audit.get('families') and len(rs.minima) >= n_nf
+          and fp.get('on_saved_result'), '%d -> %d endpoints, %.0f s' % (n_nf, len(rs.minima), dt))
+    check('auto: every distinct accepted EDP is a candidate; each is enumerated or skipped',
+          fp.get('mode') == 'auto' and fp.get('candidates') == len(r_nf.reps)
+          and fp.get('parents') + len(fp.get('skipped') or []) == fp.get('candidates'),
+          '%s candidates, %s parents, %d skipped' % (fp.get('candidates'), fp.get('parents'), len(fp.get('skipped') or [])))
+    check('every candidate ends in a family; parents are their own family, skipped ones belong to another',
+          all(rs.minima[i].family >= 0 for i in r_nf.reps) and all(rs.minima[i].family == i for i in par)
+          and all(rs.minima[i].family != i for i in fp.get('skipped') or []))
+    win = rs.chi2_window()
+    acc = set(rs.accepted)
+    out = [i for i, m_ in enumerate(rs.minima) if m_.certified and RS.ScanResult.aic(m_) <= win and i not in acc]
+    check('acceptance recomputed with the new partners (none left out of the window)',
+          not out and all(RS.ScanResult.aic(rs.minima[i]) <= win for i in rs.accepted),
+          '%d accepted, %d distinct' % (len(rs.accepted), len(rs.reps)))
+    fn = os.path.join(tempfile.mkdtemp(), 'r.edpscan')
+    RS.save(rs, fn)
+    rl = RS.load(fn)
+    rr = SC.add_exact_families(rl, parents=0)
+    fp2 = rr.audit.get('family_parents') or {}
+    check('saved, loaded and run again: every candidate already known, nothing enumerated or added',
+          fp2.get('parents') == 0 and len(rr.minima) == len(rs.minima), str({k: fp2.get(k) for k in ('candidates', 'parents')}))
+    r2 = SC.add_exact_families(r_nf, parents=2)
+    fp3 = r2.audit.get('family_parents') or {}
+    p3 = [f_['parent'] for f_ in r2.audit['families']]
+    check('fixed N: at most N parents, none a known partner of an earlier one',
+          fp3.get('mode') == 'fixed' and len(p3) <= 2 and all(r2.minima[i].family == i for i in p3), str(p3))
+    # the skip by profile: a cluster mate of the second candidate is marked as a partner of the first
+    # (as a match from the first parent's flips would mark it); the second must then be skipped and
+    # take that family, without being enumerated
+    import copy
+    rk = copy.deepcopy(r_nf)
+    c1, c2 = rk.reps[0], rk.reps[1]
+    mates = [i for i in rk.accepted if rk.minima[i].cluster == rk.minima[c2].cluster and i != c2]
+    if mates:
+        rk.minima[mates[0]].family, rk.minima[mates[0]].pattern = c1, 'x'
+        rk2 = SC.add_exact_families(rk, parents=0)
+        f2 = rk2.audit.get('family_parents') or {}
+        check('a candidate whose profile matches a known partner is skipped and joins that family',
+              c2 in (f2.get('skipped') or []) and rk2.minima[c2].family == c1 and rk2.minima[c2].pattern == 'x'
+              and c2 not in [f_['parent'] for f_ in rk2.audit['families']], str(f2.get('skipped')))
+    else:
+        print('    no cluster mate of the second distinct EDP: the profile-skip check is skipped')
+    ra = SC.run_scan(d[:, 0], d[:, 1], d[:, 2], RS.Settings(exact_family=True, family_parents=0, **base))
+    pa = [f_['parent'] for f_ in ra.audit['families']]
+    check('auto inside the scan = the same stage on the saved result (parents, endpoints, accepted, distinct)',
+          pa == par and len(ra.minima) == len(rs.minima) and len(ra.accepted) == len(rs.accepted)
+          and len(ra.reps) == len(rs.reps), 'scan %s / saved %s' % (pa, par))
+
+
 if __name__ == '__main__':
     parts = _parts()
     res = None
@@ -943,4 +1011,5 @@ if __name__ == '__main__':
     if 'O' in parts: part_O(res)
     if 'P' in parts: part_P()
     if 'Q' in parts: part_Q()
+    if 'R' in parts: part_R()
     sys.exit(finish())

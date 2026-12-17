@@ -52,7 +52,8 @@ class Settings:
     n_kin_basins: int = 3                # model-order seeds: kinematic basins per K ...
     n_kin_starts: int = 4                # ... and family members per basin (best unpolished)
     exact_family: bool = True            # exact zero-flip families of the best distinct parents
-    family_parents: int = 3
+    family_parents: int = 3              # parents enumerated, partners of earlier ones skipped; 0 = auto (every
+                                         # distinct accepted EDP is a candidate)
     family_max_units: int = 10           # flip units per parent (2^units patterns)
 
     def to_dict(self):

@@ -55,6 +55,233 @@ def _window(q, r, e, st):
     return np.asarray(q, float)[idx], np.asarray(r, float)[idx], np.asarray(e, float)[idx], qmin, qmax
 
 
+# ------------------------------------------------------------------ shared stages ---
+# The exact-family stage and acceptance run inside run_scan and again, on a saved result, in
+# add_exact_families; both build their objectives and identity tests here.
+
+ACCEPT_WARNINGS = ('no endpoint certified', 'COMPLETENESS:', 'the best minimum has cells on the density window',
+                   'on the error column alone')
+
+
+def _machinery(q, r, e, st, dz, lam, mode, chk, on_min=None):
+    """``objective(K, curvature=None)`` (cached; None = the lambda inside the POLISHED objective:
+    lam['c'] in 'fit' mode, 0 in 'rank' mode) and ``polish_u`` (polish + certify one start into
+    a Minimum, its penalty taken from the SCORING objective at lam['c']). ``lam`` is a dict so a
+    lambda chosen later (auto) reaches both."""
+    if mode not in ('fit', 'rank'):
+        raise ValueError('curvature_mode must be "fit" or "rank", not %r' % mode)
+    objs = {}
+    ys_b = (st.ys_lo, st.ys_hi)
+
+    def objective(K, curvature=None):
+        c = (lam['c'] if mode == 'fit' else 0.0) if curvature is None else float(curvature)
+        key = (K, c)
+        if key not in objs:
+            grid = GR.Grid(K, dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E)
+            lo, hi = CE.bounds_for(grid, st)
+            objs[key] = CE.Objective(q, r, e, grid, lo, hi, bandlimit=st.bandlimit, ys_bounds=ys_b,
+                                     checkpoint=chk, curvature=c)
+        return objs[key]
+
+    def polish_u(K, u0, origin, basin=-1, extra_flags=()):
+        obj = objective(K)
+        u0 = np.clip(np.asarray(u0, float), obj.lo + 1e-9, obj.hi - 1e-9)
+        u, chi2, cert, note = CE.polish_and_certify(obj, u0)
+        g1, s1, q1 = obj.unpack(u)
+        cd = obj.chi2_data(u)
+        obs = objective(K, lam['c'])             # the scoring objective ('rank': not the polished one)
+        pen = chi2 - cd if obs is obj else obs.chi2(u) - cd
+        mm = Minimum(K=K, dz=dz, g=g1, sigma=s1, qoff=q1, yscale=obj.yscale(u), chi2=cd, penalty=pen,
+                     label=cert['label'], eigmin=cert['eigmin'], cond=cert['cond'],
+                     decrement=cert['decrement'], agree=cert['agree'], converged=cert['converged'],
+                     origin=origin, basin=basin, note=note, H=cert['H'], roughness=obj.roughness(u))
+        mm.flags = _flags(mm, st, obj.grid.contrast) + list(extra_flags)
+        if on_min is not None:
+            on_min(mm)
+        return mm
+
+    return objective, polish_u
+
+
+def _identity(minima, kin, dz, st):
+    """``prof(m)``: the profile on a common z grid for translation-aligned identity tests, and
+    the largest alignment shift."""
+    Kmax = max([m.K for m in minima] + [s['K'] for s in kin])
+    h = dz / SAMPLES_PER_CELL
+    # the padding must exceed the largest alignment shift, or a shifted film slides out of
+    # the compared overlap and two different profiles can look identical
+    zpad = max(5.0 * st.sig_hi, (Kmax + 2) * dz)
+    nz = int(np.ceil((Kmax * dz + 2 * zpad) / h)) + 1
+    zid = -zpad + np.arange(nz) * h
+    max_shift = SAMPLES_PER_CELL * (Kmax + 1)
+
+    def prof(m):
+        return GR.Grid(m.K, m.dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E).profile(m.g, m.sigma, z=zid)
+
+    return prof, max_shift
+
+
+def _exact_families(minima, cand, n_max, q, r, e_fam, st, objective, polish_u, prof, max_shift, tick,
+                    frac0, frac1, cancel=None):
+    """Exact (dynamical) zero-flip families, parents taken from ``cand`` in order.
+
+    A candidate is SKIPPED when it is already known to belong to a family: tagged as a partner
+    (``family >= 0``), or its profile matches any partner found so far (a member of a cluster
+    whose matched partner was a different cluster member). Zero-flip families are closed, so a
+    partner's own flips give back the same family. ``n_max`` caps the parents processed (None =
+    every candidate not skipped). Returns (per-parent stats, warnings, skipped candidates)."""
+    from . import exact as EX
+    sig_b = (st.sig_lo, st.sig_hi)
+    tol = st.dedup_tol
+    al = lambda a, b: FA.aligned_deviation(a, b, max_shift, SAMPLES_PER_CELL) <= tol
+    all_prof = [prof(m) for m in minima]
+    # profiles known to be in a family: (profile, family, pattern); tagged minima of an earlier
+    # pass (a saved result) count too
+    known = [(all_prof[i], m.family, m.pattern) for i, m in enumerate(minima) if m.family >= 0]
+    stats_all, warns, skipped, pprof = [], [], [], []
+    target = n_max if n_max else len(cand)
+    for n_c, pi in enumerate(cand):
+        n_done = len(stats_all)
+        if n_max and n_done >= n_max:
+            break
+        pm = minima[pi]
+        p = all_prof[pi]
+        if pm.family >= 0:
+            skipped.append(int(pi))
+            continue
+        hit = next((k for k in known if al(k[0], p)), None)
+        if hit is not None:
+            pm.family, pm.pattern = int(hit[1]), hit[2]
+            skipped.append(int(pi))
+            continue
+        if any(al(pp, p) for pp in pprof):      # the same profile as an earlier parent
+            skipped.append(int(pi))
+            continue
+        pprof.append(p)
+        pm.family = int(pi)
+        known.append((p, int(pi), pm.pattern))
+        grid = objective(pm.K).grid
+        pos = (n_done if n_max else n_c)
+
+        def fprog(a, b, pos=pos, n_p=n_done):
+            tick(frac0 + (frac1 - frac0) * (pos + a / max(b, 1)) / max(target, 1),
+                 'exact family %d (parent %d of %s): pattern %d/%d'
+                 % (n_p + 1, pos + 1, target if n_max else '%d candidates' % len(cand), a + 1, b))
+
+        fam = EX.family(grid, pm.g, pm.sigma, pm.qoff, q, r, e_fam, st.rho_lo, st.rho_hi, sig_b,
+                        max_units=st.family_max_units, progress=fprog, cancel=cancel)
+        mem = fam['members']
+        stats = dict(parent=int(pi), K=int(pm.K), units=len(fam['units']), lost=len(fam['lost']),
+                     used=len(fam['live']), patterns=int(fam['n_patterns']),
+                     inverted=int(sum(1 for m_ in mem if m_['ok'])),
+                     near=int(sum(1 for m_ in mem if m_['near'])),
+                     max_resid=float(max([m_['resid'] for m_ in mem] + [0.0])),
+                     physical=0, added=0, matched=0,
+                     zero_shift=float(max([abs(u['q_dyn'] - u['q_kin']) for u in fam['live']] + [0.0])))
+        for m_ in mem:
+            if not any(m_['pattern']) or not m_['near'] or not m_['phys']:
+                continue
+            stats['physical'] += 1
+            mm = polish_u(pm.K, np.r_[m_['cells'], m_['sigma'], pm.qoff], 'exact-flip', pm.basin)
+            mm.family = int(pi)
+            mm.pattern = ''.join(str(b_) for b_ in m_['pattern']) + ('' if m_['ok'] else '~')   # ~ = near
+            pp_ = prof(mm)
+            known.append((pp_, int(pi), mm.pattern))
+            match = next((j for j, pq in enumerate(all_prof) if al(pq, pp_)), None)
+            if match is not None:
+                stats['matched'] += 1
+                if minima[match].family < 0:
+                    minima[match].family = int(pi)
+                    minima[match].pattern = mm.pattern
+                continue
+            minima.append(mm)
+            all_prof.append(pp_)
+            stats['added'] += 1
+        stats_all.append(stats)
+        if fam['lost']:
+            warns.append('exact family of parent %d (K=%d): %d zero(s) could not be tracked; their flips '
+                         'were not enumerated' % (pi, pm.K, len(fam['lost'])))
+        if stats['near'] < stats['patterns']:
+            warns.append('exact family of parent %d (K=%d): %d of %d flip patterns are not representable on '
+                         'this grid (inversion residual > %.1f/pt)'
+                         % (pi, pm.K, stats['patterns'] - stats['near'], stats['patterns'], EX.INV_NEAR))
+    return stats_all, warns, skipped
+
+
+def _acceptance(minima, st, q, r, Cw, e_diag, prof, max_shift, audit, truncated=False):
+    """Certified endpoints inside the DATA-AIC window of the best fit, in the preferred (score)
+    order, clustered into distinct profiles. Returns (accepted, reps, nu, warnings); sets
+    ``cluster`` on the accepted minima and the audit's completeness summary."""
+    warns = []
+    cert = [m for m in minima if m.certified]
+    for m in minima:
+        m.cluster = -1
+    if not cert:
+        nrail = sum(1 for m in minima if any(f.startswith('interior rail') for f in m.flags))
+        warns.append('no endpoint certified as a converged minimum (%d endpoints, %d of them on the density '
+                     'window inside the film%s): widen the rho window, model scan seams, or change the q range'
+                     % (len(minima), nrail, '; the audit ran %d starts' % audit['n'] if audit.get('n') else ''))
+        return [], [], max(len(q) - 3, 1), warns
+    aic = ScanResult.aic
+    bm = min(cert, key=aic)
+    best = aic(bm)
+    nu = max(len(q) - (bm.K + 3), 1)
+    win = best + st.accept_T * max(1.0, bm.chi2 / nu)
+    accepted = [i for i, m in enumerate(minima) if m.certified and aic(m) <= win]
+    # in the preferred order (= data AIC with penalties off), so each identity cluster is
+    # represented by its most preferred member
+    accepted.sort(key=lambda i: (ScanResult.score(minima[i]), aic(minima[i])))
+    profs = [prof(minima[i]) for i in accepted]
+    rep_local, lab = FA.cluster_profiles(profs, st.dedup_tol, max_shift, SAMPLES_PER_CELL)
+    for k, i in enumerate(accepted):
+        minima[i].cluster = int(lab[k])
+    reps = [accepted[j] for j in rep_local]
+    # tolerance sweep (report which tolerance the count depends on)
+    sweep = {}
+    for t in (0.5 * st.dedup_tol, st.dedup_tol, 2.0 * st.dedup_tol, 4.0 * st.dedup_tol):
+        rr, _ = FA.cluster_profiles(profs, t, max_shift, SAMPLES_PER_CELL)
+        sweep['%.4g' % t] = len(rr)
+    audit_only = [i for i in accepted if 'audit-only' in minima[i].flags]
+    audit['audit_only'] = audit_only
+    if audit_only:
+        warns.append('COMPLETENESS: %d accepted minima were found only by the audit, not by '
+                     'the enumeration%s' % (len(audit_only),
+                                            ' -- most likely members the polish cap left unpolished: '
+                                            'raise "max members polished"' if truncated else ''))
+    audit['summary'] = dict(starts=audit.get('n', 0), audit_only_accepted=len(audit_only), dedup_sweep=sweep)
+    per_K = {}
+    for k, i in enumerate(accepted):
+        per_K.setdefault(int(minima[i].K), set()).add(int(lab[k]))
+    audit['summary']['distinct_per_K'] = {k: len(v) for k, v in sorted(per_K.items())}
+    if 'interior rail' in ' '.join(bm.flags):
+        warns.append('the best minimum has cells on the density window inside the film (%s): the cells are '
+                     'not a structure -- read the profile, and treat a fit that needs a railed cell as a '
+                     'sign of systematic error or too fine a grid' % ', '.join(bm.flags))
+    if Cw is not None:
+        # chi2 of the same models on the error column alone (P3): with a stitch covariance a
+        # GLS chi2/N near 1 can hide a large misfit, so both are reported
+        for i in accepted:
+            m = minima[i]
+            curve = GR.Grid(m.K, m.dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E).parratt_rrf(
+                q, m.g, m.sigma, m.qoff)
+            ys = GR.profiled_yscale(curve, r, e_diag)
+            m.chi2_diag = float(np.sum(((ys * curve - r) / e_diag) ** 2))
+        if np.isfinite(bm.chi2_diag) and bm.chi2_diag > 2.0 * bm.chi2 and bm.chi2_diag / len(q) > 2.0:
+            warns.append('on the error column alone the best fits at chi2/N %.2f (%.2f with the covariance): '
+                         'the covariance absorbs much of the misfit -- check the reflectivity plot'
+                         % (bm.chi2_diag / len(q), bm.chi2 / len(q)))
+    return accepted, reps, nu, warns
+
+
+def _family_candidates(minima, kept_K, auto, pre_reps=None):
+    """Parent candidates in the preferred order: the distinct accepted EDPs (auto) or every
+    certified minimum at the kept K."""
+    if auto:
+        return sorted(pre_reps, key=lambda i: (ScanResult.score(minima[i]), ScanResult.aic(minima[i])))
+    return sorted((i for i, m in enumerate(minima) if m.certified and m.K in kept_K),
+                  key=lambda i: ScanResult.score(minima[i]))
+
+
 def _flags(m, st, grid_contrast):
     f = []
     cells = st.rho_top + np.cumsum(m.g)[:-1]
@@ -236,43 +463,11 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
 
     # -- shared machinery -------------------------------------------------------------------------
     minima = []
-    objs = {}
     # the curvature lambda in force: with "auto" the model order runs without it and the strength
     # is chosen from the data after K* is known (below)
     lam = dict(c=0.0 if st.curvature_auto else float(st.curvature))
     mode = str(getattr(st, 'curvature_mode', 'fit') or 'fit')
-    if mode not in ('fit', 'rank'):
-        raise ValueError('curvature_mode must be "fit" or "rank", not %r' % mode)
-
-    def fit_c():
-        # the lambda inside the polished objective: 'rank' polishes on the data (and band-limit) alone
-        return lam['c'] if mode == 'fit' else 0.0
-
-    def objective(K, curvature=None):
-        c = fit_c() if curvature is None else float(curvature)
-        key = (K, c)
-        if key not in objs:
-            grid = GR.Grid(K, dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E)
-            lo, hi = CE.bounds_for(grid, st)
-            objs[key] = CE.Objective(q, r, e, grid, lo, hi, bandlimit=st.bandlimit, ys_bounds=ys_b,
-                                     checkpoint=chk, curvature=c)
-        return objs[key]
-
-    def polish_u(K, u0, origin, basin=-1, extra_flags=()):
-        obj = objective(K)
-        u0 = np.clip(np.asarray(u0, float), obj.lo + 1e-9, obj.hi - 1e-9)
-        u, chi2, cert, note = CE.polish_and_certify(obj, u0)
-        g1, s1, q1 = obj.unpack(u)
-        cd = obj.chi2_data(u)
-        obs = objective(K, lam['c'])             # the scoring objective ('rank': not the polished one)
-        pen = chi2 - cd if obs is obj else obs.chi2(u) - cd
-        mm = Minimum(K=K, dz=dz, g=g1, sigma=s1, qoff=q1, yscale=obj.yscale(u), chi2=cd, penalty=pen,
-                     label=cert['label'], eigmin=cert['eigmin'], cond=cert['cond'],
-                     decrement=cert['decrement'], agree=cert['agree'], converged=cert['converged'],
-                     origin=origin, basin=basin, note=note, H=cert['H'], roughness=obj.roughness(u))
-        mm.flags = _flags(mm, st, obj.grid.contrast) + list(extra_flags)
-        snap_min(mm)
-        return mm
+    objective, polish_u = _machinery(q, r, e, st, dz, lam, mode, chk, on_min=lambda mm: snap_min(mm))
 
     live = dict(best=np.inf, t=0.0)
 
@@ -507,17 +702,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
                         % (st.m_cap, ', '.join(str(k) for k in sorted(capped_K)), max(capped_K.values())))
 
     # -- identity machinery --------------------------------------------------------------
-    Kmax = max([m.K for m in minima] + [s['K'] for s in kin])
-    h = dz / SAMPLES_PER_CELL
-    # the padding must exceed the largest alignment shift, or a shifted film slides out of
-    # the compared overlap and two different profiles can look identical
-    zpad = max(5.0 * st.sig_hi, (Kmax + 2) * dz)
-    nz = int(np.ceil((Kmax * dz + 2 * zpad) / h)) + 1
-    zid = -zpad + np.arange(nz) * h
-    max_shift = SAMPLES_PER_CELL * (Kmax + 1)
-
-    def prof(m):
-        return GR.Grid(m.K, m.dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E).profile(m.g, m.sigma, z=zid)
+    prof, max_shift = _identity(minima, kin, dz, st)
 
     # -- audit ---------------------------------------------------------------------------------
     audit = dict(n=0, seed=st.audit_seed, per_K={}, audit_only=[], summary=None, k_probe=None,
@@ -583,75 +768,6 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         audit['n'] = tot
         timings['audit'] = time.time() - t0
 
-    # -- exact (dynamical) families of the best distinct parents -----------------------------------
-    if st.exact_family:
-        from . import exact as EX
-        t0 = time.time()
-        cand = sorted((i for i, m in enumerate(minima) if m.certified and m.K in kept_K),
-                      key=lambda i: ScanResult.score(minima[i]))
-        parents, pprof = [], []
-        for i in cand:
-            p = prof(minima[i])
-            if any(FA.aligned_deviation(pp, p, max_shift, SAMPLES_PER_CELL) <= st.dedup_tol for pp in pprof):
-                continue
-            parents.append(i)
-            pprof.append(p)
-            if len(parents) >= st.family_parents:
-                break
-        all_prof = [prof(m) for m in minima]
-        for n_p, pi in enumerate(parents):
-            pm = minima[pi]
-            pm.family = pi
-            grid = objective(pm.K).grid
-
-            def fprog(a, b, n_p=n_p):
-                tick(0.8 + 0.18 * (n_p + a / max(b, 1)) / max(len(parents), 1),
-                     'exact family %d/%d: pattern %d/%d' % (n_p + 1, len(parents), a + 1, b))
-
-            fam = EX.family(grid, pm.g, pm.sigma, pm.qoff, q, r, e.e, st.rho_lo, st.rho_hi, sig_b,
-                            max_units=st.family_max_units, progress=fprog, cancel=cancel)
-            mem = fam['members']
-            stats = dict(parent=int(pi), K=int(pm.K), units=len(fam['units']), lost=len(fam['lost']),
-                         used=len(fam['live']), patterns=int(fam['n_patterns']),
-                         inverted=int(sum(1 for m_ in mem if m_['ok'])),
-                         near=int(sum(1 for m_ in mem if m_['near'])),
-                         max_resid=float(max([m_['resid'] for m_ in mem] + [0.0])),
-                         physical=0, added=0, matched=0,
-                         zero_shift=float(max([abs(u['q_dyn'] - u['q_kin']) for u in fam['live']] + [0.0])))
-            for m_ in mem:
-                if not any(m_['pattern']) or not m_['near'] or not m_['phys']:
-                    continue
-                stats['physical'] += 1
-                mm = polish_u(pm.K, np.r_[m_['cells'], m_['sigma'], pm.qoff], 'exact-flip', pm.basin)
-                mm.family = pi
-                mm.pattern = ''.join(str(b_) for b_ in m_['pattern']) + ('' if m_['ok'] else '~')   # ~ = near
-                p = prof(mm)
-                match = next((j for j, pp in enumerate(all_prof)
-                              if FA.aligned_deviation(pp, p, max_shift, SAMPLES_PER_CELL) <= st.dedup_tol), None)
-                if match is not None:
-                    stats['matched'] += 1
-                    if minima[match].family < 0:
-                        minima[match].family = pi
-                        minima[match].pattern = mm.pattern
-                    continue
-                minima.append(mm)
-                all_prof.append(p)
-                stats['added'] += 1
-            audit['families'].append(stats)
-            if fam['lost']:
-                warnings.append('exact family of parent %d (K=%d): %d zero(s) could not be tracked; their flips '
-                                'were not enumerated' % (pi, pm.K, len(fam['lost'])))
-            if stats['near'] < stats['patterns']:
-                warnings.append('exact family of parent %d (K=%d): %d of %d flip patterns are not representable on '
-                                'this grid (inversion residual > %.1f/pt)'
-                                % (pi, pm.K, stats['patterns'] - stats['near'], stats['patterns'], EX.INV_NEAR))
-        timings['families'] = time.time() - t0
-
-    # -- acceptance + identity clusters --------------------------------------------------------
-    # Ranked by AIC = chi2 + 2p, p = K cells + sigma + qoff + yscale: across grid sizes a
-    # larger K always lowers raw chi2, so raw chi2 would let the most over-resolved grid
-    # define "best" (measured on the NX DPPC fixture). The adaptive-K stop uses the same
-    # 2-per-cell rule, so the two are consistent.
     # every endpoint's penalties and roughness under the FINAL lambdas, from the scoring objective
     # ('rank' polishes without the curvature term): the preferred ranking compares like with like.
     # Acceptance and K never use them.
@@ -660,64 +776,31 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         u_ = np.r_[m_.rho_cells(st.rho_top), m_.sigma, m_.qoff]
         m_.penalty = float(ob_.chi2(u_) - ob_.chi2_data(u_)) if (ob_.curvature > 0 or len(ob_.qu)) else 0.0
         m_.roughness = float(ob_.roughness(u_))
-    cert = [m for m in minima if m.certified]
-    if not cert:
-        nrail = sum(1 for m in minima if any(f.startswith('interior rail') for f in m.flags))
-        warnings.append('no endpoint certified as a converged minimum (%d endpoints, %d of them on the density '
-                        'window inside the film%s): widen the rho window, model scan seams, or change the q range'
-                        % (len(minima), nrail, '; the audit ran %d starts' % audit['n'] if audit['n'] else ''))
-        accepted, reps = [], []
-        nu = max(len(q) - 3, 1)
-    else:
-        aic = ScanResult.aic
-        bm = min(cert, key=aic)
-        best = aic(bm)
-        nu = max(len(q) - (bm.K + 3), 1)
-        win = best + st.accept_T * max(1.0, bm.chi2 / nu)
-        accepted = [i for i, m in enumerate(minima) if m.certified and aic(m) <= win]
-        # in the preferred order (= data AIC with penalties off), so each identity cluster is
-        # represented by its most preferred member
-        accepted.sort(key=lambda i: (ScanResult.score(minima[i]), aic(minima[i])))
-        profs = [prof(minima[i]) for i in accepted]
-        rep_local, lab = FA.cluster_profiles(profs, st.dedup_tol, max_shift, SAMPLES_PER_CELL)
-        for k, i in enumerate(accepted):
-            minima[i].cluster = int(lab[k])
-        reps = [accepted[j] for j in rep_local]
-        # tolerance sweep (report which tolerance the count depends on)
-        sweep = {}
-        for t in (0.5 * st.dedup_tol, st.dedup_tol, 2.0 * st.dedup_tol, 4.0 * st.dedup_tol):
-            rr, _ = FA.cluster_profiles(profs, t, max_shift, SAMPLES_PER_CELL)
-            sweep['%.4g' % t] = len(rr)
-        audit_only = [i for i in accepted if 'audit-only' in minima[i].flags]
-        audit['audit_only'] = audit_only
-        if audit_only:
-            warnings.append('COMPLETENESS: %d accepted minima were found only by the audit, not by '
-                            'the enumeration%s' % (len(audit_only),
-                                                   ' -- most likely members the polish cap left unpolished: '
-                                                   'raise "max members polished"' if truncated else ''))
-        audit['summary'] = dict(starts=audit['n'], audit_only_accepted=len(audit_only),
-                                dedup_sweep=sweep)
-        per_K = {}
-        for k, i in enumerate(accepted):
-            per_K.setdefault(int(minima[i].K), set()).add(int(lab[k]))
-        audit['summary']['distinct_per_K'] = {k: len(v) for k, v in sorted(per_K.items())}
-        if 'interior rail' in ' '.join(bm.flags):
-            warnings.append('the best minimum has cells on the density window inside the film (%s): the cells are '
-                            'not a structure -- read the profile, and treat a fit that needs a railed cell as a '
-                            'sign of systematic error or too fine a grid' % ', '.join(bm.flags))
-        if Cw is not None:
-            # chi2 of the same models on the error column alone (P3): with a stitch covariance a
-            # GLS chi2/N near 1 can hide a large misfit, so both are reported
-            for i in accepted:
-                m = minima[i]
-                curve = GR.Grid(m.K, m.dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E).parratt_rrf(
-                    q, m.g, m.sigma, m.qoff)
-                ys = GR.profiled_yscale(curve, r, e_diag)
-                m.chi2_diag = float(np.sum(((ys * curve - r) / e_diag) ** 2))
-            if np.isfinite(bm.chi2_diag) and bm.chi2_diag > 2.0 * bm.chi2 and bm.chi2_diag / len(q) > 2.0:
-                warnings.append('on the error column alone the best fits at chi2/N %.2f (%.2f with the covariance): '
-                                'the covariance absorbs much of the misfit -- check the reflectivity plot'
-                                % (bm.chi2_diag / len(q), bm.chi2 / len(q)))
+
+    # -- exact (dynamical) families ------------------------------------------------------------
+    # Parents in the preferred order, skipping any already known to be a partner of an earlier
+    # parent. family_parents 0 = auto: every distinct ACCEPTED EDP is a candidate (acceptance is
+    # cheap, so it runs once here to pick them and again below to take in the new partners).
+    if st.exact_family:
+        t0 = time.time()
+        auto_p = not st.family_parents
+        pre = _acceptance(minima, st, q, r, Cw, e_diag, prof, max_shift, dict(audit), truncated)[1] if auto_p else None
+        cand = _family_candidates(minima, kept_K, auto_p, pre)
+        fstats, fwarn, fskip = _exact_families(minima, cand, None if auto_p else int(st.family_parents), q, r, e.e,
+                                               st, objective, polish_u, prof, max_shift, tick, 0.8, 0.98, cancel)
+        audit['families'] = fstats
+        audit['family_parents'] = dict(mode='auto' if auto_p else 'fixed', candidates=len(cand),
+                                       parents=len(fstats), skipped=fskip)
+        warnings.extend(fwarn)
+        timings['families'] = time.time() - t0
+
+    # -- acceptance + identity clusters --------------------------------------------------------
+    # Ranked by AIC = chi2 + 2p, p = K cells + sigma + qoff + yscale: across grid sizes a
+    # larger K always lowers raw chi2, so raw chi2 would let the most over-resolved grid
+    # define "best" (measured on the NX DPPC fixture). The adaptive-K stop uses the same
+    # 2-per-cell rule, so the two are consistent.
+    accepted, reps, nu, awarn = _acceptance(minima, st, q, r, Cw, e_diag, prof, max_shift, audit, truncated)
+    warnings.extend(awarn)
     if seam_note:
         warnings.append(seam_note)
     elif Cw is not None:
@@ -733,6 +816,60 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
                       kin=[{k: v for k, v in s_.items() if k not in ('grid', 'members')} for s_ in kin],
                       minima=minima, accepted=accepted, reps=reps, audit=audit,
                       warnings=warnings, timings=timings, nu=nu)
+
+
+def add_exact_families(res, parents=0, progress=None, cancel=None):
+    """Run the exact-family stage on a finished (e.g. loaded) result, without searching again.
+
+    Parents as in run_scan (``parents`` 0 = every distinct accepted EDP; N = the best N distinct
+    certified minima at the kept K), skipping any already in a family -- including families of an
+    earlier pass, so running it again only extends the coverage. The objective is rebuilt from
+    the result (data, covariance, settings, the curvature lambda and mode in force). Returns a NEW
+    ScanResult with the partners added and acceptance recomputed; ``res`` is not modified."""
+    import copy
+    st = res.settings
+    last = [0.0]
+
+    def chk(*_):
+        if cancel is not None and cancel():
+            raise Cancelled()
+
+    def tick(frac, msg):
+        chk()
+        frac = max(float(frac), last[0])
+        last[0] = frac
+        if progress is not None:
+            progress(frac, msg)
+
+    t0 = time.time()
+    tick(0.0, 'exact families: preparing')
+    q, r, e_diag = np.asarray(res.q, float), np.asarray(res.r, float), np.asarray(res.e, float)
+    Cw = None if getattr(res, 'C', None) is None else np.asarray(res.C, float)
+    e = noise_of(res)
+    pn = res.audit.get('penalties') or {}
+    lam = dict(c=float(pn.get('curvature', st.curvature)))
+    mode = str(pn.get('curvature_mode', getattr(st, 'curvature_mode', 'fit')) or 'fit')
+    minima = copy.deepcopy(res.minima)
+    audit = copy.deepcopy(res.audit)
+    kept_K = list((audit.get('model_order') or {}).get('kept') or sorted({minima[i].K for i in res.accepted}))
+    objective, polish_u = _machinery(q, r, e, st, res.dz, lam, mode, chk)
+    prof, max_shift = _identity(minima, res.kin, res.dz, st)
+    auto_p = not parents
+    cand = _family_candidates(minima, kept_K, auto_p, list(res.reps))
+    n0 = len(minima)
+    fstats, fwarn, fskip = _exact_families(minima, cand, None if auto_p else int(parents), q, r, e.e, st,
+                                           objective, polish_u, prof, max_shift, tick, 0.02, 0.97, cancel)
+    audit['families'] = list(audit.get('families') or []) + fstats
+    audit['family_parents'] = dict(mode='auto' if auto_p else 'fixed', candidates=len(cand), parents=len(fstats),
+                                   skipped=fskip, on_saved_result=True)
+    tick(0.98, 'exact families: acceptance')
+    accepted, reps, nu, awarn = _acceptance(minima, st, q, r, Cw, e_diag, prof, max_shift, audit)
+    warnings = [w for w in res.warnings if not w.startswith(ACCEPT_WARNINGS)] + fwarn + awarn
+    timings = dict(res.timings)
+    timings['families_saved'] = time.time() - t0
+    tick(1.0, 'done: %d parents, %d new partners' % (len(fstats), len(minima) - n0))
+    return replace(res, settings=replace(st, exact_family=True), minima=minima, accepted=accepted, reps=reps,
+                   audit=audit, warnings=warnings, timings=timings, nu=nu)
 
 
 def grid_of(res, m):

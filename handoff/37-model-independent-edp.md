@@ -629,6 +629,24 @@ off.
     without the term. `'rank'` + auto picks the same lambda (same discrepancy rule) and re-polishes
     nothing. Dialog: "curvature acts" (in the fit / rank only). Part Q +4 checks. The band-limit
     term is always in the fit (no mode); a mode for it was not asked for.
+  - Exact-family parents (2026-12-17, user request). Why partners turn up "unknowingly": the
+    search seeds from KINEMATIC families (a few members per basin, capped, then Parratt-polished,
+    plus audit and nested starts), so after the search nothing records which minima are EXACT
+    partners; only the zero-flip stage establishes it. Parents are now taken in the preferred
+    order and a candidate is SKIPPED when it is already in a family (tagged, or its profile
+    matches any partner found so far -- a cluster mate may be the one a flip matched); zero-flip
+    families are closed, so its own flips would give the same set. `family_parents` 0 = auto:
+    the candidates are the distinct ACCEPTED EDPs, picked by running acceptance (cheap) before
+    the stage and again after it -- one run, no second search. `scan.add_exact_families(res,
+    parents)` runs the same stage on a finished or loaded result (objective rebuilt from the
+    result's data, covariance, settings, curvature lambda and mode; returns a new result with
+    acceptance recomputed; a second pass only extends coverage). Refactor: `_machinery`,
+    `_identity`, `_exact_families`, `_acceptance` are module level and shared by both paths.
+    Dialog: the parent count shows "auto" at 0; "Exact families on this result" button. Part R
+    (10 checks; DPPC: in-scan auto and the saved-result pass give the same parents [23, 6, 5],
+    endpoints and clusters; no candidate there is a partner of another, so the profile skip is
+    tested by marking a cluster mate). Before this, fixed-N parents were picked before any family
+    was known, so a parent could be a partner of an earlier one and its family was redone.
 
 ## 7. Claims to verify (audit hooks)
 

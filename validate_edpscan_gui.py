@@ -207,6 +207,12 @@ def main():
        dlg._settings().curvature_mode == 'fit' and (dlg.curvMode.setCurrentIndex(1) or True)
        and dlg._settings().curvature_mode == 'rank')
     dlg.curvMode.setCurrentIndex(0)
+    dlg.famSpin.setValue(0)
+    ok('exact-family parents: 0 shows "auto" and reaches the settings as 0',
+       dlg.famSpin.text() == 'auto' and dlg._settings().family_parents == 0, dlg.famSpin.text())
+    dlg.famSpin.setValue(3)
+    ok('"Exact families on this result" is disabled before there is a result',
+       dlg.res is not None or not dlg.famResBtn.isEnabled())
     dlg.curvAuto.setChecked(False); dlg.curvSpin.setValue(0.0)
     dlg.seamEdit.setText('')
     dlg.seamChk.setChecked(False)
@@ -252,6 +258,16 @@ def main():
        and dlg.table.horizontalHeaderItem(9).text() == 'family'
        and dlg.table.horizontalHeaderItem(11).text() == 'roughness' and dlg.table.horizontalHeaderItem(12).text() == 'prior wt',
        str(fam))
+
+    ok('"Exact families on this result" is enabled once there is one', dlg.famResBtn.isEnabled())
+    rf = SC.add_exact_families(res, parents=0)
+    dlg._families_done(rf)
+    fp = rf.audit.get('family_parents') or {}
+    ok('...the exact families (auto) on the shown result, without a new search, reach the views',
+       dlg.res is rf and fp.get('on_saved_result') and fp.get('mode') == 'auto' and fp.get('candidates') == len(res.reps)
+       and 'Exact-family parents (auto, on a saved result)' in dlg.report.toPlainText()
+       and dlg.table.rowCount() == len(rf.reps) and 'exact families:' in dlg.status.text(), dlg.status.text())
+    res = rf
 
     say('\n--- G4  EDP fit (synchronously) ---')
     ok('fit button enabled for a coherent result', dlg.fitBtn.isEnabled())

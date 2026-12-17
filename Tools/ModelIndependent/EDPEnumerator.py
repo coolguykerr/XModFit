@@ -389,10 +389,16 @@ class EDPEnumerator(QDialog):
         f.addRow('scale min / max', self._pair(self.ysLo, self.ysHi))
         self.famChk = QCheckBox('exact families (zero flips of the Parratt amplitude)')
         self.famChk.setChecked(True)
-        self.famChk.setToolTip('for the best distinct parents, every flip of the complex zeros of the reflection '
-                               'amplitude: partners with the same |r| at every q, inverted onto the grid and polished')
-        self.famSpin = QSpinBox(); self.famSpin.setRange(1, 20); self.famSpin.setValue(3)
-        self.famSpin.setToolTip('number of distinct parents whose exact family is enumerated')
+        self.famChk.setToolTip('after the search: for each parent, every flip of the complex zeros of the reflection '
+                               'amplitude -- partners with the same |r| at every q under the full (Parratt) '
+                               'calculation, inverted onto the grid and polished. Off: only the kinematic '
+                               '(Born) families seed the search, and partners are not labelled.')
+        self.famSpin = QSpinBox(); self.famSpin.setRange(0, 20); self.famSpin.setValue(3)
+        self.famSpin.setSpecialValueText('auto')
+        self.famSpin.setToolTip('parents whose exact family is enumerated, in the preferred order; a candidate already '
+                                'known to be a partner of an earlier parent is skipped (its family is the same). '
+                                'auto = every distinct accepted EDP is a candidate, in one run (the search is not '
+                                'repeated). N = the best N distinct certified minima.')
         f.addRow(self._pair(self.famChk, self.famSpin))
         self.qoffSpin = self._dspin(0, 0.01, 1e-3, 5, 1e-4); f.addRow('|qoff| max', self.qoffSpin)
         self.rhoLo = self._dspin(-1, 5, -0.02, 3); self.rhoHi = self._dspin(0, 5, 0.62, 3)
@@ -447,6 +453,14 @@ class EDPEnumerator(QDialog):
         for txt, fn in (('Load...', self._load), ('Save...', self._save), ('Export EDPs...', self._export)):
             bb = QPushButton(txt); bb.clicked.connect(fn); h.addWidget(bb)
         v.addLayout(h)
+        self.famResBtn = QPushButton('Exact families on this result')
+        self.famResBtn.setToolTip('run the exact-family stage on the result shown (e.g. a loaded .edpscan) without '
+                                  'searching again: parents from the number next to "exact families" (auto = every '
+                                  'distinct accepted EDP), skipping any already in a family, so running it again only '
+                                  'extends the coverage. Acceptance is recomputed; Save to keep it.')
+        self.famResBtn.clicked.connect(self._families_on_result)
+        self.famResBtn.setEnabled(False)
+        v.addWidget(self.famResBtn)
         v.addStretch(1)
         return w
 
@@ -634,6 +648,7 @@ class EDPEnumerator(QDialog):
             self._tick_clock()
         self.runBtn.setEnabled(not busy)
         self.fitBtn.setEnabled(not busy)
+        self.famResBtn.setEnabled(not busy and self.res is not None)
         self.cancelBtn.setEnabled(busy)
         for b in (self.pushBtn, self.pushFitBtn):
             b.setEnabled(not busy)
@@ -766,6 +781,27 @@ class EDPEnumerator(QDialog):
                                                                      cancel=canc, snapshot=snap),
                            self._scan_done, 'Enumeration')
 
+    def _families_on_result(self):
+        if self.res is None:
+            return
+        base, n = self.res, self.famSpin.value()
+        self._start_thread(lambda prog, canc, snap: ES_SCAN.add_exact_families(base, parents=n, progress=prog,
+                                                                               cancel=canc),
+                           self._families_done, 'Exact families')
+
+    def _families_done(self, res):
+        n_new = len(res.minima) - len(self.res.minima) if self.res is not None else 0
+        self.res = res
+        self._set_busy(False)
+        self.prog.setValue(1000)
+        fp = res.audit.get('family_parents') or {}
+        s = res.summary()
+        self.status.setText('exact families: %d parents (%d candidates, %d skipped as partners), %d new partners; '
+                            '%d accepted, %d distinct -- unsaved'
+                            % (fp.get('parents', 0), fp.get('candidates', 0), len(fp.get('skipped') or []), n_new,
+                               s['n_accepted'], s['n_distinct']))
+        self._show_result()
+
     def _scan_done(self, res):
         self._set_busy(False)
         self._live = None
@@ -872,6 +908,7 @@ class EDPEnumerator(QDialog):
 
     def _show_result(self):
         self._preview_shown = False
+        self.famResBtn.setEnabled(self.res is not None and not self.cancelBtn.isEnabled())
         self._fill_table()
         self._draw_patterson()
         self._write_report()
@@ -969,6 +1006,14 @@ class EDPEnumerator(QDialog):
                         ', '.join('K %s: %.1f' % (k, v) for k, v in sorted(aic.items(), key=lambda kv: int(kv[0]))),
                         mo.get('K_star'), mo.get('kept'), mo.get('K_floor'), mo.get('K_hard'),
                         ' -- REACHED (raise K max)' if mo.get('reached_cap') else ''))
+        fp = res.audit.get('family_parents')
+        if fp:
+            sk = fp.get('skipped') or []
+            L.append('Exact-family parents (%s%s): %d candidates in the preferred order, %d enumerated, %d skipped as '
+                     'already in a family (partners of an earlier parent: zero-flip families are closed)%s.'
+                     % (fp.get('mode'), ', on a saved result' if fp.get('on_saved_result') else '',
+                        fp.get('candidates', 0), fp.get('parents', 0), len(sk),
+                        (': #' + ', #'.join(str(i) for i in sk[:20]) + (' ...' if len(sk) > 20 else '')) if sk else ''))
         for fs in res.audit.get('families') or []:
             L.append('Exact family of #%d (K=%d): %d flip units (%d not tracked), %d patterns; %d exact and %d near '
                      'inversions (residual max %.3g/pt); %d physical partners, %d new, %d already found by the '
