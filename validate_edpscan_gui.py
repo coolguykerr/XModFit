@@ -203,6 +203,10 @@ def main():
     ok('the curvature penalty reaches the settings', dlg._settings().curvature == 2.5 and not dlg._settings().curvature_auto)
     dlg.curvAuto.setChecked(True)
     ok('...and "auto" too (the lambda box is then disabled)', dlg._settings().curvature_auto and not dlg.curvSpin.isEnabled())
+    ok('curvature acts: "in the fit" by default, "rank only" reaches the settings',
+       dlg._settings().curvature_mode == 'fit' and (dlg.curvMode.setCurrentIndex(1) or True)
+       and dlg._settings().curvature_mode == 'rank')
+    dlg.curvMode.setCurrentIndex(0)
     dlg.curvAuto.setChecked(False); dlg.curvSpin.setValue(0.0)
     dlg.seamEdit.setText('')
     dlg.seamChk.setChecked(False)

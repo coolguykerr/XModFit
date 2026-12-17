@@ -618,6 +618,17 @@ off.
     form). They separate families with more or fewer wiggles (different |F|^2), never phase
     partners. Caveat: curvature also penalises sharp interfaces, not only oscillation.
   - Validator part Q (7 checks), GUI checks for the controls and columns.
+  - Curvature mode (2026-12-17, user request). `Settings.curvature_mode`: `'fit'` (default, the
+    behaviour above) puts the term in every polish, so it moves minima and can merge shallow wiggly
+    basins into smoother ones; `'rank'` polishes on the data (and band-limit) alone and uses the
+    term only to score, so the endpoints are exactly the lambda-0 ones (checked: 52 of 52 data chi2
+    identical on DPPC). Fixes an inconsistency of `auto`: the model-order endpoints had been polished
+    before lambda was chosen and only re-scored, so the table compared unlike fits and an
+    unpenalised endpoint could set the acceptance window. In `'fit'` mode they are now polished again
+    from where they stopped under the chosen lambda (`audit.curvature.repolished`); K stays as chosen
+    without the term. `'rank'` + auto picks the same lambda (same discrepancy rule) and re-polishes
+    nothing. Dialog: "curvature acts" (in the fit / rank only). Part Q +4 checks. The band-limit
+    term is always in the fit (no mode); a mode for it was not asked for.
 
 ## 7. Claims to verify (audit hooks)
 

@@ -366,13 +366,23 @@ class EDPEnumerator(QDialog):
         self.curvSpin.setToolTip('curvature penalty lambda: adds lambda * N * roughness to the objective, roughness = '
                                  'int rho\'\'^2 dz relative to one interface blurred at 1/q_max (1 = as curved as a '
                                  'single resolution-limited interface). It prefers profiles with fewer or smaller '
-                                 'wiggles, and broader interfaces. It ranks the solutions; it never decides which '
-                                 'ones fit the data (acceptance and K use the data alone).')
+                                 'wiggles, and broader interfaces. It never decides which solutions fit the data '
+                                 '(acceptance uses the data chi2 alone); see "curvature acts" for whether it also '
+                                 'moves the minima.')
         self.curvAuto = QCheckBox('auto')
         self.curvAuto.setToolTip('choose lambda from the data: the largest whose regularised fit of the best EDP stays '
                                  'within one standard deviation of chi2 (sqrt(2 nu)) of the unregularised fit')
         self.curvAuto.toggled.connect(lambda on: self.curvSpin.setEnabled(not on))
         f.addRow('curvature penalty', self._pair(self.curvSpin, self.curvAuto))
+        self.curvMode = QComboBox()
+        self.curvMode.addItem('in the fit', 'fit')
+        self.curvMode.addItem('rank only', 'rank')
+        self.curvMode.setToolTip('in the fit: the curvature term is part of every polish, so each minimum moves toward '
+                                 'a smoother profile (at some data chi2) and shallow wiggly minima can merge into '
+                                 'smoother ones; with "auto" the model-order endpoints are polished again under the '
+                                 'chosen lambda. rank only: every polish fits the data alone; the term only scores the '
+                                 'endpoints (table order, prior wt), so the minima are exactly those of the data.')
+        f.addRow('curvature acts', self.curvMode)
         self.ysLo = self._dspin(0.1, 1.0, 0.95, 3, 0.01); self.ysHi = self._dspin(1.0, 10.0, 1.10, 3, 0.01)
         self.ysLo.setToolTip('bounds on the profiled intensity scale in every Parratt fit. A free scale runs away '
                              'on grids that are too small (1.2-1.4) and keeps the model order growing.')
@@ -577,6 +587,7 @@ class EDPEnumerator(QDialog):
                                K_min=(self.kminSpin.value() or None), K_max=(self.kmaxSpin.value() or None),
                                bandlimit=self.blSpin.value(), curvature=self.curvSpin.value(),
                                curvature_auto=self.curvAuto.isChecked(),
+                               curvature_mode=self.curvMode.currentData() or 'fit',
                                ys_lo=self.ysLo.value(), ys_hi=self.ysHi.value(),
                                exact_family=self.famChk.isChecked(), family_parents=self.famSpin.value(),
                                seams=self._seams(), seam_step=self.seamStep.value() / 100.0,
@@ -968,12 +979,15 @@ class EDPEnumerator(QDialog):
         pn = res.audit.get('penalties') or {}
         if pn.get('curvature') or pn.get('bandlimit'):
             ci = res.audit.get('curvature') or {}
+            cm = pn.get('curvature_mode', 'fit')
             L.append('Penalties: band-limit %s, curvature %s%s. They order the table (preferred first) and set the '
-                     '"prior wt" column, exp(-(penalty - smallest)/2); they never decide acceptance or K, which use '
-                     'the data alone. Both depend on the profile only through |F(k)|^2, so exact homometric partners '
-                     'score the same: they separate families with more or fewer wiggles, not phase partners.'
+                     '"prior wt" column, exp(-(penalty - smallest)/2); they never decide acceptance, which uses '
+                     'the data chi2 alone. Both depend on the profile only through |F(k)|^2, so exact homometric '
+                     'partners score the same: they separate families with more or fewer wiggles, not phase partners.'
                      % (('lambda %g' % pn['bandlimit']) if pn.get('bandlimit') else 'off',
-                        ('lambda %g' % pn['curvature']) if pn.get('curvature') else 'off',
+                        (('lambda %g, ' % pn['curvature']) + ('in the fit (minima of data + curvature)' if cm == 'fit'
+                                                              else 'rank only (minima of the data alone)'))
+                        if pn.get('curvature') else 'off',
                         (' (chosen from the data: largest lambda with dchi2 &le; %.1f at K=%d; %s)'
                          % (ci['tol'], ci['K'], ', '.join('%g: %+.1f' % (d_['lam'], d_['dchi2']) for d_ in ci['scan'])))
                         if ci.get('auto') else ''))

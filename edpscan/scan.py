@@ -240,9 +240,16 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
     # the curvature lambda in force: with "auto" the model order runs without it and the strength
     # is chosen from the data after K* is known (below)
     lam = dict(c=0.0 if st.curvature_auto else float(st.curvature))
+    mode = str(getattr(st, 'curvature_mode', 'fit') or 'fit')
+    if mode not in ('fit', 'rank'):
+        raise ValueError('curvature_mode must be "fit" or "rank", not %r' % mode)
+
+    def fit_c():
+        # the lambda inside the polished objective: 'rank' polishes on the data (and band-limit) alone
+        return lam['c'] if mode == 'fit' else 0.0
 
     def objective(K, curvature=None):
-        c = lam['c'] if curvature is None else float(curvature)
+        c = fit_c() if curvature is None else float(curvature)
         key = (K, c)
         if key not in objs:
             grid = GR.Grid(K, dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E)
@@ -257,7 +264,9 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         u, chi2, cert, note = CE.polish_and_certify(obj, u0)
         g1, s1, q1 = obj.unpack(u)
         cd = obj.chi2_data(u)
-        mm = Minimum(K=K, dz=dz, g=g1, sigma=s1, qoff=q1, yscale=obj.yscale(u), chi2=cd, penalty=chi2 - cd,
+        obs = objective(K, lam['c'])             # the scoring objective ('rank': not the polished one)
+        pen = chi2 - cd if obs is obj else obs.chi2(u) - cd
+        mm = Minimum(K=K, dz=dz, g=g1, sigma=s1, qoff=q1, yscale=obj.yscale(u), chi2=cd, penalty=pen,
                      label=cert['label'], eigmin=cert['eigmin'], cond=cert['cond'],
                      decrement=cert['decrement'], agree=cert['agree'], converged=cert['converged'],
                      origin=origin, basin=basin, note=note, H=cert['H'], roughness=obj.roughness(u))
@@ -413,8 +422,21 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
             chosen, uprev = L, uL
         lam['c'] = chosen
         st = replace(st, curvature=float(chosen))
-        curv_info = dict(auto=True, lam=float(chosen), tol=float(tol), K=int(K_star),
-                         roughness0=float(obj0.roughness(u0)), scan=log)
+        curv_info = dict(auto=True, lam=float(chosen), tol=float(tol), K=int(K_star), mode=mode,
+                         roughness0=float(obj0.roughness(u0)), scan=log, repolished=0)
+        if mode == 'fit' and chosen > 0:
+            # The model-order endpoints were polished before lambda was known. In "fit" mode every
+            # endpoint must minimise the same objective, or the table compares unlike fits and an
+            # unpenalised endpoint (data chi2 lower by up to tol) sets the acceptance window: polish
+            # each again from where it stopped, under the final lambda. K stays as chosen (data only).
+            mo = [i for i, m_ in enumerate(minima) if m_.origin.startswith('order:')]
+            for n_r, i in enumerate(mo):
+                tick(0.45 + 0.02 * n_r / max(len(mo), 1),
+                     'curvature lambda %g: polish model-order endpoint %d/%d again' % (chosen, n_r + 1, len(mo)))
+                m_ = minima[i]
+                minima[i] = polish_u(m_.K, np.r_[m_.rho_cells(st.rho_top), m_.sigma, m_.qoff], m_.origin,
+                                     m_.basin, [f for f in m_.flags if f == 'clipped start'])
+            curv_info['repolished'] = len(mo)
         timings['curvature'] = time.time() - t0
 
     # -- enumeration at the kept K (kinematic families, v1 machinery) -------------------------------
@@ -500,7 +522,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
     # -- audit ---------------------------------------------------------------------------------
     audit = dict(n=0, seed=st.audit_seed, per_K={}, audit_only=[], summary=None, k_probe=None,
                  seam_step=seam_info, curvature=curv_info,
-                 penalties=dict(bandlimit=float(st.bandlimit), curvature=float(lam['c'])),
+                 penalties=dict(bandlimit=float(st.bandlimit), curvature=float(lam['c']), curvature_mode=mode),
                  widened=[int(kin[i]['K']) for i in widened],
                  model_order=dict(aic={int(k): v for k, v in order.items()},
                                   certified={int(k): bool(v) for k, v in order_cert.items()},
@@ -630,11 +652,11 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
     # larger K always lowers raw chi2, so raw chi2 would let the most over-resolved grid
     # define "best" (measured on the NX DPPC fixture). The adaptive-K stop uses the same
     # 2-per-cell rule, so the two are consistent.
-    # every endpoint's penalties and roughness under the FINAL lambdas (model-order endpoints of an
-    # "auto" run were polished without the curvature term): the preferred ranking compares like
-    # with like. Acceptance and K never use them.
+    # every endpoint's penalties and roughness under the FINAL lambdas, from the scoring objective
+    # ('rank' polishes without the curvature term): the preferred ranking compares like with like.
+    # Acceptance and K never use them.
     for m_ in minima:
-        ob_ = objective(m_.K)
+        ob_ = objective(m_.K, lam['c'])
         u_ = np.r_[m_.rho_cells(st.rho_top), m_.sigma, m_.qoff]
         m_.penalty = float(ob_.chi2(u_) - ob_.chi2_data(u_)) if (ob_.curvature > 0 or len(ob_.qu)) else 0.0
         m_.roughness = float(ob_.roughness(u_))

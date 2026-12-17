@@ -881,6 +881,46 @@ def part_Q():
     check('auto: K and acceptance as without the regulator (data only)',
           ra.audit['model_order']['K_star'] == 8 and ra.best_fit is not None
           and all(RS.ScanResult.aic(ra.minima[i]) <= ra.chi2_window() for i in ra.accepted))
+    # curvature mode: 'rank' polishes on the data alone (the minima are those of lambda 0, only scored);
+    # 'fit' moves them; 'auto' + 'fit' polishes the model-order endpoints again under the chosen lambda
+    r0 = SC.run_scan(d[:, 0], d[:, 1], d[:, 2], RS.Settings(**base))
+    rk = SC.run_scan(d[:, 0], d[:, 1], d[:, 2], RS.Settings(curvature=1.0, curvature_mode='rank', **base))
+    c0 = np.array([m_.chi2 for m_ in r0.minima]); ck = np.array([m_.chi2 for m_ in rk.minima])
+    check('rank only: the same minima as without the penalty (data chi2 of every endpoint), now scored',
+          len(c0) == len(ck) and np.allclose(c0, ck, rtol=1e-9, atol=1e-9) and all(m_.penalty > 0 for m_ in rk.minima)
+          and rk.audit['penalties']['curvature_mode'] == 'rank',
+          '%d vs %d endpoints, max |dchi2| %.2e' % (len(c0), len(ck), float(np.max(np.abs(c0 - ck))) if len(c0) == len(ck) else np.nan))
+    # 'fit': the endpoints minimise data + curvature, so a data-only polish from the best one still goes
+    # down (it is not a minimum of the data), and the set of endpoints differs from lambda 0 (some land
+    # in other basins: index-wise data chi2 moves both ways, measured -39..+79 here)
+    cf = np.array([m_.chi2 for m_ in res.minima])
+    bf = res.best_fit
+    gr1 = SC.grid_of(res, bf)
+    ob0 = CE.Objective(res.q, res.r, SC.noise_of(res), gr1, *CE.bounds_for(gr1, res.settings),
+                       ys_bounds=(res.settings.ys_lo, res.settings.ys_hi))
+    u1 = np.r_[bf.rho_cells(RT), bf.sigma, bf.qoff]
+    drop0 = ob0.chi2_data(u1) - ob0.chi2_data(CE.polish(ob0, u1).x)
+    check('in the fit: the minima move (the best is not a minimum of the data alone; the endpoints differ from lambda 0)',
+          drop0 > 1e-3 and (len(cf) != len(c0) or float(np.max(np.abs(cf - c0))) > 1e-3)
+          and res.audit['penalties']['curvature_mode'] == 'fit', 'data-only polish drop %.3g' % drop0)
+    ci = ra.audit.get('curvature') or {}
+    mo = [m_ for m_ in ra.minima if m_.origin.startswith('order:')]
+    grL = SC.grid_of(ra, mo[0])
+    obL = CE.Objective(ra.q, ra.r, SC.noise_of(ra), grL, *CE.bounds_for(grL, ra.settings),
+                       ys_bounds=(ra.settings.ys_lo, ra.settings.ys_hi), curvature=ci['lam'])
+    drops = []
+    for m_ in sorted([m_ for m_ in mo if m_.certified], key=RS.ScanResult.aic)[:3]:
+        u_ = np.r_[m_.rho_cells(RT), m_.sigma, m_.qoff]
+        drops.append(obL.chi2(u_) - obL.chi2(CE.polish(obL, u_).x))
+    check('auto + in the fit: every model-order endpoint polished again, and is a minimum of the final objective',
+          ci['lam'] > 0 and ci.get('repolished') == len(mo) and drops and max(drops) < 1e-2,
+          'lambda %g, %d re-polished, polish drop %s' % (ci['lam'], ci.get('repolished', -1), ['%.1e' % x for x in drops]))
+    rar = SC.run_scan(d[:, 0], d[:, 1], d[:, 2], RS.Settings(curvature_auto=True, curvature_mode='rank', **base))
+    ca = np.array([m_.chi2 for m_ in rar.minima])
+    cir = rar.audit.get('curvature') or {}
+    check('auto + rank only: the same lambda, nothing re-polished, the minima of the data',
+          cir.get('lam') == ci['lam'] and cir.get('repolished') == 0 and len(ca) == len(c0)
+          and np.allclose(ca, c0, rtol=1e-9, atol=1e-9), 'lambda %s' % cir.get('lam'))
 
 
 if __name__ == '__main__':

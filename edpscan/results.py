@@ -35,6 +35,8 @@ class Settings:
     bandlimit: float = 0.0               # lambda of the band-limit penalty on (q_max, pi/dz]; 0 = off
     curvature: float = 0.0               # lambda of the curvature penalty lambda * N * roughness; 0 = off
     curvature_auto: bool = False         # choose lambda from the data (largest with dchi2 <= the chi2 spread)
+    curvature_mode: str = 'fit'          # 'fit': the term is in every polish, so it moves and merges minima;
+                                         # 'rank': polish on the data alone, the term only scores the endpoints
     seams: Optional[List[float]] = None  # first q of each new scan segment (no sidecar); None = not modelled
     seam_step: float = 0.02              # log step per seam (random walk), see edpscan.seams: the
                                          # starting value when seam_step_auto, else the step itself
