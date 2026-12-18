@@ -54,6 +54,9 @@ import types
 import numpy as np
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+# the NX DPPC fixtures (new_rrf.txt + its .cov.json sidecar, old_rrf.txt); the one place
+# the stock export and the fork differ, so every part reads them through this
+FIXTURES = os.path.join(ROOT, 'handoff', '36-walkthrough', 'data')
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 os.chdir(ROOT)
 for _p in (ROOT, os.path.join(ROOT, 'Functions')):
@@ -150,9 +153,9 @@ def part_B():
 def part_C():
     print('Part C: in-tree real fixture (NX DPPC)')
     from edpscan import scan as SC, results as RS
-    path = os.path.join(ROOT, 'handoff', '36-walkthrough', 'data', 'new_rrf.txt')
+    path = os.path.join(FIXTURES, 'new_rrf.txt')
     if not os.path.isfile(path):
-        print('    fixture missing, part C skipped')
+        print('    fixture missing (%s), part C skipped' % path)
         return
     d = np.loadtxt(path)
     s = RS.Settings(rho_top=RT, rho_bottom=RB, audit_n=0, max_polish=60)
@@ -453,10 +456,10 @@ def part_K():
                                                                         np.max(np.abs(c_ref))), 0, 1e-6)
     resid = r - X @ c['c']
     check_close('GLS chi2 == r^T C^-1 r (rel)', abs(c['chi2'] / float(resid @ Ci @ resid) - 1), 0, 1e-8)
-    path = os.path.join(ROOT, 'handoff', '36-walkthrough', 'data', 'new_rrf.txt')
+    path = os.path.join(FIXTURES, 'new_rrf.txt')
     cpath = path.replace('.txt', '.cov.json')
     if not (os.path.isfile(path) and os.path.isfile(cpath)):
-        print('    NX fixture missing; sidecar checks skipped')
+        print('    NX fixture missing (%s); sidecar checks skipped' % path)
         return
     import covariance_core as cc
     d = np.loadtxt(path)
@@ -494,7 +497,7 @@ def _scans_synthetic(seed, levels, scale=3e7):
 def part_L():
     print('Part L: seams without metadata')
     from edpscan import seams as SM, grid as GR, scan as SC, results as RS
-    path = os.path.join(ROOT, 'handoff', '36-walkthrough', 'data', 'old_rrf.txt')
+    path = os.path.join(FIXTURES, 'old_rrf.txt')
     if os.path.isfile(path):
         d = np.loadtxt(path)
         found = SM.detect(d[:, 0], d[:, 1], d[:, 2], RT, RB)
@@ -527,7 +530,7 @@ def part_L():
     check('seam policy: not with a sidecar in use', not DA.seam_policy(mk(np.eye(3), 'x.cov.json'))[0])
     check('seam policy: not with a sidecar attached-but-unused or beside the file',
           not DA.seam_policy(mk(None, 'x.cov.json'))[0])
-    nx = os.path.join(ROOT, 'handoff', '36-walkthrough', 'data')
+    nx = FIXTURES
     if os.path.isdir(nx):
         check('the sidecar beside new_rrf.txt is found; none beside old_rrf.txt',
               DA.sidecar_next_to(os.path.join(nx, 'new_rrf.txt')).endswith('new_rrf.cov.json')
@@ -570,7 +573,7 @@ def part_M():
     check('LSI: KKT point (feasible; gradient = active normals x lambda >= 0)',
           np.min(gx) > -1e-9 and 0 < act.sum() < len(gx) and resn < 1e-8 * max(1.0, np.linalg.norm(E.T @ f)),
           'min Gx %.2g, %d active, |x| %.3g, KKT residual %.2g' % (np.min(gx), int(act.sum()), np.linalg.norm(x), resn))
-    d = np.loadtxt(os.path.join(ROOT, 'handoff', '36-walkthrough', 'data', 'old_rrf.txt'))
+    d = np.loadtxt(os.path.join(FIXTURES, 'old_rrf.txt'))
     q, r, e = d[:, 0], d[:, 1], d[:, 2]
     k = q > 0.03
     q, r, e = q[k], r[k], e[k]
@@ -766,9 +769,9 @@ def part_P():
     mem3, m3, info3 = V.spectral_members(a3, g3.sum(), return_info=True)
     check('de-duplication: a generic profile keeps all 2^m members', len(mem3) == 2 ** m3 and info3['family_complete'],
           '%d members, m %d' % (len(mem3), m3))
-    path = os.path.join(ROOT, 'edpscan', 'testdata', 'new_rrf.txt')
+    path = os.path.join(FIXTURES, 'new_rrf.txt')
     if not os.path.isfile(path):
-        print('    fixture missing, the scan checks of part P skipped')
+        print('    fixture missing (%s), the scan checks of part P skipped' % path)
         return
     d = np.loadtxt(path)
     # (3) a fixed large K: the first polish is reached quickly, Cancel lands inside it
@@ -857,9 +860,9 @@ def part_Q():
     dev = max(float(np.max(np.abs(np.cumsum(x)[:-1] - np.cumsum(g)[:-1]))) for x in mem)
     check('exact homometric partners have the same roughness (%d members that differ by up to %.2f e/A^3)'
           % (len(mem), dev), (max(rs) - min(rs)) < 1e-9 * max(rs), 'spread %.2e' % (max(rs) - min(rs)))
-    path = os.path.join(ROOT, 'edpscan', 'testdata', 'new_rrf.txt')
+    path = os.path.join(FIXTURES, 'new_rrf.txt')
     if not os.path.isfile(path):
-        print('    fixture missing, the scan checks of part Q skipped')
+        print('    fixture missing (%s), the scan checks of part Q skipped' % path)
         return
     d = np.loadtxt(path)
     base = dict(rho_top=RT, rho_bottom=RB, K_min=8, K_max=8, audit_n=0, exact_family=False, max_polish=40)
@@ -935,9 +938,9 @@ def part_R():
     print('Part R: exact-family parents -- auto, skipping known partners, on a saved result')
     import tempfile
     from edpscan import results as RS, scan as SC
-    path = os.path.join(ROOT, 'edpscan', 'testdata', 'new_rrf.txt')
+    path = os.path.join(FIXTURES, 'new_rrf.txt')
     if not os.path.isfile(path):
-        print('    fixture missing, part R skipped')
+        print('    fixture missing (%s), part R skipped' % path)
         return
     d = np.loadtxt(path)
     base = dict(rho_top=RT, rho_bottom=RB, K_min=8, K_max=8, audit_n=0, max_polish=40)
@@ -1050,9 +1053,9 @@ def part_S():
     d.pop('polish_stall')
     check('settings saved before the stall stop load with it on',
           RS.Settings(**d).polish_stall == CE.STALL_ITERS)
-    path = os.path.join(ROOT, 'edpscan', 'testdata', 'new_rrf.txt')
+    path = os.path.join(FIXTURES, 'new_rrf.txt')
     if not os.path.isfile(path):
-        print('    fixture missing, the scan comparison of part S skipped')
+        print('    fixture missing (%s), the scan comparison of part S skipped' % path)
         return
     dd = np.loadtxt(path)
     base = dict(rho_top=RT, rho_bottom=RB, audit_n=0, max_polish=60, exact_family=False)

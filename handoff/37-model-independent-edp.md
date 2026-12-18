@@ -677,6 +677,15 @@ off.
     R ~ 1e-12 and a 1-ulp density change is amplified -- the reference's own rounding is the same
     size there (second differences along a 1e-7 path: identical for both kernels, 6e-13..1e-9),
     so finite-difference Hessians see no extra noise. Part T (7 checks).
+  - **Validator fixture path (2026-12-18).** Parts P, Q, R and the scan comparison of S were
+    written in the stock export and ported with its fixture path (`edpscan/testdata/`), which
+    the fork does not have; in the fork they printed "fixture missing" and skipped from the day
+    each was added. The NX DPPC fixture is the same file in both trees (fork:
+    `handoff/36-walkthrough/data/`). Every part now reads it through one `FIXTURES` constant
+    (the only line that differs between the two validators), and a skip prints the path it
+    looked for. With the fix all of them run in the fork: ALL PASS (144 checks, previously 115).
+    The stock count (145) is unchanged; the one-check difference is the stock-only and fork-only
+    parts (0, the host checks, the sidecar checks of K), as before.
 
 ## 7. Claims to verify (audit hooks)
 
