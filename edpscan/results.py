@@ -55,6 +55,9 @@ class Settings:
     family_parents: int = 3              # parents enumerated, partners of earlier ones skipped; 0 = auto (every
                                          # distinct accepted EDP is a candidate)
     family_max_units: int = 10           # flip units per parent (2^units patterns)
+    polish_stall: int = 100              # stop a polish once chi2 has stalled this many iterations AND the
+                                         # certificate already passes (0 = run to the tight tolerances, the
+                                         # behaviour before 2026-12-17)
 
     def to_dict(self):
         return asdict(self)

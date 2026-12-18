@@ -80,7 +80,7 @@ def _machinery(q, r, e, st, dz, lam, mode, chk, on_min=None):
             grid = GR.Grid(K, dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E)
             lo, hi = CE.bounds_for(grid, st)
             objs[key] = CE.Objective(q, r, e, grid, lo, hi, bandlimit=st.bandlimit, ys_bounds=ys_b,
-                                     checkpoint=chk, curvature=c)
+                                     checkpoint=chk, curvature=c, stall=st.polish_stall)
         return objs[key]
 
     def polish_u(K, u0, origin, basin=-1, extra_flags=()):

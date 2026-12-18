@@ -35,6 +35,14 @@ Q  penalties (2026-12-16): roughness is 1 for one interface blurred at 1/q_max a
    sigma^-3; exact homometric partners have the same roughness (the regulator cannot pick a
    phase partner); acceptance and K use the data AIC only, the penalties only rank (score,
    prior weights); "auto" picks the largest lambda within the chi2 tolerance.
+R  exact-family parents (2026-12-17): auto candidates, the skip of known partners, the stage
+   on a saved / loaded result, and auto inside the scan = the stage on the saved result.
+S  polish stall stop (2026-12-17): with the stop never reached the polish is the plain
+   least_squares one bit for bit; an early stop is certified and lies on the full trajectory;
+   old settings load with it on; a DPPC scan with it on and off picks the same K and best AIC.
+T  fast Parratt kernel (2026-12-17): parratt_fast = the verbatim recursion on absorbing stacks
+   with repeated layers; the merge of identical layers is exact; slab_profile = Grid.profile;
+   Grid.parratt_rrf = parratt_rrf_ref through the critical edge; the fast path is faster.
 
 Run:  "C:/Users/kerr/.conda/envs/cmc-py39/python.exe" validate_edpscan.py [--part ABC...]
 """
@@ -76,7 +84,7 @@ RT, RB = 0.0, 0.334
 def _parts():
     if '--part' in sys.argv:
         return set(sys.argv[sys.argv.index('--part') + 1].upper())
-    return set('ABCDEFGHIJKLMNOPQR')
+    return set('ABCDEFGHIJKLMNOPQRST')
 
 
 def part_A():
@@ -991,6 +999,130 @@ def part_R():
           and len(ra.reps) == len(rs.reps), 'scan %s / saved %s' % (pa, par))
 
 
+def part_S():
+    print('Part S: polish stall stop (certified early stop, same trajectory)')
+    from edpscan import grid as GR, certify as CE, results as RS, scan as SC
+    # synthetic: a K=14 grid fitted to noisy data from a random profile (no fixture needed)
+    rng = np.random.default_rng(11)
+    q = np.linspace(0.02, 0.5, 90)
+    K, dz = 14, 4.0
+    st = RS.Settings(rho_top=RT, rho_bottom=RB, rho_hi=SC.auto_rho_hi(RT, RB))
+    gr = GR.Grid(K, dz, RT, RB)
+    lo, hi = CE.bounds_for(gr, st)
+    cells = np.clip(0.33 + 0.08 * rng.standard_normal(K), 0.05, 0.6)
+    g = np.diff(np.r_[RT, cells, RB])
+    r0 = gr.parratt_rrf(q, g, 3.0, 0.0)
+    e0 = 0.03 * r0
+    rd = r0 + e0 * rng.standard_normal(len(q))
+    obj = CE.Objective(q, rd, e0, gr, lo, hi)
+    check('the objective takes its stall from the settings default (%d)' % RS.Settings().polish_stall,
+          obj.stall == RS.Settings().polish_stall == CE.STALL_ITERS)
+    u0 = lo + rng.random(len(lo)) * (hi - lo)
+    a = CE.polish(obj, u0, stall=0)
+    b = CE.polish(obj, u0, stall=10 ** 9)
+    check('stall on but never reached = the plain least_squares polish, bit for bit',
+          np.array_equal(a.x, b.x) and a.nfev == b.nfev, 'max |dx| %.1e, nfev %d / %d'
+          % (np.max(np.abs(a.x - b.x)), a.nfev, b.nfev))
+    stop = None
+    for W in (40, 20, 10, 5, 3):
+        c = CE.polish(obj, u0, stall=W)
+        if c.status == 5:
+            stop = (W, c)
+            break
+    if stop is None:
+        print('    no early stop on the synthetic case at W >= 3: the stop checks are skipped')
+    else:
+        W, c = stop
+        cr = CE.certify(obj, c.x)
+        check('an early stop is certified as converged (W=%d)' % W,
+              c.cert['converged'] and cr['converged'] and cr['label'] == c.cert['label']
+              and cr['decrement'] == c.cert['decrement'],
+              '%s, decrement %.2g, %d of %d evaluations' % (c.cert['label'], c.cert['decrement'], c.nfev, a.nfev))
+        check('the stop lies on the full trajectory: chi2 at or above the full polish, within %d x its tolerance'
+              % 10, 2 * c.cost >= 2 * a.cost - 1e-9 and 2 * c.cost - 2 * a.cost <= 10 * CE.decrement_tol(obj, 2 * a.cost, len(u0)),
+              'chi2 %.6f vs %.6f' % (2 * c.cost, 2 * a.cost))
+        obj.stall = W
+        u, c2, cert, note = CE.polish_and_certify(obj, u0)
+        obj.stall = CE.STALL_ITERS
+        check('polish_and_certify reuses the certificate of the stop',
+              np.array_equal(u, c.x) and cert['decrement'] == c.cert['decrement'], cert['label'])
+    d = RS.Settings().to_dict()
+    d.pop('polish_stall')
+    check('settings saved before the stall stop load with it on',
+          RS.Settings(**d).polish_stall == CE.STALL_ITERS)
+    path = os.path.join(ROOT, 'edpscan', 'testdata', 'new_rrf.txt')
+    if not os.path.isfile(path):
+        print('    fixture missing, the scan comparison of part S skipped')
+        return
+    dd = np.loadtxt(path)
+    base = dict(rho_top=RT, rho_bottom=RB, audit_n=0, max_polish=60, exact_family=False)
+    t0 = time.time()
+    r_old = SC.run_scan(dd[:, 0], dd[:, 1], dd[:, 2], RS.Settings(polish_stall=0, **base))
+    t_old = time.time() - t0
+    t0 = time.time()
+    r_new = SC.run_scan(dd[:, 0], dd[:, 1], dd[:, 2], RS.Settings(**base))
+    t_new = time.time() - t0
+    mo, mn = r_old.audit['model_order'], r_new.audit['model_order']
+    b_old = min(RS.ScanResult.aic(r_old.minima[i]) for i in r_old.accepted)
+    b_new = min(RS.ScanResult.aic(r_new.minima[i]) for i in r_new.accepted)
+    check('DPPC scan, stall stop on vs off: same K*, kept K and best AIC',
+          mo['K_star'] == mn['K_star'] and mo['kept'] == mn['kept'] and abs(b_old - b_new) < 0.05,
+          'K* %d/%d, best AIC %.3f/%.3f, distinct %d/%d, accepted %d/%d, %.0f s / %.0f s'
+          % (mo['K_star'], mn['K_star'], b_old, b_new, len(r_old.reps), len(r_new.reps),
+             len(r_old.accepted), len(r_new.accepted), t_old, t_new))
+
+
+def part_T():
+    print('Part T: the fast Parratt kernel and slab profile against the verbatim recursion')
+    from edpscan import grid as GR, parratt as PP
+    rng = np.random.default_rng(17)
+    # generic layer stacks, absorption on, runs of identical layers inserted (the merge)
+    worst = 0.0
+    for t in range(40):
+        n = int(rng.integers(3, 40))
+        rho = np.r_[0.0, rng.uniform(0.0, 1.5, n), rng.uniform(0.2, 0.8)]
+        beta = np.r_[0.0, rng.uniform(0.0, 2e-6, n), rng.uniform(0.0, 2e-6)]
+        d = np.r_[0.0, rng.uniform(0.5, 30.0, n), 1.0]
+        for _ in range(3):                        # duplicate a random interior layer in place
+            i = int(rng.integers(1, len(d) - 1))
+            rho, beta, d = np.insert(rho, i, rho[i]), np.insert(beta, i, beta[i]), np.insert(d, i, d[i])
+        q = np.linspace(0.003, 0.6, 150)
+        a = PP.parratt_numba(q, 1.54, d, rho, beta)
+        b = PP.parratt_fast(q, 1.54, d, rho, beta)
+        worst = max(worst, float(np.max(np.abs(b - a) / a)))
+    check('parratt_fast = parratt_numba on 40 absorbing stacks with repeated layers', worst < 1e-10, 'max rel %.1e' % worst)
+    d2 = np.array([0.0, 20.0, 1.0]); r2 = np.array([0.0, 0.5, 0.3]); b2 = np.zeros(3)
+    d3 = np.array([0.0, 7.0, 13.0, 1.0]); r3 = np.array([0.0, 0.5, 0.5, 0.3]); b3 = np.zeros(4)
+    q = np.linspace(0.003, 0.6, 150)
+    e1 = np.max(np.abs(PP.parratt_fast(q, 1.54, d3, r3, b3) / PP.parratt_numba(q, 1.54, d2, r2, b2) - 1))
+    check('a layer split in two identical parts reflects as the whole layer (the merge is exact)', e1 < 1e-12, '%.1e' % e1)
+    wp, wr = 0.0, 0.0
+    q = np.linspace(0.005, 0.5, 120)               # through the critical edge (q_c ~ 0.022)
+    for K in (2, 12, 36):
+        gr = GR.Grid(K, 5.585, RT, RB, sig_hi=8.0)
+        for sig in (0.8, 3.5, 8.0):
+            g = gr.g_from_cells(np.clip(0.33 + 0.15 * rng.standard_normal(K), -0.1, 1.2))
+            wp = max(wp, float(np.max(np.abs(PP.slab_profile(gr.zs, gr.zpos, g, sig, RT) - gr.profile(g, sig)))))
+            qo = rng.uniform(-0.002, 0.002)
+            a = gr.parratt_rrf_ref(q, g, sig, qo)
+            wr = max(wr, float(np.max(np.abs(gr.parratt_rrf(q, g, sig, qo) - a) / a)))
+    check('slab_profile = Grid.profile (K 2..36, sigma 0.8..8)', wp < 1e-14, 'max |drho| %.1e' % wp)
+    check('Grid.parratt_rrf (fast) = parratt_rrf_ref (verbatim recursion) through the critical edge', wr < 1e-8,
+          'max rel %.1e (1-ulp density changes, amplified where R ~ 1e-12)' % wr)
+    gr = GR.Grid(36, 5.585, RT, RB, sig_hi=8.0)
+    g = gr.g_from_cells(np.clip(0.33 + 0.15 * rng.standard_normal(36), 0.0, 1.0))
+    qq = q[:80]
+    tm = []
+    for f in (gr.parratt_rrf_ref, gr.parratt_rrf):
+        f(qq, g, 3.5, 0.0)
+        t0 = time.time()
+        for _ in range(200):
+            f(qq, g, 3.5, 0.0)
+        tm.append((time.time() - t0) / 200)
+    check('the fast kernel is faster (K=36, 80 points)', tm[1] < tm[0],
+          '%.2f ms -> %.2f ms (x%.2f)' % (1e3 * tm[0], 1e3 * tm[1], tm[0] / tm[1]))
+
+
 if __name__ == '__main__':
     parts = _parts()
     res = None
@@ -1012,4 +1144,6 @@ if __name__ == '__main__':
     if 'P' in parts: part_P()
     if 'Q' in parts: part_Q()
     if 'R' in parts: part_R()
+    if 'S' in parts: part_S()
+    if 'T' in parts: part_T()
     sys.exit(finish())

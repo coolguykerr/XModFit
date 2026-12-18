@@ -11,14 +11,38 @@ compared with DECREMENT_TOL * max(1, chi2/nu).
 Step size: the objective is very stiff in the cell densities (unit-cube curvature ~1e7
 on real data), so the stencil is 1e-5 of each bound span. 1e-3 was measured to put
 cubic error into the gradient and make converged points look unconverged.
+
+Stall stop (2026-12-17): at large K the polish creeps along flat directions until its
+4000-iteration cap. On the DPPC fixture at K=36 it was within 0.006 of its final chi2 after
+30 % of its 267 s, and certified as converged there. ``polish`` therefore watches chi2 per
+iteration: once it has fallen by less than the decrement tolerance over ``stall`` iterations it
+runs the certificate, and stops if that already says converged (otherwise it carries on and
+checks again after another ``stall`` iterations). A Gauss-Newton (J^T J) decrement cannot
+stand in for the certificate: it stayed at 0.03..2 to the very end on the same polishes
+(saddle endpoints near the bounds), where the full-Hessian decrement was 1e-6.
 """
 import numpy as np
-from scipy.optimize import least_squares
+from scipy.optimize import least_squares, OptimizeResult
+from scipy.optimize._numdiff import approx_derivative
 
 from .grid import profiled_yscale, as_noise
 
 REL_STEP = 1e-5
 DECREMENT_TOL = 1e-3          # chi2 units
+STALL_ITERS = 100             # polish: check the certificate after this many iterations without
+                              # a chi2 drop of the decrement tolerance (0 = run to the tolerances)
+
+
+def decrement_tol(obj, chi2, n):
+    """The certificate's convergence tolerance: DECREMENT_TOL in units of max(1, chi2/nu)."""
+    nq = len(getattr(obj, 'q', ()))
+    return DECREMENT_TOL * (max(1.0, chi2 / max(nq - n, 1)) if nq else 1.0)
+
+
+class _Stalled(Exception):
+    def __init__(self, x, f, cert):
+        Exception.__init__(self, 'stalled and certified')
+        self.x, self.f, self.cert = x, f, cert
 
 
 class Objective(object):
@@ -34,8 +58,9 @@ class Objective(object):
     ``chi2`` is the TOTAL (what is minimised and certified); ``chi2_data`` the data part."""
 
     def __init__(self, q, r, e, grid, lo, hi, bandlimit=0.0, ys_bounds=(None, None), checkpoint=None,
-                 curvature=0.0):
+                 curvature=0.0, stall=STALL_ITERS):
         from .grid import unmeasured_band
+        self.stall = int(stall or 0)        # polish stall stop (see the module docstring); 0 = off
         # checkpoint(): called on every residual evaluation; the scan passes one that raises
         # Cancelled, so Cancel acts inside a long polish or certificate, not only between them
         self.checkpoint = checkpoint
@@ -140,11 +165,48 @@ def bounds_for(grid, settings):
     return lo, hi
 
 
-def polish(obj, u0, nfev=4000):
+def polish(obj, u0, nfev=4000, stall=None):
+    """Trust-region polish of ``obj`` from ``u0``. With ``stall`` iterations > 0 (default: the
+    objective's ``stall``) it stops early at a point the certificate already calls converged
+    (module docstring); the result then carries that certificate as ``cert`` and ``status`` 5.
+    The Jacobian is scipy's own 2-point estimate (same call, same steps), so up to the stop the
+    trajectory is identical to the plain least_squares call (checked bit for bit, K 24 and 36)."""
     span = obj.hi - obj.lo
     u0 = np.clip(np.asarray(u0, float), obj.lo + 1e-9 * span, obj.hi - 1e-9 * span)
-    return least_squares(obj.resid, u0, bounds=(obj.lo, obj.hi), method='trf', x_scale='jac',
-                         xtol=1e-12, ftol=1e-14, gtol=1e-12, max_nfev=nfev)
+    W = int(getattr(obj, 'stall', 0) if stall is None else stall)
+    kw = dict(bounds=(obj.lo, obj.hi), method='trf', x_scale='jac', xtol=1e-12, ftol=1e-14, gtol=1e-12,
+              max_nfev=nfev)
+    if W <= 0:
+        return least_squares(obj.resid, u0, **kw)
+    last = {}
+    c2 = []
+    nf = [0]
+    checked = [-W]
+
+    def fun(u):
+        nf[0] += 1
+        f = obj.resid(u)
+        last['x'], last['f'] = np.array(u, float), f
+        return f
+
+    def jac(u):
+        # least_squares asks for J at the point it has just evaluated (the accepted step)
+        f = last['f'] if ('x' in last and np.array_equal(last['x'], u)) else obj.resid(u)
+        i = len(c2)
+        c2.append(float(f @ f))
+        if i >= W and i - checked[0] >= W and c2[i - W] - c2[i] < decrement_tol(obj, c2[i], len(u)):
+            checked[0] = i
+            cert = certify(obj, u)
+            if cert['converged']:
+                raise _Stalled(np.array(u, float), f, cert)
+        return approx_derivative(obj.resid, u, method='2-point', f0=f, bounds=(obj.lo, obj.hi))
+
+    try:
+        return least_squares(fun, u0, jac=jac, **kw)
+    except _Stalled as s:
+        return OptimizeResult(x=s.x, fun=s.f, cost=0.5 * float(s.f @ s.f), cert=s.cert, status=5,
+                              success=True, nfev=nf[0], njev=len(c2),
+                              message='stalled for %d iterations at a certified point' % W)
 
 
 def fd_hessian(f, u, h):
@@ -271,8 +333,7 @@ def certify(obj, u, rel=REL_STEP):
     # nothing when chi2/nu is 100 (FD gradients carry noise in proportion to chi2 itself), and
     # the absolute 1e-3 left every K >= 10 polish on the Si/DOPC bilayer (chi2/N ~100)
     # "unconverged" at decrements of 0.03 (2026-12-14), so those minima were never accepted.
-    nq = len(getattr(obj, 'q', ()))
-    dec_tol = DECREMENT_TOL * (max(1.0, f0 / max(nq - n, 1)) if nq else 1.0)
+    dec_tol = decrement_tol(obj, f0, n)
     converged = bool(np.isfinite(dec) and abs(dec) <= dec_tol)
     return dict(label=label, eigmin=eigmin, cond=cond, null=null, H=H2, agree=agree,
                 gnorm=float(np.linalg.norm(gvec)), decrement=dec, converged=converged,
@@ -285,7 +346,7 @@ def polish_and_certify(obj, u0, max_saddle_steps=3, step=0.02):
     ``(u, chi2, cert, origin_note)``."""
     res = polish(obj, u0)
     u = res.x
-    cert = certify(obj, u)
+    cert = res.cert if 'cert' in res else certify(obj, u)
     note = ''
     n_steps = 0
     span = obj.hi - obj.lo

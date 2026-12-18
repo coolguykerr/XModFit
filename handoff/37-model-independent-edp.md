@@ -647,6 +647,36 @@ off.
     endpoints and clusters; no candidate there is a partner of another, so the profile skip is
     tested by marking a cluster mate). Before this, fixed-N parents were picked before any family
     was known, so a parent could be a partner of an earlier one and its family was redone.
+  - Polish stall stop (2026-12-17, user request after a film17 run sat at 43 % for 3 h). Measured
+    on DPPC, one random start at K=36 (n=38): each evaluation 1.9 ms (Parratt 1.66, profile
+    0.34, Fresnel ~0); the polish ran 139k evaluations / 267-361 s to its 4000-iteration cap,
+    ~97 % of them in the 2-point Jacobian; it was within 0.006 of its final chi2 after 30 % of
+    the time; the certificate (6 s) is not the cost. `certify.polish` now passes scipy's own
+    2-point Jacobian as a callable (same call, same steps: trajectory bit-identical, checked at
+    K 24 and 36) and watches chi2 per iteration; after `Settings.polish_stall` (100) iterations
+    with a drop below the decrement tolerance it runs the certificate and stops if that already
+    says converged (status 5, the certificate reused by `polish_and_certify`), else continues and
+    re-checks after another 100. K=36: first stall at 33 % of the time, certified (decrement
+    5e-7), chi2 +0.0045 over the capped endpoint, same label. K=24 converged on its own (no
+    stop). A Gauss-Newton decrement was tried first and REJECTED: it stayed at 0.03..2 to the
+    end (saddle endpoints near the bounds), where the full-Hessian decrement was 1e-6.
+    `polish_stall=0` restores the old behaviour exactly. Part S (9 checks; the DPPC scan at its
+    own K*=8 is unchanged on vs off: same K*, best AIC, 25 distinct, 58 accepted). Not yet
+    measured on a large-K real scan end to end. Other speed levers measured but NOT done:
+    parallel Jacobian columns or a process pool over starts (the scan is single-core), an
+    analytic Parratt Jacobian (the faster kernel is now done, next bullet).
+  - Fast Parratt kernel (2026-12-17, user request). `parratt.parratt_fast` + `slab_profile`, used
+    by `Grid.parratt_rrf` (every model evaluation); the verbatim XLayers copy `parratt_numba`
+    stays (part G) and `Grid.parratt_rrf_ref` is the model through it. Changes: each layer's k is
+    carried to the next interface (half the complex sqrt), exp(ikd) is one complex exp, layers
+    with EXACTLY equal (rho, beta) are merged (their Fresnel coefficient is exactly 0; on the
+    scan grids this is the saturated bulk padding: 44 of 565 slabs at sigma 3.5), and the slab
+    profile skips erf where |x| >= 6 (exactly +-1 in double) with math.erf elsewhere. Measured:
+    x1.5..1.8 per evaluation for K 2..60 (K=36: 1.65 -> 1.07 ms). Agreement: the recursion alone
+    1e-14 relative; through the profile up to 1e-10 relative, all of it at deep minima where
+    R ~ 1e-12 and a 1-ulp density change is amplified -- the reference's own rounding is the same
+    size there (second differences along a 1e-7 path: identical for both kernels, 6e-13..1e-9),
+    so finite-difference Hessians see no extra noise. Part T (7 checks).
 
 ## 7. Claims to verify (audit hooks)
 

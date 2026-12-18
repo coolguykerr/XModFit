@@ -64,7 +64,17 @@ class Grid(object):
         return self.rt + 0.5 * ((1.0 + erf(x)) * np.asarray(g, float)[None, :]).sum(1)
 
     def parratt_rrf(self, q, g, sigma, qoff=0.0):
-        """data(q) = R(q+qoff) / R_F(q) -- the XLayers / ``qoff_factor`` convention."""
+        """data(q) = R(q+qoff) / R_F(q) -- the XLayers / ``qoff_factor`` convention. Evaluated with
+        the fast kernel (``parratt.parratt_fast`` + ``slab_profile``); ``parratt_rrf_ref`` is the
+        same model through the verbatim XLayers recursion and ``profile``."""
+        rho = np.empty(len(self.zs) + 2)
+        rho[0], rho[-1] = self.rt, self.rb
+        rho[1:-1] = P.slab_profile(self.zs, self.zpos, np.ascontiguousarray(g, dtype=float), float(sigma), self.rt)
+        qq = np.ascontiguousarray(np.asarray(q, float) + qoff)
+        return P.parratt_fast(qq, self.lam, self._d, rho, self._beta) / \
+            P.fresnel(q, self.rt, self.rb, self.lam)
+
+    def parratt_rrf_ref(self, q, g, sigma, qoff=0.0):
         rho = np.concatenate([[self.rt], self.profile(g, sigma), [self.rb]])
         qq = np.ascontiguousarray(np.asarray(q, float) + qoff)
         return P.parratt_numba(qq, self.lam, self._d, rho, self._beta) / \
