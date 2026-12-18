@@ -43,6 +43,14 @@ S  polish stall stop (2026-12-17): with the stop never reached the polish is the
 T  fast Parratt kernel (2026-12-17): parratt_fast = the verbatim recursion on absorbing stacks
    with repeated layers; the merge of identical layers is exact; slab_profile = Grid.profile;
    Grid.parratt_rrf = parratt_rrf_ref through the critical edge; the fast path is faster.
+U  analytic Jacobian (2026-12-18): parratt_grad = Richardson differences (dR/drho, dR/dq) and
+   unchanged by merging frozen layers; Objective.jac = differences with each penalty, correlated
+   noise and a clipped scale; analytic default, old settings load with it; the polish ends
+   where the differenced one does; a DPPC scan picks the same K and best AIC, faster.
+V  certificate from the exact gradient (2026-12-18): the part H toys as residuals with a Jacobian
+   (saddle with its exact Hessian, minimum, flat, railed stiff minimum, the KKT cases); on a real
+   objective the same verdicts as the chi2-difference certificate, better step agreement, at most
+   4n+1 gradients; a DPPC scan gives the same K, best AIC and labels.
 
 Run:  "C:/Users/kerr/.conda/envs/cmc-py39/python.exe" validate_edpscan.py [--part ABC...]
 """
@@ -87,7 +95,7 @@ RT, RB = 0.0, 0.334
 def _parts():
     if '--part' in sys.argv:
         return set(sys.argv[sys.argv.index('--part') + 1].upper())
-    return set('ABCDEFGHIJKLMNOPQRST')
+    return set('ABCDEFGHIJKLMNOPQRSTUV')
 
 
 def part_A():
@@ -1126,6 +1134,254 @@ def part_T():
           '%.2f ms -> %.2f ms (x%.2f)' % (1e3 * tm[0], 1e3 * tm[1], tm[0] / tm[1]))
 
 
+def _rich_jac(f, u, lo, hi, rel=1e-3):
+    """Richardson-extrapolated central differences, column by column (error O(h^4))."""
+    u = np.asarray(u, float)
+    cols = []
+    for j in range(len(u)):
+        h = rel * (hi[j] - lo[j])
+
+        def c(hh):
+            a, b = u.copy(), u.copy()
+            a[j] += hh
+            b[j] -= hh
+            return (f(a) - f(b)) / (2.0 * hh)
+        cols.append((4.0 * c(h / 2) - c(h)) / 3.0)
+    return np.array(cols).T
+
+
+def _colrel(A, B):
+    return float(np.max(np.linalg.norm(A - B, axis=0) / np.maximum(np.linalg.norm(B, axis=0), 1e-300)))
+
+
+def part_U():
+    print('Part U: the analytic Jacobian (adjoint Parratt) against differences, and in the polish')
+    from edpscan import grid as GR, parratt as PP, certify as CE, results as RS, scan as SC
+    rng = np.random.default_rng(23)
+    # 1. the kernel on generic absorbing stacks: R = parratt_fast, dR/drho and dR/dq = differences
+    wr, wd, wq, wm = 0.0, 0.0, 0.0, 0.0
+    for t in range(12):
+        n = int(rng.integers(3, 25))
+        rho = np.r_[0.0, rng.uniform(0.0, 1.5, n), rng.uniform(0.2, 0.8)]
+        beta = np.r_[0.0, rng.uniform(0.0, 2e-6, n), rng.uniform(0.0, 2e-6)]
+        d = np.r_[0.0, rng.uniform(0.5, 30.0, n), 1.0]
+        q = np.linspace(0.01, 0.6, 60)
+        fr = np.zeros(len(d), dtype=np.bool_)
+        R, dR, dq = PP.parratt_grad(q, 1.54, d, rho, beta, fr)
+        wr = max(wr, float(np.max(np.abs(R / PP.parratt_fast(q, 1.54, d, rho, beta) - 1))))
+        fd = _rich_jac(lambda x: PP.parratt_fast(q, 1.54, d, x, beta), rho, np.zeros(len(rho)), np.ones(len(rho)),
+                      rel=1e-4)   # 1e-3: O(h^4) truncation 6e-7 on 30 A layers
+        wd = max(wd, _colrel(dR[:, 1:], fd[:, 1:]))
+        fq = np.diag(_rich_jac(lambda x: PP.parratt_fast(x, 1.54, d, rho, beta), q, q * 0, q * 0 + 1e-3))
+        wq = max(wq, float(np.linalg.norm(dq - fq) / np.linalg.norm(fq)))
+        # frozen runs of identical layers: merging them leaves every other derivative unchanged
+        i = int(rng.integers(1, len(d) - 1))
+        rho2, beta2, d2 = np.insert(rho, i, rho[i]), np.insert(beta, i, beta[i]), np.insert(d, i, d[i])
+        rho2, beta2, d2 = np.insert(rho2, i, rho[i]), np.insert(beta2, i, beta[i]), np.insert(d2, i, d[i])
+        fz = np.zeros(len(d2), dtype=np.bool_)
+        fz[i:i + 3] = True
+        Ra, dRa, dqa = PP.parratt_grad(q, 1.54, d2, rho2, beta2, np.zeros(len(d2), dtype=np.bool_))
+        Rb, dRb, dqb = PP.parratt_grad(q, 1.54, d2, rho2, beta2, fz)
+        keep = ~fz
+        wm = max(wm, float(np.max(np.abs(dRb[:, keep] - dRa[:, keep])) / np.max(np.abs(dRa[:, keep]))),
+                 float(np.max(np.abs(dqb - dqa)) / np.max(np.abs(dqa))), float(np.max(np.abs(Rb / Ra - 1))))
+    check('parratt_grad: R = parratt_fast (12 absorbing stacks)', wr < 1e-12, 'max rel %.1e' % wr)
+    check('parratt_grad: dR/drho = Richardson differences', wd < 1e-6, 'max column rel %.1e' % wd)
+    check('parratt_grad: dR/dq = Richardson differences', wq < 1e-6, 'rel %.1e' % wq)
+    check('parratt_grad: merging frozen identical layers changes no other derivative', wm < 1e-12, '%.1e' % wm)
+    # 2. the objective Jacobian in every configuration
+    q = np.linspace(0.015, 0.5, 90)
+    st = RS.Settings(rho_top=RT, rho_bottom=RB, rho_hi=SC.auto_rho_hi(RT, RB))
+    n = len(q)
+    A = rng.standard_normal((n, n)) * 0.1
+    cases = [('plain', {}), ('band-limit', dict(bandlimit=0.3)), ('curvature', dict(curvature=1.0)),
+             ('both penalties', dict(bandlimit=0.3, curvature=0.5)), ('correlated noise', dict(corr=True, bandlimit=0.2)),
+             ('scale clipped', dict(ys_bounds=(0.999, 1.0)))]
+    worst = {}
+    for K in (4, 14):
+        gr = GR.Grid(K, 5.0, RT, RB)
+        lo, hi = CE.bounds_for(gr, st)
+        g0 = gr.g_from_cells(np.clip(0.33 + 0.1 * rng.standard_normal(K), 0.05, 0.6))
+        r0 = gr.parratt_rrf(q, g0, 3.0, 2e-4)
+        e0 = 0.03 * r0
+        rd = r0 + e0 * rng.standard_normal(n)
+        for name, kw in cases:
+            kw = dict(kw)
+            noise = GR.Noise(C=np.diag(e0 ** 2) + (A @ A.T) * np.outer(e0, e0) / n) if kw.pop('corr', False) else e0
+            obj = CE.Objective(q, rd, noise, gr, lo, hi, ys_bounds=kw.pop('ys_bounds', (st.ys_lo, st.ys_hi)), **kw)
+            u = lo + (0.1 + 0.8 * rng.random(len(lo))) * (hi - lo)
+            err = _colrel(obj.jac(u), _rich_jac(obj.resid, u, lo, hi))
+            worst[name] = max(worst.get(name, 0.0), err)
+    for name, _ in cases:
+        check('Objective.jac = Richardson differences: %s (K 4, 14)' % name, worst[name] < 1e-6, 'max column rel %.1e' % worst[name])
+    # 3. switch, default, old settings
+    check('the polish Jacobian defaults to analytic (Settings, Objective)',
+          RS.Settings().polish_jacobian == 'analytic' == CE.JACOBIAN and obj.jacobian == 'analytic')
+    d = RS.Settings().to_dict()
+    d.pop('polish_jacobian')
+    check('settings saved before the analytic Jacobian load with it on', RS.Settings(**d).polish_jacobian == 'analytic')
+    try:
+        CE.Objective(q, rd, e0, gr, lo, hi, jacobian='exact')
+        bad = False
+    except ValueError:
+        bad = True
+    check('an unknown Jacobian name is refused', bad)
+    # 4. the polish: same endpoint as with differences, fewer evaluations
+    gr = GR.Grid(14, 5.0, RT, RB)
+    lo, hi = CE.bounds_for(gr, st)
+    obj_a = CE.Objective(q, rd, e0, gr, lo, hi)
+    obj_f = CE.Objective(q, rd, e0, gr, lo, hi, jacobian='fd')
+    same, worst_c = 0, 0.0
+    for t in range(4):
+        u0 = lo + rng.random(len(lo)) * (hi - lo)
+        a, f = CE.polish(obj_a, u0), CE.polish(obj_f, u0)
+        dc = abs(2 * a.cost - 2 * f.cost)
+        worst_c = max(worst_c, dc)
+        same += dc <= CE.decrement_tol(obj_a, 2 * f.cost, len(u0)) * 10
+    check('polish with the analytic Jacobian ends where the differenced one does (4 starts, K=14)', same == 4,
+          '%d/4 within 10x the decrement tolerance, max |dchi2| %.1e' % (same, worst_c))
+    path = os.path.join(FIXTURES, 'new_rrf.txt')
+    if not os.path.isfile(path):
+        print('    fixture missing (%s), the scan comparison of part U skipped' % path)
+        return
+    dd = np.loadtxt(path)
+    base = dict(rho_top=RT, rho_bottom=RB, audit_n=0, max_polish=60, exact_family=False)
+    t0 = time.time()
+    r_old = SC.run_scan(dd[:, 0], dd[:, 1], dd[:, 2], RS.Settings(polish_jacobian='fd', **base))
+    t_old = time.time() - t0
+    t0 = time.time()
+    r_new = SC.run_scan(dd[:, 0], dd[:, 1], dd[:, 2], RS.Settings(**base))
+    t_new = time.time() - t0
+    mo, mn = r_old.audit['model_order'], r_new.audit['model_order']
+    b_old = min(RS.ScanResult.aic(r_old.minima[i]) for i in r_old.accepted)
+    b_new = min(RS.ScanResult.aic(r_new.minima[i]) for i in r_new.accepted)
+    check('DPPC scan, analytic vs differenced Jacobian: same K*, kept K and best AIC',
+          mo['K_star'] == mn['K_star'] and mo['kept'] == mn['kept'] and abs(b_old - b_new) < 0.05,
+          'K* %d/%d, best AIC %.3f/%.3f, distinct %d/%d, accepted %d/%d, %.0f s / %.0f s'
+          % (mo['K_star'], mn['K_star'], b_old, b_new, len(r_old.reps), len(r_new.reps),
+             len(r_old.accepted), len(r_new.accepted), t_old, t_new))
+    # speed: one Jacobian, best of 5 (a wall-clock scan comparison is at the mercy of machine load)
+    gr = GR.Grid(36, 5.0, RT, RB)
+    lo, hi = CE.bounds_for(gr, st)
+    obj = CE.Objective(q, rd, e0, gr, lo, hi)
+    u = lo + (0.1 + 0.8 * rng.random(len(lo))) * (hi - lo)
+    f0 = obj.resid(u)
+    obj.jac(u)
+    ta, tf = [], []
+    for _ in range(5):
+        t0 = time.perf_counter(); obj.jac(u); ta.append(time.perf_counter() - t0)
+        t0 = time.perf_counter()
+        CE.approx_derivative(obj.resid, u, method='2-point', f0=f0, bounds=(lo, hi))
+        tf.append(time.perf_counter() - t0)
+    check('one analytic Jacobian is faster than 2-point differences (K=36, best of 5)', min(ta) < min(tf),
+          '%.1f ms vs %.1f ms' % (1e3 * min(ta), 1e3 * min(tf)))
+
+def part_V():
+    print('Part V: the certificate from the exact gradient (Hessian = differences of 2 J^T r)')
+    from edpscan import grid as GR, certify as CE, results as RS, scan as SC
+
+    class LS(object):
+        """Residual toy with an exact Jacobian: takes the exact-gradient certificate path."""
+        jacobian = 'analytic'
+
+        def __init__(s, r, J, lo=(-2, -2), hi=(2, 2)):
+            s._r, s._J, s.lo, s.hi = r, J, np.array(lo, float), np.array(hi, float)
+            s.njev = 0
+
+        def resid(s, u):
+            return np.asarray(s._r(u), float)
+
+        def jac(s, u):
+            s.njev += 1
+            return np.asarray(s._J(u), float)
+
+        def chi2(s, u):
+            r = s.resid(u)
+            return float(r @ r)
+    sad = LS(lambda u: [u[0], u[1] ** 2 - 0.5], lambda u: [[1.0, 0.0], [0.0, 2.0 * u[1]]])
+    check('a residual toy with jac takes the exact-gradient path; a chi2-only one does not',
+          CE.exact_gradient(sad) and not CE.exact_gradient(type('T', (), {'chi2': None})()))
+    c0 = CE.certify(sad, np.zeros(2))
+    He = np.diag([2.0, -2.0]) * 16.0                       # unit cube: span 4 on both axes
+    check('planted saddle -> SADDLE, Hessian = the exact one', c0['label'] == 'SADDLE' and
+          np.max(np.abs(c0['H'] - He)) / 32.0 < 1e-8, '%s max |dH| %.1e' % (c0['label'], np.max(np.abs(c0['H'] - He))))
+    check('planted minimum -> MIN', CE.certify(sad, np.array([0.0, 2 ** -0.5]))['label'] == 'MIN')
+    flat = LS(lambda u: [u[0] + u[1]], lambda u: [[1.0, 1.0]])
+    check('flat direction -> DEGENERATE', CE.certify(flat, np.zeros(2))['label'] == 'DEGENERATE')
+    cst = 1e6
+    sc = np.sqrt(cst)
+    stiff = lambda a: LS(lambda u: [sc * (u[0] + u[1] - a), u[1]], lambda u: [[sc, sc], [0.0, 1.0]])
+    cr = CE.certify(stiff(3.0), np.array([2.0, cst / (cst + 1.0)]))
+    check('railed stiff minimum: converged, no KKT excess', cr['label'] == 'MIN-BOUND' and cr['converged']
+          and abs(cr['decrement']) < 1e-6 and cr['kkt'] == 0.0, '%s dec %.3g kkt %.3g' % (cr['label'], cr['decrement'], cr['kkt']))
+    ck = CE.certify(stiff(1.0), np.array([2.0, -cst / (cst + 1.0)]))
+    check('railed point with descent along a coupled valley is not converged (KKT)',
+          not ck['converged'] and ck['kkt'] > 0.5 and ck['kkt_active'] == 1, 'dec %.3g kkt %.3g' % (ck['decrement'], ck['kkt']))
+    lin = lambda a: LS(lambda u: [u[0] - a, u[1]], lambda u: [[1.0, 0.0], [0.0, 1.0]])
+    ck2 = CE.certify(lin(1.0), np.array([2.0 - 1e-5, 0.0]))
+    check('railed point with an inward descent slope is not converged (KKT)', not ck2['converged'] and ck2['kkt'] > 0.1,
+          'dec %.3g kkt %.3g' % (ck2['decrement'], ck2['kkt']))
+    ok_ = CE.certify(lin(3.0), np.array([2.0, 0.0]))
+    check('railed point with an outward slope passes KKT', ok_['converged'] and ok_['kkt'] == 0.0,
+          'dec %.3g kkt %.3g' % (ok_['decrement'], ok_['kkt']))
+    # the real objective: same verdicts as the chi2-difference certificate, far better step agreement
+    rng = np.random.default_rng(29)
+    q = np.linspace(0.015, 0.5, 90)
+    st = RS.Settings(rho_top=RT, rho_bottom=RB, rho_hi=SC.auto_rho_hi(RT, RB))
+    gr = GR.Grid(14, 5.0, RT, RB)
+    lo, hi = CE.bounds_for(gr, st)
+    g0 = gr.g_from_cells(np.clip(0.33 + 0.1 * rng.standard_normal(14), 0.05, 0.6))
+    r0 = gr.parratt_rrf(q, g0, 3.0, 2e-4)
+    e0 = 0.03 * r0
+    obj = CE.Objective(q, r0 + e0 * rng.standard_normal(len(q)), e0, gr, lo, hi, ys_bounds=(None, None))
+    same, worst_dH, worst_ag, worst_old, nj, tn, to = 0, 0.0, 0.0, 0.0, [], 0.0, 0.0
+    for t in range(4):
+        u = CE.polish(obj, lo + rng.random(len(lo)) * (hi - lo), stall=0).x
+        j0 = obj.njev
+        t0 = time.time(); a = CE.certify(obj, u); tn += time.time() - t0
+        nj.append(obj.njev - j0)
+        obj.jacobian = 'fd'
+        t0 = time.time(); f = CE.certify(obj, u); to += time.time() - t0
+        obj.jacobian = 'analytic'
+        same += a['label'] == f['label'] and a['converged'] == f['converged']
+        fr = ~a['railed']
+        worst_dH = max(worst_dH, float(np.max(np.abs(a['H'] - f['H'])[np.ix_(fr, fr)]) / np.max(np.abs(a['H'][np.ix_(fr, fr)]))))
+        worst_ag, worst_old = max(worst_ag, a['agree']), max(worst_old, f['agree'])
+    n = len(lo)
+    check('real objective (K=14, scale free): same label and convergence as the chi2-difference certificate',
+          same == 4, '%d/4' % same)
+    check('... the two Hessians agree to the chi2-difference noise', worst_dH < 1e-4, 'max rel %.1e' % worst_dH)
+    check('... step agreement of the exact-gradient Hessian far better', worst_ag < 1e-6 and worst_ag < 0.01 * worst_old,
+          'agree %.1e (chi2 differences: %.1e)' % (worst_ag, worst_old))
+    check('... at most 4n + 1 gradients per certificate, and faster', max(nj) <= 4 * n + 1 and tn < to,
+          '%d gradients (n=%d), %.2f s vs %.2f s for 4' % (max(nj), n, tn, to))
+    path = os.path.join(FIXTURES, 'new_rrf.txt')
+    if not os.path.isfile(path):
+        print('    fixture missing (%s), the scan comparison of part V skipped' % path)
+        return
+    dd = np.loadtxt(path)
+    base = dict(rho_top=RT, rho_bottom=RB, audit_n=0, max_polish=60, exact_family=False)
+    orig = CE.exact_gradient
+    try:
+        CE.exact_gradient = lambda o: False
+        t0 = time.time()
+        r_old = SC.run_scan(dd[:, 0], dd[:, 1], dd[:, 2], RS.Settings(**base))
+        t_old = time.time() - t0
+    finally:
+        CE.exact_gradient = orig
+    t0 = time.time()
+    r_new = SC.run_scan(dd[:, 0], dd[:, 1], dd[:, 2], RS.Settings(**base))
+    t_new = time.time() - t0
+    mo, mn = r_old.audit['model_order'], r_new.audit['model_order']
+    b_old = min(RS.ScanResult.aic(r_old.minima[i]) for i in r_old.accepted)
+    b_new = min(RS.ScanResult.aic(r_new.minima[i]) for i in r_new.accepted)
+    lab = lambda r: sorted(m.label for m in r.minima)
+    check('DPPC scan, exact-gradient vs chi2-difference certificate: same K*, kept K, best AIC and labels',
+          mo['K_star'] == mn['K_star'] and mo['kept'] == mn['kept'] and abs(b_old - b_new) < 0.05 and lab(r_old) == lab(r_new),
+          'K* %d/%d, best AIC %.3f/%.3f, distinct %d/%d, accepted %d/%d, %.0f s / %.0f s'
+          % (mo['K_star'], mn['K_star'], b_old, b_new, len(r_old.reps), len(r_new.reps),
+             len(r_old.accepted), len(r_new.accepted), t_old, t_new))
+
 if __name__ == '__main__':
     parts = _parts()
     res = None
@@ -1149,4 +1405,6 @@ if __name__ == '__main__':
     if 'R' in parts: part_R()
     if 'S' in parts: part_S()
     if 'T' in parts: part_T()
+    if 'U' in parts: part_U()
+    if 'V' in parts: part_V()
     sys.exit(finish())

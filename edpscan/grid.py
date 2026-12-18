@@ -74,6 +74,39 @@ class Grid(object):
         return P.parratt_fast(qq, self.lam, self._d, rho, self._beta) / \
             P.fresnel(q, self.rt, self.rb, self.lam)
 
+    def parratt_rrf_jac(self, q, g, sigma, qoff=0.0):
+        """``parratt_rrf`` and its exact Jacobian in the objective's coordinates
+        u = [cells (K), sigma, qoff]: returns ``(m, J)``, J of shape (len(q), K+2).
+
+        Chain rule through the slab densities rho_s = rt + 0.5 sum_k (1 + erf(x_sk)) g_k,
+        x_sk = (z_s - z_k)/(sqrt(2) sigma), with the same saturation as ``slab_profile``
+        (erf = +-1 exactly where |x| >= 6, so those terms carry no derivative):
+        d rho_s / d cell_j = 0.5 (erf(x_sj) - erf(x_s,j+1)) (cell j raises g_j, lowers g_j+1);
+        d rho_s / d sigma = -sum_k g_k exp(-x_sk^2) x_sk / (sqrt(pi) sigma). A slab with every
+        |x| >= 6 is frozen (density independent of u), the flag ``parratt_grad`` merges on.
+        qoff shifts q: dm/dqoff = (dR/dq)(q + qoff) / R_F(q)."""
+        g = np.asarray(g, float)
+        s = float(sigma)
+        x = (self.zs[:, None] - self.zpos[None, :]) / (math.sqrt(2.0) * s)
+        live = np.abs(x) < 6.0
+        E = np.where(x >= 6.0, 1.0, np.where(x <= -6.0, -1.0, erf(np.where(live, x, 0.0))))
+        rho = np.empty(len(self.zs) + 2)
+        rho[0], rho[-1] = self.rt, self.rb
+        rho[1:-1] = self.rt + 0.5 * ((1.0 + E) @ g)
+        frozen = np.ones(len(rho), dtype=np.bool_)
+        frozen[1:-1] = ~live.any(1)
+        q = np.asarray(q, float)
+        qq = np.ascontiguousarray(q + qoff)
+        R, dRr, dRq = P.parratt_grad(qq, self.lam, self._d, rho, self._beta, frozen)
+        dRs = dRr[:, 1:-1]
+        gauss = np.where(live, np.exp(-x * x), 0.0) * (-x / (math.sqrt(math.pi) * s))
+        J = np.empty((len(q), self.K + 2))
+        J[:, :self.K] = dRs @ (0.5 * (E[:, :-1] - E[:, 1:]))
+        J[:, self.K] = dRs @ (gauss @ g)
+        J[:, self.K + 1] = dRq
+        RF = P.fresnel(q, self.rt, self.rb, self.lam)
+        return R / RF, J / RF[:, None]
+
     def parratt_rrf_ref(self, q, g, sigma, qoff=0.0):
         rho = np.concatenate([[self.rt], self.profile(g, sigma), [self.rb]])
         qq = np.ascontiguousarray(np.asarray(q, float) + qoff)

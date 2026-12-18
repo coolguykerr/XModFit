@@ -17,6 +17,9 @@ recursion and the same slab densities, computed with less work (part T checks th
   exactly rho_top / the same bulk value wherever every erf has saturated;
 * ``slab_profile`` skips the erf where |x| >= 6, where erf is exactly +-1 in double precision
   (scipy's and math's alike), and otherwise uses math.erf (agrees with scipy's to ~1 ulp).
+
+``parratt_grad`` (2026-12-18) is the same recursion with its exact derivatives (adjoint pass);
+``Grid.parratt_rrf_jac`` and ``certify.Objective.jac`` turn them into the polish's Jacobian.
 """
 import math
 import numpy as np
@@ -133,6 +136,94 @@ def slab_profile(zs, zpos, g, sigma, rt):
                 acc += (1.0 + math.erf(x)) * g[k]
         out[i] = rt + 0.5 * acc
     return out
+
+
+@njit(cache=False)
+def parratt_grad(q, lam, d, rho, beta, frozen):
+    """|r|^2 of the same recursion and its exact derivatives (2026-12-18), by one forward pass
+    and one reverse (adjoint) pass per q. Returns ``(R, dR/drho, dR/dq)``: R and dR/dq have one
+    entry per q; dR/drho is (Nq, Nl) with columns of 0 for the layers flagged ``frozen``.
+
+    The recursion is holomorphic in the wavevectors k_i = sqrt(q^2 - qc_i + i bf_i), so the
+    reverse pass carries complex adjoints d r / d k_i and dR/dqc_i = 2 Re(conj(r) dr/dk_i
+    dk_i/dqc_i), dk_i/dqc_i = -1/(2 k_i). q enters only through q^2 in every k_i, so
+    dR/d(q^2) = -sum_i dR/dqc_i over all layers (top medium and substrate included).
+
+    Merging: layers are merged only when equal AND both frozen (the caller's flag for a layer
+    whose density does not depend on any parameter -- the saturated bulk padding); a merged
+    layer's density derivative is never asked for, and its qc derivative still enters dR/dq."""
+    Nl = len(d)
+    f1 = 16.0 * np.pi * 2.818e-5
+    f2 = -32.0 * np.pi ** 2 / lam ** 2
+    qc = np.empty(Nl)
+    bf = np.empty(Nl)
+    dm = np.empty(Nl)
+    src = np.empty(Nl, np.int64)          # merged layer -> its (first) original layer
+    nmem = np.zeros(Nl, np.int64)         # original layers per merged layer
+    qc[0] = 0.0
+    bf[0] = f2 * beta[0]
+    dm[0] = d[0]
+    src[0] = 0
+    nmem[0] = 1
+    m = 1
+    for i in range(1, Nl):
+        qci = f1 * (rho[i] - rho[0])
+        bfi = f2 * beta[i]
+        if (i < Nl - 1 and m > 1 and frozen[i] and frozen[src[m - 1]] and qci == qc[m - 1]
+                and bfi == bf[m - 1]):
+            dm[m - 1] += d[i]
+            nmem[m - 1] += 1
+        else:
+            qc[m] = qci
+            bf[m] = bfi
+            dm[m] = d[i]
+            src[m] = i
+            nmem[m] = 1
+            m += 1
+    Nq = len(q)
+    R = np.empty(Nq)
+    dRdrho = np.zeros((Nq, Nl))
+    dRdq = np.empty(Nq)
+    k = np.empty(m, np.complex128)
+    X = np.empty(m, np.complex128)
+    fa = np.empty(m, np.complex128)
+    rin = np.empty(m, np.complex128)
+    dk = np.empty(m, np.complex128)
+    for j in range(Nq):
+        q2 = q[j] * q[j]
+        for i in range(m):
+            k[i] = np.sqrt(complex(q2 - qc[i], bf[i]))
+        # forward: the parratt_fast recursion, keeping each step's inputs
+        r = complex(0.0, 0.0)
+        for i in range(m - 1, 0, -1):
+            X[i] = (k[i - 1] - k[i]) / (k[i - 1] + k[i])
+            fa[i] = np.exp(1j * k[i] * dm[i])
+            rin[i] = r
+            r = (X[i] + r * fa[i]) / (1.0 + X[i] * r * fa[i])
+        R[j] = r.real * r.real + r.imag * r.imag
+        # reverse: a = d r_final / d (output of step i), from the top interface down
+        for i in range(m):
+            dk[i] = 0.0
+        a = complex(1.0, 0.0)
+        for i in range(1, m):
+            t = rin[i] * fa[i]
+            den = 1.0 + X[i] * t
+            den2 = den * den
+            gX = a * (1.0 - t * t) / den2           # d out / d X
+            gt = a * (1.0 - X[i] * X[i]) / den2     # d out / d (r_in f)
+            s2 = (k[i - 1] + k[i]) * (k[i - 1] + k[i])
+            dk[i - 1] += gX * 2.0 * k[i] / s2
+            dk[i] += -gX * 2.0 * k[i - 1] / s2 + gt * rin[i] * 1j * dm[i] * fa[i]
+            a = gt * fa[i]
+        cr = r.conjugate()
+        sq = 0.0
+        for i in range(m):
+            gi = 2.0 * (cr * (-dk[i] / (2.0 * k[i]))).real       # dR/dqc_i
+            sq += gi
+            if nmem[i] == 1:
+                dRdrho[j, src[i]] = f1 * gi
+        dRdq[j] = -2.0 * q[j] * sq
+    return R, dRdrho, dRdq
 
 
 def fresnel(q, rho_top, rho_bottom, lam):

@@ -58,6 +58,8 @@ class Settings:
     polish_stall: int = 100              # stop a polish once chi2 has stalled this many iterations AND the
                                          # certificate already passes (0 = run to the tight tolerances, the
                                          # behaviour before 2026-12-17)
+    polish_jacobian: str = 'analytic'    # the polish's Jacobian: 'analytic' (exact, adjoint Parratt) or 'fd'
+                                         # (scipy 2-point differences, the behaviour before 2026-12-18)
 
     def to_dict(self):
         return asdict(self)

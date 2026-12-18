@@ -20,6 +20,22 @@ runs the certificate, and stops if that already says converged (otherwise it car
 checks again after another ``stall`` iterations). A Gauss-Newton (J^T J) decrement cannot
 stand in for the certificate: it stayed at 0.03..2 to the very end on the same polishes
 (saddle endpoints near the bounds), where the full-Hessian decrement was 1e-6.
+
+Analytic Jacobian (2026-12-18): the polish's Jacobian is ``Objective.jac`` -- exact derivatives
+of every residual: the Parratt part by an adjoint pass through the recursion
+(``parratt.parratt_grad``) chained through the erf slab densities (``Grid.parratt_rrf_jac``),
+the profiled scale by its quotient rule (constant when clipped at a scale bound), and both
+penalties in closed form. It replaced scipy's 2-point differences, which cost n + 1 residual
+evaluations per iteration (~97 % of a polish). Agreement with Richardson-extrapolated central
+differences: ~1e-10 relative. ``jacobian='fd'`` (Settings.polish_jacobian) restores the old
+Jacobian, and the old certificate with it.
+
+Certificate from the exact gradient (2026-12-18): with the analytic Jacobian the certificate's
+Hessian is the difference of the exact gradient 2 J^T r (``_hessian_from_gradient``), not second
+differences of chi2. That is 4n gradient evaluations instead of ~2n^2 chi2 values, and the
+second differences' rounding error (~eps chi2 / h^2, the reason for the step-size compromise
+above) is gone: what is left is O(h^2) truncation, removed to O(h^4) by combining both steps.
+The gradient in the decrement and the KKT slopes of railed coordinates are exact.
 """
 import numpy as np
 from scipy.optimize import least_squares, OptimizeResult
@@ -31,6 +47,8 @@ REL_STEP = 1e-5
 DECREMENT_TOL = 1e-3          # chi2 units
 STALL_ITERS = 100             # polish: check the certificate after this many iterations without
                               # a chi2 drop of the decrement tolerance (0 = run to the tolerances)
+JACOBIANS = ('analytic', 'fd')
+JACOBIAN = 'analytic'         # polish Jacobian: Objective.jac, or scipy's 2-point differences
 
 
 def decrement_tol(obj, chi2, n):
@@ -58,9 +76,13 @@ class Objective(object):
     ``chi2`` is the TOTAL (what is minimised and certified); ``chi2_data`` the data part."""
 
     def __init__(self, q, r, e, grid, lo, hi, bandlimit=0.0, ys_bounds=(None, None), checkpoint=None,
-                 curvature=0.0, stall=STALL_ITERS):
+                 curvature=0.0, stall=STALL_ITERS, jacobian=JACOBIAN):
         from .grid import unmeasured_band
         self.stall = int(stall or 0)        # polish stall stop (see the module docstring); 0 = off
+        if jacobian not in JACOBIANS:
+            raise ValueError('jacobian must be one of %s, not %r' % (JACOBIANS, jacobian))
+        self.jacobian = jacobian            # the polish's Jacobian: 'analytic' (jac) or 'fd' (2-point)
+        self.njev = 0
         # checkpoint(): called on every residual evaluation; the scan passes one that raises
         # Cancelled, so Cancel acts inside a long polish or certificate, not only between them
         self.checkpoint = checkpoint
@@ -134,6 +156,46 @@ class Objective(object):
             parts.append(np.sqrt(self.curvature * len(self.q) * self._hc / self._Rref) * self._curv(u))
         return np.concatenate(parts) if len(parts) > 1 else rd
 
+    def jac(self, u):
+        """Exact Jacobian of ``resid`` (module docstring, "Analytic Jacobian")."""
+        self.njev += 1
+        if self.checkpoint is not None:
+            self.checkpoint()
+        u = np.asarray(u, float)
+        K = self.grid.K
+        n = K + 2
+        g, s, qo = self.unpack(u)
+        m, Jm = self.grid.parratt_rrf_jac(self.q, g, s, qo)
+        # profiled scale: ys = (mw.rw)/(mw.mw), clipped; a clipped scale is constant
+        mw, rw, Jw = self.noise.w(m), self.noise.w(self.r), self.noise.w(Jm)
+        den = float(mw @ mw)
+        ys_raw = float(mw @ rw / den) if den > 0 else 1.0
+        ys = self._ys(m)
+        dys = (rw @ Jw - 2.0 * ys_raw * (mw @ Jw)) / den if (den > 0 and ys == ys_raw) else np.zeros(n)
+        parts = [ys * Jw + np.outer(mw, dys)]
+        D = np.zeros((K + 1, K))                    # dg/dcell: cell j raises g_j and lowers g_j+1
+        D[np.arange(K), np.arange(K)] = 1.0
+        D[np.arange(1, K + 1), np.arange(K)] = -1.0
+        if len(self.qu):
+            G = self._Eu @ g
+            base = self._wu * np.exp(-0.5 * self.qu ** 2 * s ** 2) / abs(self.grid.contrast)
+            sy = np.sqrt(max(ys, 0.0))
+            Jt = np.zeros((len(self.qu), n), complex)
+            Jt[:, :K] = (base * sy)[:, None] * (self._Eu @ D)
+            Jt[:, K] = base * sy * (-self.qu ** 2 * s) * G
+            if sy > 0:
+                Jt += np.outer(base * (0.5 / sy) * G, dys)
+            parts.append(np.vstack([Jt.real, Jt.imag]))
+        if self.curvature > 0:
+            c = np.sqrt(self.curvature * len(self.q) * self._hc / self._Rref)
+            X = self._Xc
+            ex = np.exp(-0.5 * (X / s) ** 2) / np.sqrt(2 * np.pi)
+            Jc = np.zeros((len(self._zc), n))
+            Jc[:, :K] = c * ((ex * (-X / s ** 3)) @ D)
+            Jc[:, K] = c * ((-X * ex * (X * X / s ** 6 - 3.0 / s ** 4)) @ g)
+            parts.append(Jc)
+        return np.vstack(parts) if len(parts) > 1 else parts[0]
+
     def chi2(self, u):
         rr = self.resid(u)
         return float(rr @ rr)
@@ -169,15 +231,18 @@ def polish(obj, u0, nfev=4000, stall=None):
     """Trust-region polish of ``obj`` from ``u0``. With ``stall`` iterations > 0 (default: the
     objective's ``stall``) it stops early at a point the certificate already calls converged
     (module docstring); the result then carries that certificate as ``cert`` and ``status`` 5.
-    The Jacobian is scipy's own 2-point estimate (same call, same steps), so up to the stop the
-    trajectory is identical to the plain least_squares call (checked bit for bit, K 24 and 36)."""
+    The Jacobian is ``obj.jac`` (exact) when ``obj.jacobian == 'analytic'``, else scipy's own
+    2-point estimate -- with 'fd' the stall wrapper makes the same call with the same steps, so up
+    to the stop the trajectory is identical to the plain least_squares call (checked bit for bit,
+    K 24 and 36)."""
     span = obj.hi - obj.lo
     u0 = np.clip(np.asarray(u0, float), obj.lo + 1e-9 * span, obj.hi - 1e-9 * span)
     W = int(getattr(obj, 'stall', 0) if stall is None else stall)
+    analytic = getattr(obj, 'jacobian', 'fd') == 'analytic'
     kw = dict(bounds=(obj.lo, obj.hi), method='trf', x_scale='jac', xtol=1e-12, ftol=1e-14, gtol=1e-12,
               max_nfev=nfev)
     if W <= 0:
-        return least_squares(obj.resid, u0, **kw)
+        return least_squares(obj.resid, u0, jac=obj.jac if analytic else '2-point', **kw)
     last = {}
     c2 = []
     nf = [0]
@@ -199,6 +264,8 @@ def polish(obj, u0, nfev=4000, stall=None):
             cert = certify(obj, u)
             if cert['converged']:
                 raise _Stalled(np.array(u, float), f, cert)
+        if analytic:
+            return obj.jac(u)
         return approx_derivative(obj.resid, u, method='2-point', f0=f, bounds=(obj.lo, obj.hi))
 
     try:
@@ -244,6 +311,49 @@ def fd_hessian_railed(f, u, uc, h, railed):
     return H
 
 
+def exact_gradient(obj):
+    """True when ``obj`` supplies an exact Jacobian the certificate may use (``Objective`` with
+    jacobian='analytic'); objectives with only ``chi2`` (and 'fd') get the chi2-difference path."""
+    return getattr(obj, 'jacobian', 'fd') == 'analytic' and hasattr(obj, 'jac') and hasattr(obj, 'resid')
+
+
+def unit_gradient(obj, u):
+    """chi2 and its exact gradient in the unit cube: d chi2/du = 2 J^T r, times the bound span."""
+    r = obj.resid(u)
+    return float(r @ r), 2.0 * (obj.jac(u).T @ r) * (obj.hi - obj.lo)
+
+
+def _hessian_from_gradient(obj, u, h1, h2, railed, sgn):
+    """Unit-cube Hessian by differences of the exact gradient (2026-12-18).
+
+    Column i is the derivative of the exact gradient along u_i: a central difference for a free
+    coordinate, the second-order one-sided inward difference (-3 g0 + 4 g(h) - g(2h)) / 2h for a
+    railed one -- every stencil point is inside the box, and every column is taken at ``u`` itself
+    (no inward-shifted copy). Each step size gives an O(h^2) estimate; the result is their
+    Richardson combination (4 H(h2) - H(h1)) / 3, symmetrised, and ``agree`` is the relative
+    difference of the two estimates over the whole matrix. Returns ``(H, agree, g0, chi2)``."""
+    n = len(u)
+    span = obj.hi - obj.lo
+    f0, g0 = unit_gradient(obj, u)
+
+    def hess(h):
+        H = np.empty((n, n))
+        for i in range(n):
+            hu = h[i] / span[i]
+            ei = np.zeros(n); ei[i] = h[i]
+            if railed[i]:
+                s = sgn[i]
+                g1 = unit_gradient(obj, u + s * ei)[1]
+                g2 = unit_gradient(obj, u + 2.0 * s * ei)[1]
+                H[:, i] = s * (-3.0 * g0 + 4.0 * g1 - g2) / (2.0 * hu)
+            else:
+                H[:, i] = (unit_gradient(obj, u + ei)[1] - unit_gradient(obj, u - ei)[1]) / (2.0 * hu)
+        return 0.5 * (H + H.T)
+    Ha, Hb = hess(h1), hess(h2)
+    agree = float(np.max(np.abs(Ha - Hb)) / max(np.max(np.abs(Hb)), 1e-300))
+    return (4.0 * Hb - Ha) / 3.0, agree, g0, f0
+
+
 def certify(obj, u, rel=REL_STEP):
     """Full-Hessian certificate at ``u``. Returns a dict (see keys below).
 
@@ -253,7 +363,14 @@ def certify(obj, u, rel=REL_STEP):
     the free coordinates and a fake decrement of 2e-3..7e-3 into every endpoint with a cell on
     the density window (f7/hTIM4 exact partners: true decrement ~1e-7, measured by taking the
     Newton step). Those endpoints were never certified, so dense-film accepted sets and exact
-    families were undercounted."""
+    families were undercounted.
+
+    With an exact gradient (``exact_gradient(obj)``, the scan's default since 2026-12-18) the
+    Hessian is differenced from that gradient (``_hessian_from_gradient``: 4n gradients instead of
+    ~2n^2 chi2 values, and no second differences of chi2 itself), the gradient and the railed
+    coordinates' KKT slopes are exact, and ``agree`` compares the two step sizes over the whole
+    matrix. Otherwise (``chi2``-only objectives, jacobian='fd') everything is differenced from chi2
+    as before."""
     from fastscan.modes import classify
     u = np.asarray(u, float)
     n = len(u)
@@ -262,22 +379,27 @@ def certify(obj, u, rel=REL_STEP):
     h2 = 0.5 * h1
     room = np.minimum(u - obj.lo, obj.hi - u)
     railed = room < 4.0 * h1
-    # stencils along a railed coordinate must stay inside the box: only those use a copy of the
-    # point shifted inward; everything a free coordinate needs is evaluated at u (free
-    # coordinates have room >= 4 h1, so their own stencils stay inside)
-    uc = np.where(railed, np.clip(u, obj.lo + 2.0 * h1, obj.hi - 2.0 * h1), u)
-    S = np.diag(span)
-    H2 = S @ fd_hessian_railed(obj.chi2, u, uc, h2, railed) @ S
-    # step-size agreement on the diagonal only (2n extra evaluations instead of 2n^2)
-    f0 = obj.chi2(u)
-    f0c = obj.chi2(uc) if railed.any() else f0
-    d1 = np.empty(n)
-    for i in range(n):
-        base, fb = (uc, f0c) if railed[i] else (u, f0)
-        ei = np.zeros(n); ei[i] = h1[i]
-        d1[i] = (obj.chi2(base + ei) - 2.0 * fb + obj.chi2(base - ei)) / h1[i] ** 2 * span[i] ** 2
-    agree = float(np.max(np.abs(d1 - np.diag(H2))) / max(np.max(np.abs(np.diag(H2))), 1e-300))
+    # every stencil stays inside the box: free coordinates have room >= 4 h1 for their own
+    # stencils. Railed ones: with the exact gradient, one-sided inward columns at u itself; on the
+    # chi2-difference path, stencils at a copy of the point shifted inward (only those)
+    sgn = np.where(u - obj.lo <= obj.hi - u, 1.0, -1.0)        # inward direction
     free = ~railed
+    if exact_gradient(obj):
+        H2, agree, gvec, f0 = _hessian_from_gradient(obj, u, h1, h2, railed, sgn)
+    else:
+        uc = np.where(railed, np.clip(u, obj.lo + 2.0 * h1, obj.hi - 2.0 * h1), u)
+        S = np.diag(span)
+        H2 = S @ fd_hessian_railed(obj.chi2, u, uc, h2, railed) @ S
+        # step-size agreement on the diagonal only (2n extra evaluations instead of 2n^2)
+        f0 = obj.chi2(u)
+        f0c = obj.chi2(uc) if railed.any() else f0
+        d1 = np.empty(n)
+        for i in range(n):
+            base, fb = (uc, f0c) if railed[i] else (u, f0)
+            ei = np.zeros(n); ei[i] = h1[i]
+            d1[i] = (obj.chi2(base + ei) - 2.0 * fb + obj.chi2(base - ei)) / h1[i] ** 2 * span[i] ** 2
+        agree = float(np.max(np.abs(d1 - np.diag(H2))) / max(np.max(np.abs(np.diag(H2))), 1e-300))
+        gvec = None
     if free.any():
         label, eigmin, cond, null_free = classify(H2[np.ix_(free, free)])
     else:
@@ -287,22 +409,23 @@ def certify(obj, u, rel=REL_STEP):
         null = np.zeros(n); null[free] = null_free
     if railed.any() and not label.endswith('-BOUND'):
         label = label + '-BOUND'
-    gvec = np.zeros(n)
-    for i in range(n):
-        if railed[i]:
-            continue
-        ei = np.zeros(n); ei[i] = h2[i]
-        gvec[i] = (obj.chi2(u + ei) - obj.chi2(u - ei)) / (2.0 * h2[i]) * span[i]
+    if gvec is None:
+        gvec = np.zeros(n)
+        for i in range(n):
+            if railed[i]:
+                continue
+            ei = np.zeros(n); ei[i] = h2[i]
+            gvec[i] = (obj.chi2(u + ei) - obj.chi2(u - ei)) / (2.0 * h2[i]) * span[i]
     # Decrement with KKT on the railed coordinates. A bound is active only if chi2 does not fall
     # inward; a railed coordinate with an inward descent slope (curvature-corrected one-sided
     # difference from u) joins the free set. The Newton decrement is then taken over that active
     # set with the full Hessian -- a per-coordinate test misses descent along a stiff coupled
     # valley -- and a railed coordinate whose Newton step points outward is dropped again.
-    sgn = np.where(u - obj.lo <= obj.hi - u, 1.0, -1.0)        # inward direction
-    for i in np.where(railed)[0]:
-        ei = np.zeros(n); ei[i] = sgn[i] * h2[i]
-        hu = h2[i] / span[i]
-        gvec[i] = sgn[i] * (obj.chi2(u + ei) - f0 - 0.5 * H2[i, i] * hu * hu) / hu
+    if not exact_gradient(obj):
+        for i in np.where(railed)[0]:
+            ei = np.zeros(n); ei[i] = sgn[i] * h2[i]
+            hu = h2[i] / span[i]
+            gvec[i] = sgn[i] * (obj.chi2(u + ei) - f0 - 0.5 * H2[i, i] * hu * hu) / hu
     act = free | (railed & (sgn * gvec < 0))
     dec = np.nan
     dec_free = np.nan

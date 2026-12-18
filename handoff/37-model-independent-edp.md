@@ -663,8 +663,8 @@ off.
     `polish_stall=0` restores the old behaviour exactly. Part S (9 checks; the DPPC scan at its
     own K*=8 is unchanged on vs off: same K*, best AIC, 25 distinct, 58 accepted). Not yet
     measured on a large-K real scan end to end. Other speed levers measured but NOT done:
-    parallel Jacobian columns or a process pool over starts (the scan is single-core), an
-    analytic Parratt Jacobian (the faster kernel is now done, next bullet).
+    a process pool over starts (the scan is single-core). The faster kernel, the analytic
+    Jacobian and the exact-gradient certificate are now done (bullets below).
   - Fast Parratt kernel (2026-12-17, user request). `parratt.parratt_fast` + `slab_profile`, used
     by `Grid.parratt_rrf` (every model evaluation); the verbatim XLayers copy `parratt_numba`
     stays (part G) and `Grid.parratt_rrf_ref` is the model through it. Changes: each layer's k is
@@ -686,6 +686,50 @@ off.
     looked for. With the fix all of them run in the fork: ALL PASS (144 checks, previously 115).
     The stock count (145) is unchanged; the one-check difference is the stock-only and fork-only
     parts (0, the host checks, the sidecar checks of K), as before.
+  - Analytic Jacobian (2026-12-18, user request). `Objective.jac` gives exact derivatives of
+    every residual, and the polish uses it (`Settings.polish_jacobian`, default 'analytic';
+    'fd' brings back scipy's 2-point differences and the old certificate with them).
+    `parratt.parratt_grad` runs the `parratt_fast` recursion forward, then an adjoint pass. The
+    recursion is holomorphic in the k_i, so complex adjoints give dR/dqc_i, and dR/dq =
+    -2q sum_i dR/dqc_i. It merges only layers that are both equal and frozen (no density
+    derivative: every erf saturated). `Grid.parratt_rrf_jac` chains through the slab densities:
+    d rho/d cell_j = 0.5 (erf_j - erf_j+1), plus a closed form for sigma, with the same |x| >= 6
+    saturation. `Objective.jac` adds the profiled scale (quotient rule; zero when clipped) and
+    both penalties in closed form. Agreement with Richardson-extrapolated central differences:
+    about 1e-9 relative per column in every configuration (penalties, correlated noise, clipped
+    scale). The 1e-7 that plain central differences show on qoff is their own truncation.
+    Measured on DPPC: one K=36 Jacobian 2.9 ms against 37 ms (39 residuals); polish K=36 55 s
+    -> 5.5 s, K=24 13-22 s -> 2-3 s, K=12 x3-5. Endpoints are identical at K=12. At K=24/36 they
+    sit on the flat valleys with chi2 1e-4 lower, and the analytic polishes converged by xtol
+    where the 2-point ones needed the stall stop. DPPC scan at its K*=8: identical (K*, kept K,
+    best AIC, 25 distinct, 58 accepted), 56 s -> 31 s. Part U (18 checks).
+  - Certificate from the exact gradient (2026-12-18, user choice of "option A" over a fully
+    analytic Hessian, which would cost about the same and give accuracy the labels cannot use).
+    With an exact Jacobian, `certify` builds its Hessian from differences of the exact gradient
+    2 J^T r (`_hessian_from_gradient`), not from second differences of chi2. Free columns use
+    central differences, railed columns the second-order one-sided inward difference at u
+    itself. Each step size gives an estimate; the two are Richardson-combined and symmetrised,
+    and `agree` now compares them over the whole matrix. The decrement's gradient and the railed
+    KKT slopes are exact. The cost is 4n+1 gradients instead of ~2n^2 chi2 values. chi2-only
+    objectives (the part H toys) and jacobian='fd' keep the old path. Measured on DPPC endpoints
+    (K 8-36): same labels and convergence as the old certificate on all 9, and step agreement
+    1e-9 where the old one gave 1e-6 (smooth points). Certificate time K=8 0.11 -> 0.05 s, K=36
+    6.2 -> 1.1 s. K=36 polish_and_certify, same process: 66 s (old certificate) -> 33 s; the
+    polishes dominate again. DPPC scan identical, labels included. Part V (15 checks).
+  - **Finding (2026-12-18): saddle labels at large K come from the scale-bound kink.** At K=24
+    and 36 the DPPC polishes end with the profiled scale clipped at ys_hi = 1.1 (raw value
+    1.1 + 8e-6 / 3e-6). There chi2 is C1 but not C2: on the clipped side the Hessian has ys
+    fixed; on the free side it is the profiled one, which is lower by a rank-1 term. A stencil
+    longer than the distance to the kink mixes the two. The certificate's label then depends on
+    the step: SADDLE-BOUND at rel 1e-5..1e-4, MIN-BOUND / DEGENERATE-BOUND at rel 1e-6 (where
+    agreement drops to 1e-8), for the old and new certificate alike. `agree` ~ 1e-2 is the
+    symptom. In the joint (u, ys) space the point is a strict constrained minimum, but only
+    within a neighbourhood ~1e-5 wide, because the scale's multiplier is proportional to the
+    8e-6 overshoot. Saddle descent does find lower chi2 from it (K=36: 20.7802 -> 20.7647), so
+    SADDLE is the practically useful verdict, but it comes from the step size, not by design.
+    Not fixed. The natural fix is to certify in (u, ys) with ys as an explicit bounded
+    coordinate (the railed/KKT machinery then handles it), plus an explicit rule for
+    near-degenerate multipliers.
 
 ## 7. Claims to verify (audit hooks)
 
