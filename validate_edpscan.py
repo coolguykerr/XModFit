@@ -51,6 +51,10 @@ V  certificate from the exact gradient (2026-12-18): the part H toys as residual
    (saddle with its exact Hessian, minimum, flat, railed stiff minimum, the KKT cases); on a real
    objective the same verdicts as the chi2-difference certificate, better step agreement, at most
    4n+1 gradients; a DPPC scan gives the same K, best AIC and labels.
+W  process pool (2026-12-18): auto worker count; old settings load with it; pooled polishes and
+   pooled exact-family inversions = serial bit for bit; a DPPC scan with audit and families and
+   the family stage on a saved result = serial bit for bit; Cancel inside a pooled batch is
+   immediate and leaves no worker running.
 
 Run:  "C:/Users/kerr/.conda/envs/cmc-py39/python.exe" validate_edpscan.py [--part ABC...]
 """
@@ -95,7 +99,7 @@ RT, RB = 0.0, 0.334
 def _parts():
     if '--part' in sys.argv:
         return set(sys.argv[sys.argv.index('--part') + 1].upper())
-    return set('ABCDEFGHIJKLMNOPQRSTUV')
+    return set('ABCDEFGHIJKLMNOPQRSTUVW')
 
 
 def part_A():
@@ -788,7 +792,7 @@ def part_P():
 
     def prog(f, msg):
         ev['fr'].append(f)
-        if ev['t_first'] is None and 'polish + certify start' in msg:
+        if ev['t_first'] is None and 'polish + certify' in msg:   # a batch of polishes has started
             ev['t_first'] = time.time()
 
     def canc():
@@ -1382,6 +1386,98 @@ def part_V():
           % (mo['K_star'], mn['K_star'], b_old, b_new, len(r_old.reps), len(r_new.reps),
              len(r_old.accepted), len(r_new.accepted), t_old, t_new))
 
+def part_W():
+    print('Part W: the process pool over polish starts (results identical to serial, cancel, cleanup)')
+    import multiprocessing as mp
+    from dataclasses import replace as _replace
+    from edpscan import grid as GR, certify as CE, results as RS, scan as SC, workers as WK, exact as EX
+    n_auto = WK.resolve_workers(0)
+    check('workers: 0 = auto (cores - 1, at most %d), N = N; the default is auto' % WK.AUTO_MAX,
+          n_auto == max(1, min(WK.AUTO_MAX, (os.cpu_count() or 2) - 1)) and WK.resolve_workers(3) == 3
+          and RS.Settings().workers == 0, 'auto = %d' % n_auto)
+    d = RS.Settings().to_dict()
+    d.pop('workers')
+    check('settings saved before the pool load with it (auto)', RS.Settings(**d).workers == 0)
+    # a batch of polishes: pool = serial, task order kept
+    rng = np.random.default_rng(31)
+    q = np.linspace(0.015, 0.5, 90)
+    st = RS.Settings(rho_top=RT, rho_bottom=RB, rho_hi=SC.auto_rho_hi(RT, RB))
+    gr = GR.Grid(10, 5.0, RT, RB)
+    g0 = gr.g_from_cells(np.clip(0.33 + 0.1 * rng.standard_normal(10), 0.05, 0.6))
+    r0 = gr.parratt_rrf(q, g0, 3.0, 2e-4)
+    e0 = 0.03 * r0
+    rd = r0 + e0 * rng.standard_normal(len(q))
+    noise = GR.Noise(e=e0)
+    objective = lambda K, c: WK.make_objective(q, rd, noise, st, 5.0, K, c, None)
+    lo, hi = CE.bounds_for(gr, st)
+    tasks = [(10, 0.0, lo + rng.random(len(lo)) * (hi - lo)) for _ in range(6)]
+    spec = dict(q=q, r=rd, noise=noise, st=st, dz=5.0)
+    ser = WK.Polisher(spec, 1, lambda: None).run(objective, tasks)
+    pol = WK.Polisher(spec, 3, lambda: None)
+    try:
+        par = pol.run(objective, tasks)
+    finally:
+        pol.close()
+    same = all(np.array_equal(a[0], b[0]) and a[1] == b[1] and a[2]['label'] == b[2]['label']
+               and np.array_equal(a[2]['H'], b[2]['H']) for a, b in zip(ser, par))
+    check('6 polishes in 3 workers = the same 6 serially, in task order, bit for bit', same and len(par) == 6)
+    # the exact family: the batched inversions (pool) = the one-by-one loop
+    u = CE.polish(objective(10, 0.0), tasks[0][2], stall=0).x
+    gg, sg, qg = objective(10, 0.0).unpack(u)
+    fa = EX.family(gr, gg, sg, qg, q, rd, e0, st.rho_lo, st.rho_hi, (st.sig_lo, st.sig_hi), max_units=4)
+    pol = WK.Polisher(spec, 3, lambda: None)
+    try:
+        fb = EX.family(gr, gg, sg, qg, q, rd, e0, st.rho_lo, st.rho_hi, (st.sig_lo, st.sig_hi), max_units=4,
+                       invert_many=pol.invert_many)
+    finally:
+        pol.close()
+    same = len(fa['members']) == len(fb['members']) and all(
+        a['pattern'] == b['pattern'] and np.array_equal(a['cells'], b['cells']) and a['resid'] == b['resid']
+        for a, b in zip(fa['members'], fb['members']))
+    check('exact family with pooled inversions = the serial loop, bit for bit', same,
+          '%d patterns' % fa['n_patterns'])
+    path = os.path.join(FIXTURES, 'new_rrf.txt')
+    if not os.path.isfile(path):
+        print('    fixture missing (%s), the scan checks of part W skipped' % path)
+        return
+    dd = np.loadtxt(path)
+    base = dict(rho_top=RT, rho_bottom=RB, audit_n=8, max_polish=60, exact_family=True, family_parents=1)
+    t0 = time.time()
+    ra = SC.run_scan(dd[:, 0], dd[:, 1], dd[:, 2], RS.Settings(workers=1, **base))
+    ta = time.time() - t0
+    t0 = time.time()
+    rb = SC.run_scan(dd[:, 0], dd[:, 1], dd[:, 2], RS.Settings(workers=4, **base))
+    tb = time.time() - t0
+    same = (len(ra.minima) == len(rb.minima) and all(
+        np.array_equal(a.g, b.g) and a.chi2 == b.chi2 and a.label == b.label and a.origin == b.origin
+        and a.family == b.family for a, b in zip(ra.minima, rb.minima)) and ra.accepted == rb.accepted
+        and ra.reps == rb.reps)
+    check('DPPC scan (audit + exact family) with 4 workers = serial, every minimum bit for bit', same,
+          '%d minima, %d accepted; %.0f s serial, %.0f s with 4 workers' % (len(rb.minima), len(rb.accepted), ta, tb))
+    print('    (timings in the line above are informational)')
+    rs = _replace(ra, settings=_replace(ra.settings, workers=1))
+    fa_, fb_ = SC.add_exact_families(rs, parents=2), SC.add_exact_families(_replace(rs, settings=_replace(rs.settings, workers=4)), parents=2)
+    same = len(fa_.minima) == len(fb_.minima) and all(np.array_equal(a.g, b.g) and a.label == b.label
+                                                    for a, b in zip(fa_.minima, fb_.minima)) and fa_.accepted == fb_.accepted
+    check('exact families on a saved result: 4 workers = serial', same, '%d minima' % len(fb_.minima))
+    # cancel inside a pooled batch: prompt, and no worker left behind
+    flag = dict(t=None)
+
+    def prog(f, msg):
+        if flag['t'] is None and 'polish + certify' in msg and 'done' in msg:
+            flag['t'] = time.time()
+    lat = None
+    try:
+        SC.run_scan(dd[:, 0], dd[:, 1], dd[:, 2], RS.Settings(workers=4, **base), progress=prog,
+                    cancel=lambda: flag['t'] is not None)
+    except SC.Cancelled:
+        lat = time.time() - flag['t']
+    time.sleep(1.5)
+    alive = len(mp.active_children())
+    check('Cancel during a pooled batch stops the scan at once and leaves no worker running',
+          lat is not None and lat < 1.0 and alive == 0,
+          'stopped %s s after the request, %d workers alive 1.5 s later' % ('%.2f' % lat if lat is not None else '-', alive))
+
 if __name__ == '__main__':
     parts = _parts()
     res = None
@@ -1407,4 +1503,5 @@ if __name__ == '__main__':
     if 'T' in parts: part_T()
     if 'U' in parts: part_U()
     if 'V' in parts: part_V()
+    if 'W' in parts: part_W()
     sys.exit(finish())

@@ -60,6 +60,8 @@ class Settings:
                                          # behaviour before 2026-12-17)
     polish_jacobian: str = 'analytic'    # the polish's Jacobian: 'analytic' (exact, adjoint Parratt) or 'fd'
                                          # (scipy 2-point differences, the behaviour before 2026-12-18)
+    workers: int = 0                     # processes polishing independent starts in parallel (edpscan.workers):
+                                         # 0 = auto (cores - 1, at most 16), 1 = serial in the calling process
 
     def to_dict(self):
         return asdict(self)

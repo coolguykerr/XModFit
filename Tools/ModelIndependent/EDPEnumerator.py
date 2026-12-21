@@ -425,6 +425,12 @@ class EDPEnumerator(QDialog):
         f.addRow('audit starts / K', self.auditSpin)
         self.polishSpin = QSpinBox(); self.polishSpin.setRange(10, 5000); self.polishSpin.setValue(600)
         f.addRow('max members polished', self.polishSpin)
+        self.workersSpin = QSpinBox(); self.workersSpin.setRange(0, 256); self.workersSpin.setValue(0)
+        self.workersSpin.setSpecialValueText('auto')
+        self.workersSpin.setToolTip('processes that polish independent starts in parallel (model-order starts, '
+                                    'enumeration, audit, exact-family patterns). auto = cores - 1, at most 16; '
+                                    '1 = serial. Results are identical for any number; workers take ~3 s to start.')
+        f.addRow('worker processes', self.workersSpin)
         self.lateralCombo = QComboBox()
         for _, t in LATERAL:
             self.lateralCombo.addItem(t)
@@ -610,6 +616,7 @@ class EDPEnumerator(QDialog):
                                qoff_max=self.qoffSpin.value(), rho_lo=self.rhoLo.value(), rho_hi=self.rhoHi.value(),
                                accept_T=self.acceptSpin.value(), dedup_tol=self.tolSpin.value(),
                                audit_n=self.auditSpin.value(), max_polish=self.polishSpin.value(),
+                               workers=self.workersSpin.value(),
                                lateral=LATERAL[self.lateralCombo.currentIndex()][0])
 
     # ================================================================ running ======

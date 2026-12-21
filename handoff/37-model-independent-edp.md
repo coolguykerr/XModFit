@@ -663,8 +663,8 @@ off.
     `polish_stall=0` restores the old behaviour exactly. Part S (9 checks; the DPPC scan at its
     own K*=8 is unchanged on vs off: same K*, best AIC, 25 distinct, 58 accepted). Not yet
     measured on a large-K real scan end to end. Other speed levers measured but NOT done:
-    a process pool over starts (the scan is single-core). The faster kernel, the analytic
-    Jacobian and the exact-gradient certificate are now done (bullets below).
+    none left on the list. The faster kernel, the analytic Jacobian, the exact-gradient
+    certificate and the process pool are now done (bullets below).
   - Fast Parratt kernel (2026-12-17, user request). `parratt.parratt_fast` + `slab_profile`, used
     by `Grid.parratt_rrf` (every model evaluation); the verbatim XLayers copy `parratt_numba`
     stays (part G) and `Grid.parratt_rrf_ref` is the model through it. Changes: each layer's k is
@@ -730,6 +730,39 @@ off.
     Not fixed. The natural fix is to certify in (u, ys) with ys as an explicit bounded
     coordinate (the railed/KKT machinery then handles it), plus an explicit rule for
     near-degenerate multipliers.
+  - Process pool (2026-12-18, user request). New `edpscan/workers.py`; `Settings.workers` (0 =
+    auto = cores - 1, at most 16; 1 = serial), with a "worker processes" control in the dialog.
+    The scan's `_Machinery` (formerly the `_machinery` closures) sends batches of independent
+    starts to `Polisher`, which runs them in a spawn `ProcessPoolExecutor` and returns raw
+    `polish_and_certify` results in TASK order. Everything downstream (Minimum building, matching,
+    acceptance) is the serial code on the same inputs. The batches are: the model-order starts at
+    each K, the auto-curvature re-polishes, the enumeration (and widening) members, the audit
+    (every kept K in one batch), the members of each exact family, and the exact-family pattern
+    inversions (`exact.family(invert_many=...)`, up to 2^units per parent; this was the slowest
+    stage). Still serial: the K loop (nested starts and the stall rule need the previous K), the
+    curvature lambda scan, the kinematic a-fits, the per-parent family loop (skip logic). Workers
+    rebuild objectives from a picklable spec through `make_objective`, the one constructor shared
+    with the scan. Their BLAS is single-threaded (thread env vars set for the spawn).
+    - **Results:** bit-identical to serial (every minimum's g, chi2, label, origin and family,
+      the accepted set and the reps; part W).
+    - **Startup:** ~2.6 s per pool, workers in parallel (imports 0.7 s, numba compile 1.6 s).
+      In the GUI the children also re-import the main module (xmodfit.py), as the fork's
+      seeding pools already do.
+    - **Cancel:** the main process polls every 0.2 s; a shared event is checked on every
+      objective and inversion residual, and the pool shuts down cleanly. Measured 0.0-0.3 s,
+      no worker left. An earlier version terminated the workers instead, which tripped a
+      Python 3.9 executor race (InvalidStateError traceback); not used.
+    - **Measured on DPPC:**
+      - Defaults without audit/families: 42.6 s serial -> 11.4 s with 8 workers (enumeration
+        17.6 -> 2.1 s, model order 24.5 -> 8.5 s).
+      - With audit 16/K and exact families (3 parents): 139 s -> 34 s with 16 workers
+        (families 76 -> 8.5 s, audit 19.5 -> 9.5 s).
+      - Family stage on a saved result, auto parents (25): 683 s -> 104 s with 8 workers.
+    - **Remaining limit:** model order (per-K batches wait for their slowest start, plus 2.2 s
+      of serial kinematic fits).
+    - **Validators:** part W (9 checks; timings informational only). Part P's progress-text
+      match was loosened ("polish + certify" instead of "... start"). The dialog validator
+      checks the control, and its runs go through the pool from the worker thread.
 
 ## 7. Claims to verify (audit hooks)
 

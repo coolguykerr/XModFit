@@ -214,6 +214,10 @@ def main():
     ok('"Exact families on this result" is disabled before there is a result',
        dlg.res is not None or not dlg.famResBtn.isEnabled())
     dlg.curvAuto.setChecked(False); dlg.curvSpin.setValue(0.0)
+    ok('worker processes: 0 shows "auto" and reaches the settings as 0; N reaches them as N',
+       dlg.workersSpin.text() == 'auto' and dlg._settings().workers == 0
+       and (dlg.workersSpin.setValue(3) or True) and dlg._settings().workers == 3, dlg.workersSpin.text())
+    dlg.workersSpin.setValue(0)                 # the runs below use the pool (auto), from the worker thread
     dlg.seamEdit.setText('')
     dlg.seamChk.setChecked(False)
     dlg.covChk.setChecked(True)

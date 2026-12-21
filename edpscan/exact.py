@@ -182,14 +182,17 @@ def kin_flip(x, units, pattern, contrast):
     return gk * (contrast / gk.sum())
 
 
-def invert(grid, target, Q, sig_r, cells0, sigma0, sig_bounds, nfev=300):
+def invert(grid, target, Q, sig_r, cells0, sigma0, sig_bounds, nfev=300, checkpoint=None):
     """Fit (cells, sigma, shift) on ``grid`` to the complex amplitude ``target``.
-    Returns (cells, sigma, shift, chi2 per point)."""
+    Returns (cells, sigma, shift, chi2 per point). ``checkpoint()`` (optional) is called on every
+    residual evaluation (the process pool's cancel)."""
     K, dz = grid.K, grid.dz
     lo = np.r_[np.full(K, -1.0), sig_bounds[0], -2.0 * dz]
     hi = np.r_[np.full(K, 2.0), sig_bounds[1], 2.0 * dz]
 
     def resid(xv):
+        if checkpoint is not None:
+            checkpoint()
         rr = amplitude(grid, grid.g_from_cells(xv[:K]), xv[K], Q, shift=xv[K + 1])
         dd = (rr - target) / sig_r
         return np.r_[dd.real, dd.imag]
@@ -206,13 +209,17 @@ def invert(grid, target, Q, sig_r, cells0, sigma0, sig_bounds, nfev=300):
 
 
 def family(grid, g, sigma, qoff, q, r, e, rho_lo, rho_hi, sig_bounds, max_units=MAX_UNITS,
-           progress=None, cancel=None):
+           progress=None, cancel=None, invert_many=None):
     """The exact family of the parent (g, sigma, qoff). ``e`` = errors on R/R_F (diagonal).
 
     Returns dict(units, lost, n_patterns, members), where members is a list of dict(pattern, resid,
     cells, sigma, phys, ok, near, start_phys). ``ok``: the inversion residual is below INV_TOL (an exact
     partner on this grid). ``near``: below INV_NEAR (worth polishing; the acceptance window decides). The
-    parent itself is pattern (0, ..., 0)."""
+    parent itself is pattern (0, ..., 0).
+
+    ``invert_many(arglist, done)`` (optional, e.g. ``workers.Polisher.invert_many``): runs the
+    pattern inversions as one batch (in a process pool), results in pattern order; ``done(i, k, out)``
+    reports progress. Without it they run here one by one, as before."""
     Q = np.asarray(q, float) + qoff
     rpar = amplitude(grid, g, sigma, Q)
     # error on |r| from the error on R/R_F: |r| = sqrt(r_data * R_F); sigma_|r| = e R_F / (2 |r|)
@@ -227,19 +234,34 @@ def family(grid, g, sigma, qoff, q, r, e, rho_lo, rho_hi, sig_bounds, max_units=
         live = sorted(live, key=lambda u: abs(u['q_dyn'].imag))[:max_units]
     members = []
     pats = list(itertools.product((0, 1), repeat=len(live)))
+    if invert_many is not None:
+        args, starts = [], []
+        for pat in pats:
+            if not any(pat):
+                continue
+            gk = kin_flip(x, live, pat, grid.contrast)
+            ck = grid.cells_from_g(gk)
+            starts.append(ck)
+            args.append((grid, rpar * flip_factor(Q, live, pat), Q, sig_r, ck, sigma, sig_bounds))
+        inv = invert_many(args, None if progress is None else (lambda i, k, out: progress(k, len(pats))))
+        it = iter(zip(starts, inv))
     for n, pat in enumerate(pats):
-        if cancel is not None and cancel():
-            break
-        if progress is not None:
-            progress(n, len(pats))
+        if invert_many is None:
+            if cancel is not None and cancel():
+                break
+            if progress is not None:
+                progress(n, len(pats))
         if not any(pat):
             members.append(dict(pattern=pat, resid=0.0, cells=grid.cells_from_g(g), sigma=float(sigma), ok=True,
                                 near=True, phys=True, start_phys=True))
             continue
-        target = rpar * flip_factor(Q, live, pat)
-        gk = kin_flip(x, live, pat, grid.contrast)
-        ck = grid.cells_from_g(gk)
-        cells, s1, _, res = invert(grid, target, Q, sig_r, ck, sigma, sig_bounds)
+        if invert_many is None:
+            target = rpar * flip_factor(Q, live, pat)
+            gk = kin_flip(x, live, pat, grid.contrast)
+            ck = grid.cells_from_g(gk)
+            cells, s1, _, res = invert(grid, target, Q, sig_r, ck, sigma, sig_bounds)
+        else:
+            ck, (cells, s1, _, res) = next(it)
         phys = bool(np.all(cells >= rho_lo - 1e-9) and np.all(cells <= rho_hi + 1e-9))
         members.append(dict(pattern=pat, resid=res, cells=cells, sigma=s1, ok=res < INV_TOL, near=res < INV_NEAR, phys=phys,
                             start_phys=bool(np.all(ck >= rho_lo) and np.all(ck <= rho_hi))))

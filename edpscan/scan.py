@@ -8,6 +8,8 @@ from . import grid as GR
 from . import family as FA
 from . import certify as CE
 from .results import Settings, Minimum, ScanResult
+from . import workers as WK
+from .workers import Cancelled
 
 SAMPLES_PER_CELL = 8          # profile sampling for identity: dz/8
 K_CAP_EXTRA = 3               # v1 only: the old cap ceil(Patterson span / dz) + this (v2 uses model order)
@@ -20,10 +22,6 @@ def auto_rho_hi(rho_top, rho_bottom):
     """The default upper density bound: 0.62 over water, raised for dense substrates (the
     old fixed 0.62 sat below SiO2 0.66 and Si 0.70, so substrate profiles railed)."""
     return max(RHO_HI_FLOOR, max(float(rho_top), float(rho_bottom)) + RHO_HI_MARGIN)
-
-
-class Cancelled(Exception):
-    pass
 
 
 def k_range(K_floor, st):
@@ -63,45 +61,81 @@ ACCEPT_WARNINGS = ('no endpoint certified', 'COMPLETENESS:', 'the best minimum h
                    'on the error column alone')
 
 
-def _machinery(q, r, e, st, dz, lam, mode, chk, on_min=None):
+class _Machinery(object):
     """``objective(K, curvature=None)`` (cached; None = the lambda inside the POLISHED objective:
-    lam['c'] in 'fit' mode, 0 in 'rank' mode) and ``polish_u`` (polish + certify one start into
-    a Minimum, its penalty taken from the SCORING objective at lam['c']). ``lam`` is a dict so a
-    lambda chosen later (auto) reaches both."""
-    if mode not in ('fit', 'rank'):
-        raise ValueError('curvature_mode must be "fit" or "rank", not %r' % mode)
-    objs = {}
-    ys_b = (st.ys_lo, st.ys_hi)
+    lam['c'] in 'fit' mode, 0 in 'rank' mode), ``polish_u`` (polish + certify one start into a
+    Minimum, its penalty taken from the SCORING objective at lam['c']), and the batch forms
+    ``polish_many`` (Minima) and ``raw_many`` (raw polish_and_certify results), which run in the
+    process pool of ``edpscan.workers`` when ``st.workers`` allows it and return in task order.
+    ``lam`` is a dict so a lambda chosen later (auto) reaches all of them. ``close()`` ends the pool."""
 
-    def objective(K, curvature=None):
-        c = (lam['c'] if mode == 'fit' else 0.0) if curvature is None else float(curvature)
+    def __init__(self, q, r, e, st, dz, lam, mode, chk, on_min=None):
+        if mode not in ('fit', 'rank'):
+            raise ValueError('curvature_mode must be "fit" or "rank", not %r' % mode)
+        self.q, self.r, self.e, self.st, self.dz, self.lam, self.mode = q, r, e, st, dz, lam, mode
+        self.chk, self.on_min = chk, on_min
+        self._objs = {}
+        self.pool = WK.Polisher(dict(q=q, r=r, noise=e, st=st, dz=dz), getattr(st, 'workers', 1), chk)
+
+    def objective(self, K, curvature=None):
+        c = (self.lam['c'] if self.mode == 'fit' else 0.0) if curvature is None else float(curvature)
         key = (K, c)
-        if key not in objs:
-            grid = GR.Grid(K, dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E)
-            lo, hi = CE.bounds_for(grid, st)
-            objs[key] = CE.Objective(q, r, e, grid, lo, hi, bandlimit=st.bandlimit, ys_bounds=ys_b,
-                                     checkpoint=chk, curvature=c, stall=st.polish_stall,
-                                     jacobian=st.polish_jacobian)
-        return objs[key]
+        if key not in self._objs:
+            self._objs[key] = WK.make_objective(self.q, self.r, self.e, self.st, self.dz, K, c, self.chk)
+        return self._objs[key]
 
-    def polish_u(K, u0, origin, basin=-1, extra_flags=()):
-        obj = objective(K)
-        u0 = np.clip(np.asarray(u0, float), obj.lo + 1e-9, obj.hi - 1e-9)
-        u, chi2, cert, note = CE.polish_and_certify(obj, u0)
+    def make_min(self, K, raw, origin, basin=-1, extra_flags=()):
+        u, chi2, cert, note = raw
+        obj = self.objective(K)
         g1, s1, q1 = obj.unpack(u)
         cd = obj.chi2_data(u)
-        obs = objective(K, lam['c'])             # the scoring objective ('rank': not the polished one)
+        obs = self.objective(K, self.lam['c'])   # the scoring objective ('rank': not the polished one)
         pen = chi2 - cd if obs is obj else obs.chi2(u) - cd
-        mm = Minimum(K=K, dz=dz, g=g1, sigma=s1, qoff=q1, yscale=obj.yscale(u), chi2=cd, penalty=pen,
+        mm = Minimum(K=K, dz=self.dz, g=g1, sigma=s1, qoff=q1, yscale=obj.yscale(u), chi2=cd, penalty=pen,
                      label=cert['label'], eigmin=cert['eigmin'], cond=cert['cond'],
                      decrement=cert['decrement'], agree=cert['agree'], converged=cert['converged'],
                      origin=origin, basin=basin, note=note, H=cert['H'], roughness=obj.roughness(u))
-        mm.flags = _flags(mm, st, obj.grid.contrast) + list(extra_flags)
-        if on_min is not None:
-            on_min(mm)
+        mm.flags = _flags(mm, self.st, obj.grid.contrast) + list(extra_flags)
         return mm
 
-    return objective, polish_u
+    def _start(self, K, u0):
+        obj = self.objective(K)
+        return np.clip(np.asarray(u0, float), obj.lo + 1e-9, obj.hi - 1e-9), obj.curvature
+
+    def polish_u(self, K, u0, origin, basin=-1, extra_flags=()):
+        u0, _ = self._start(K, u0)
+        mm = self.make_min(K, CE.polish_and_certify(self.objective(K), u0), origin, basin, extra_flags)
+        if self.on_min is not None:
+            self.on_min(mm)
+        return mm
+
+    def raw_many(self, tasks, progress=None):
+        """[(K, u0), ...] polished as given (no clipping) with the polished objective at each K."""
+        tasks = [(K, self.objective(K).curvature, u0) for K, u0 in tasks]
+        done = None if progress is None else (lambda i, k, raw: progress(k, len(tasks)))
+        return self.pool.run(self.objective, tasks, done)
+
+    def polish_many(self, items, progress=None):
+        """[(K, u0, origin, basin, flags), ...] -> Minima in item order (``polish_u`` on each);
+        ``progress(n_done, n)`` after each finishes, the live preview fed as they arrive."""
+        tasks = []
+        for K, u0, origin, basin, fl in items:
+            u0c, c = self._start(K, u0)
+            tasks.append((K, c, u0c))
+        out = [None] * len(items)
+
+        def done(i, k, raw):
+            K, _, origin, basin, fl = items[i]
+            out[i] = self.make_min(K, raw, origin, basin, fl)
+            if self.on_min is not None:
+                self.on_min(out[i])
+            if progress is not None:
+                progress(k, len(items))
+        self.pool.run(self.objective, tasks, done)
+        return out
+
+    def close(self):
+        self.pool.close()
 
 
 def _identity(minima, kin, dz, st):
@@ -122,8 +156,7 @@ def _identity(minima, kin, dz, st):
     return prof, max_shift
 
 
-def _exact_families(minima, cand, n_max, q, r, e_fam, st, objective, polish_u, prof, max_shift, tick,
-                    frac0, frac1, cancel=None):
+def _exact_families(minima, cand, n_max, q, r, e_fam, st, M, prof, max_shift, tick, frac0, frac1, cancel=None):
     """Exact (dynamical) zero-flip families, parents taken from ``cand`` in order.
 
     A candidate is SKIPPED when it is already known to belong to a family: tagged as a partner
@@ -161,7 +194,7 @@ def _exact_families(minima, cand, n_max, q, r, e_fam, st, objective, polish_u, p
         pprof.append(p)
         pm.family = int(pi)
         known.append((p, int(pi), pm.pattern))
-        grid = objective(pm.K).grid
+        grid = M.objective(pm.K).grid
         pos = (n_done if n_max else n_c)
 
         def fprog(a, b, pos=pos, n_p=n_done):
@@ -170,7 +203,8 @@ def _exact_families(minima, cand, n_max, q, r, e_fam, st, objective, polish_u, p
                  % (n_p + 1, pos + 1, target if n_max else '%d candidates' % len(cand), a + 1, b))
 
         fam = EX.family(grid, pm.g, pm.sigma, pm.qoff, q, r, e_fam, st.rho_lo, st.rho_hi, sig_b,
-                        max_units=st.family_max_units, progress=fprog, cancel=cancel)
+                        max_units=st.family_max_units, progress=fprog, cancel=cancel,
+                        invert_many=M.pool.invert_many)
         mem = fam['members']
         stats = dict(parent=int(pi), K=int(pm.K), units=len(fam['units']), lost=len(fam['lost']),
                      used=len(fam['live']), patterns=int(fam['n_patterns']),
@@ -179,11 +213,11 @@ def _exact_families(minima, cand, n_max, q, r, e_fam, st, objective, polish_u, p
                      max_resid=float(max([m_['resid'] for m_ in mem] + [0.0])),
                      physical=0, added=0, matched=0,
                      zero_shift=float(max([abs(u['q_dyn'] - u['q_kin']) for u in fam['live']] + [0.0])))
-        for m_ in mem:
-            if not any(m_['pattern']) or not m_['near'] or not m_['phys']:
-                continue
-            stats['physical'] += 1
-            mm = polish_u(pm.K, np.r_[m_['cells'], m_['sigma'], pm.qoff], 'exact-flip', pm.basin)
+        todo = [m_ for m_ in mem if any(m_['pattern']) and m_['near'] and m_['phys']]
+        stats['physical'] = len(todo)
+        mins = M.polish_many([(pm.K, np.r_[m_['cells'], m_['sigma'], pm.qoff], 'exact-flip', pm.basin, ())
+                              for m_ in todo])
+        for m_, mm in zip(todo, mins):     # matched in member order, as when polished one by one
             mm.family = int(pi)
             mm.pattern = ''.join(str(b_) for b_ in m_['pattern']) + ('' if m_['ok'] else '~')   # ~ = near
             pp_ = prof(mm)
@@ -326,6 +360,17 @@ def _interior_rails(cells, st, tol=1e-4):
 
 def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, verbose=False, C=None,
              snapshot=None):
+    """Run the grid route on ``(q, R/R_F, err)`` (see ``_run_scan``); the polish pool, if any, is
+    always shut down on return, error or Cancel."""
+    machines = []
+    try:
+        return _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot, machines)
+    finally:
+        for M_ in machines:
+            M_.close()
+
+
+def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot, machines):
     """Run the grid route on ``(q, R/R_F, err)``. Returns a :class:`ScanResult`.
 
     ``C`` (N x N, aligned with the input arrays, R/R_F units): the full covariance, e.g. an
@@ -468,7 +513,8 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
     # is chosen from the data after K* is known (below)
     lam = dict(c=0.0 if st.curvature_auto else float(st.curvature))
     mode = str(getattr(st, 'curvature_mode', 'fit') or 'fit')
-    objective, polish_u = _machinery(q, r, e, st, dz, lam, mode, chk, on_min=lambda mm: snap_min(mm))
+    M = _Machinery(q, r, e, st, dz, lam, mode, chk, on_min=lambda mm: snap_min(mm))
+    machines.append(M)
 
     live = dict(best=np.inf, t=0.0)
 
@@ -535,7 +581,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
             s_['index'] = len(kin)
             kin.append(s_)
         prev_sq = [(s_['sigma'], s_['qoff']) for s_ in sols] or prev_sq
-        obj = objective(K)
+        obj = M.objective(K)
         starts = []
         pb = best_at.get(K - 1)
         if pb is not None:
@@ -553,12 +599,11 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
             for _, j, u0, clipped in sc[:st.n_kin_starts]:
                 polished.add((s_['index'], j))
                 starts.append((u0, 'order:kinematic', s_['index'], ('clipped start',) if clipped else ()))
-        here = []
-        for n, (u0, origin, basin, fl) in enumerate(starts):
-            mo_tick(K, 0.4 + 0.6 * n / max(len(starts), 1), 'K=%d, polish + certify start %d/%d' % (K, n + 1, len(starts)))
-            mm = polish_u(K, u0, origin, basin, fl)
-            here.append(mm)
-            minima.append(mm)
+        mo_tick(K, 0.4, 'K=%d, polish + certify %d starts' % (K, len(starts)))
+        here = M.polish_many([(K, u0, origin, basin, fl) for u0, origin, basin, fl in starts],
+                             progress=lambda k, n, K=K: mo_tick(K, 0.4 + 0.6 * k / max(n, 1),
+                                                                'K=%d, polish + certify %d/%d done' % (K, k, n)))
+        minima.extend(here)
         pool = [m_ for m_ in here if m_.certified] or here
         if pool:
             bm_ = min(pool, key=ScanResult.aic)
@@ -600,7 +645,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
     curv_info = None
     if st.curvature_auto:
         t0 = time.time()
-        obj0 = objective(K_star, 0.0)
+        obj0 = M.objective(K_star, 0.0)
         u0 = np.r_[bstar.rho_cells(st.rho_top), bstar.sigma, bstar.qoff]
         chi0 = obj0.chi2_data(u0)
         nu0 = max(len(q) - (K_star + 3), 1)
@@ -609,7 +654,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         grid_l = (0.003, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0)
         for n_l, L in enumerate(grid_l):
             tick(0.45, 'curvature strength: lambda %g (%d/%d)' % (L, n_l + 1, len(grid_l)))
-            objL = objective(K_star, L)
+            objL = M.objective(K_star, L)
             uL = CE.polish(objL, uprev).x
             d = objL.chi2_data(uL) - chi0
             log.append(dict(lam=L, dchi2=float(d), roughness=float(objL.roughness(uL))))
@@ -626,12 +671,14 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
             # unpenalised endpoint (data chi2 lower by up to tol) sets the acceptance window: polish
             # each again from where it stopped, under the final lambda. K stays as chosen (data only).
             mo = [i for i, m_ in enumerate(minima) if m_.origin.startswith('order:')]
-            for n_r, i in enumerate(mo):
-                tick(0.45 + 0.02 * n_r / max(len(mo), 1),
-                     'curvature lambda %g: polish model-order endpoint %d/%d again' % (chosen, n_r + 1, len(mo)))
-                m_ = minima[i]
-                minima[i] = polish_u(m_.K, np.r_[m_.rho_cells(st.rho_top), m_.sigma, m_.qoff], m_.origin,
-                                     m_.basin, [f for f in m_.flags if f == 'clipped start'])
+            again = M.polish_many([(minima[i].K, np.r_[minima[i].rho_cells(st.rho_top), minima[i].sigma, minima[i].qoff],
+                                    minima[i].origin, minima[i].basin,
+                                    [f for f in minima[i].flags if f == 'clipped start']) for i in mo],
+                                  progress=lambda k, n: tick(0.45 + 0.02 * k / max(n, 1),
+                                                             'curvature lambda %g: model-order endpoints polished again '
+                                                             '%d/%d' % (chosen, k, n)))
+            for i, mm in zip(mo, again):
+                minima[i] = mm
             curv_info['repolished'] = len(mo)
         timings['curvature'] = time.time() - t0
 
@@ -669,12 +716,15 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         todo = todo[:st.max_polish]
 
     def polish_all(items, frac0, frac1):
-        for n, (i, j, g_, clipped) in enumerate(items):
-            tick(frac0 + (frac1 - frac0) * n / max(len(items), 1), 'polish + certify %d/%d' % (n + 1, len(items)))
+        batch = []
+        for i, j, g_, clipped in items:
             s_ = kin[i]
-            u0 = np.r_[s_['grid'].cells_from_g(g_), s_['sigma'], s_['qoff']]
             polished.add((i, j))
-            minima.append(polish_u(s_['K'], u0, 'enumeration', i, ('clipped start',) if clipped else ()))
+            batch.append((s_['K'], np.r_[s_['grid'].cells_from_g(g_), s_['sigma'], s_['qoff']], 'enumeration', i,
+                          ('clipped start',) if clipped else ()))
+        tick(frac0, 'polish + certify %d starts' % len(batch))
+        minima.extend(M.polish_many(batch, progress=lambda k, n: tick(frac0 + (frac1 - frac0) * k / max(n, 1),
+                                                                      'polish + certify %d/%d done' % (k, n))))
 
     polish_all(todo, 0.45, 0.6)
     widened = []
@@ -724,18 +774,21 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
             audit['uncertified_run'] = True
         enum_prof = [prof(m) for m in minima]
         tot = len(Ks) * st.audit_n
-        done = 0
+        # every K's Sobol starts in one batch (the pool's), matched below K by K in start order
+        tasks = []
         for Ka in Ks:
             grid = GR.Grid(Ka, dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E)
             lo, hi = CE.bounds_for(grid, st)
-            obj = objective(Ka)
             sob = qmc.Sobol(d=Ka + 2, scramble=True, seed=st.audit_seed + Ka)
-            U = sob.random(st.audit_n)
+            tasks.extend((Ka, lo + uu * (hi - lo)) for uu in sob.random(st.audit_n))
+        tick(0.62, 'audit: %d starts' % tot)
+        raws_all = M.raw_many(tasks, progress=lambda k, n: tick(0.62 + 0.18 * k / max(n, 1), 'audit %d/%d' % (k, n)))
+        for n_a, Ka in enumerate(Ks):
+            grid = GR.Grid(Ka, dz, st.rho_top, st.rho_bottom, sig_hi=st.sig_hi, E=st.E)
+            obj = M.objective(Ka)
             hits = 0
-            for uu in U:
-                done += 1
-                tick(0.62 + 0.18 * done / max(tot, 1), 'audit %d/%d' % (done, tot))
-                u, chi2, cert, note = CE.polish_and_certify(obj, lo + uu * (hi - lo))
+            raws = raws_all[n_a * st.audit_n:(n_a + 1) * st.audit_n]
+            for u, chi2, cert, note in raws:
                 g1, s1, q1 = obj.unpack(u)
                 mm = Minimum(K=Ka, dz=dz, g=g1, sigma=s1, qoff=q1, yscale=obj.yscale(u), chi2=obj.chi2_data(u), penalty=chi2 - obj.chi2_data(u),
                              label=cert['label'], eigmin=cert['eigmin'], cond=cert['cond'],
@@ -773,7 +826,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
     # ('rank' polishes without the curvature term): the preferred ranking compares like with like.
     # Acceptance and K never use them.
     for m_ in minima:
-        ob_ = objective(m_.K, lam['c'])
+        ob_ = M.objective(m_.K, lam['c'])
         u_ = np.r_[m_.rho_cells(st.rho_top), m_.sigma, m_.qoff]
         m_.penalty = float(ob_.chi2(u_) - ob_.chi2_data(u_)) if (ob_.curvature > 0 or len(ob_.qu)) else 0.0
         m_.roughness = float(ob_.roughness(u_))
@@ -788,7 +841,7 @@ def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, ver
         pre = _acceptance(minima, st, q, r, Cw, e_diag, prof, max_shift, dict(audit), truncated)[1] if auto_p else None
         cand = _family_candidates(minima, kept_K, auto_p, pre)
         fstats, fwarn, fskip = _exact_families(minima, cand, None if auto_p else int(st.family_parents), q, r, e.e,
-                                               st, objective, polish_u, prof, max_shift, tick, 0.8, 0.98, cancel)
+                                               st, M, prof, max_shift, tick, 0.8, 0.98, cancel)
         audit['families'] = fstats
         audit['family_parents'] = dict(mode='auto' if auto_p else 'fixed', candidates=len(cand),
                                        parents=len(fstats), skipped=fskip)
@@ -853,13 +906,16 @@ def add_exact_families(res, parents=0, progress=None, cancel=None):
     minima = copy.deepcopy(res.minima)
     audit = copy.deepcopy(res.audit)
     kept_K = list((audit.get('model_order') or {}).get('kept') or sorted({minima[i].K for i in res.accepted}))
-    objective, polish_u = _machinery(q, r, e, st, res.dz, lam, mode, chk)
     prof, max_shift = _identity(minima, res.kin, res.dz, st)
     auto_p = not parents
     cand = _family_candidates(minima, kept_K, auto_p, list(res.reps))
     n0 = len(minima)
-    fstats, fwarn, fskip = _exact_families(minima, cand, None if auto_p else int(parents), q, r, e.e, st,
-                                           objective, polish_u, prof, max_shift, tick, 0.02, 0.97, cancel)
+    M = _Machinery(q, r, e, st, res.dz, lam, mode, chk)
+    try:
+        fstats, fwarn, fskip = _exact_families(minima, cand, None if auto_p else int(parents), q, r, e.e, st,
+                                               M, prof, max_shift, tick, 0.02, 0.97, cancel)
+    finally:
+        M.close()
     audit['families'] = list(audit.get('families') or []) + fstats
     audit['family_parents'] = dict(mode='auto' if auto_p else 'fixed', candidates=len(cand), parents=len(fstats),
                                    skipped=fskip, on_saved_result=True)
