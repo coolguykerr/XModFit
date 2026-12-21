@@ -32,7 +32,7 @@ from PyQt5.QtCore import Qt, QObject, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QCursor
 from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QLineEdit,
                              QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
-                             QHeaderView, QLabel, QMessageBox, QProgressBar, QPushButton,
+                             QHeaderView, QLabel, QMessageBox, QProgressBar, QPushButton, QScrollArea,
                              QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
                              QTextEdit, QVBoxLayout, QWidget)
 
@@ -64,9 +64,9 @@ try:
 except Exception:                                # noqa: BLE001
     pg = None
 
-LATERAL = [('coherent', 'Homogeneous / coherent mixture'),
-           ('incoherent', 'Incoherent mixture (domains > coherence length)'),
-           ('unknown', 'Unknown')]
+LATERAL = [('coherent', 'coherent (lateral average)'),
+           ('incoherent', 'incoherent (domains)'),
+           ('unknown', 'unknown')]
 
 
 class _Worker(QObject):
@@ -129,10 +129,31 @@ class EDPEnumerator(QDialog):
         b = QHBoxLayout(self.body)
         split = QSplitter(Qt.Horizontal)
         b.addWidget(split)
-        split.addWidget(self._build_left())
+        split.addWidget(self._scrolled(self._build_left()))
         split.addWidget(self._build_centre())
         split.setStretchFactor(1, 3)
         self.body.hide()
+        self._fit_to_screen()
+
+    @staticmethod
+    def _scrolled(w):
+        """``w`` in a scroll area, so a panel taller or wider than the screen scrolls instead of
+        setting the window's minimum size (2026-12-21: the window could not be made smaller
+        than about 3800 x 1350 offscreen units)."""
+        sa = QScrollArea()
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QScrollArea.NoFrame)
+        sa.setWidget(w)
+        return sa
+
+    def _fit_to_screen(self):
+        """Open at most 95 % x 90 % of the available screen."""
+        try:
+            scr = (self.screen() if hasattr(self, 'screen') else None) or QApplication.primaryScreen()
+            g = scr.availableGeometry()
+            self.resize(min(self.width(), int(0.95 * g.width())), min(self.height(), int(0.9 * g.height())))
+        except Exception:                        # noqa: BLE001
+            pass
 
     # ================================================================ readiness ===
     def _not_ready(self):
@@ -167,7 +188,7 @@ class EDPEnumerator(QDialog):
         has_cov = p.C is not None
         detect, why = ES_DATA.seam_policy(p)
         self.seamGroup.setEnabled(not has_cov)
-        self.seamGroup.setTitle('Scan seams (files without a sidecar)%s' % (' -- the sidecar is used' if has_cov else ''))
+        self.seamGroup.setTitle('Scan seams%s' % (' (sidecar used)' if has_cov else ''))
         self.seamGroup.setToolTip(why)
         if p.path != self._seam_path:
             # Another dataset: the field holds the previous file's seams. Keep them for that file,
@@ -299,9 +320,9 @@ class EDPEnumerator(QDialog):
         gv.addWidget(self.covChk)
         v.addWidget(g)
 
-        g = QGroupBox('Scan seams (files without a sidecar)')
+        g = QGroupBox('Scan seams')
         gs = QFormLayout(g)
-        self.seamChk = QCheckBox('model the seams between scan segments')
+        self.seamChk = QCheckBox('model scan seams')
         self.seamChk.setChecked(True)
         self.seamChk.setToolTip(
             'Legacy files carry no record of which points came from which scan. The seams are found '
@@ -329,7 +350,7 @@ class EDPEnumerator(QDialog):
         v.addWidget(g)
 
         s = ES_RES.Settings() if ES_RES is not None else None
-        g = QGroupBox('Search settings (a change needs a new run)')
+        g = QGroupBox('Search (changes need a new run)')
         f = QFormLayout(g)
         self.rtSpin = self._dspin(-1, 5, 0.0); f.addRow('rho top (e/A^3)', self.rtSpin)
         self.rbSpin = self._dspin(-1, 5, 0.334); f.addRow('rho bottom (e/A^3)', self.rbSpin)
@@ -391,7 +412,7 @@ class EDPEnumerator(QDialog):
         self.ysLo.setToolTip('bounds on the profiled intensity scale in every Parratt fit. A free scale runs away '
                              'on grids that are too small (1.2-1.4) and keeps the model order growing.')
         f.addRow('scale min / max', self._pair(self.ysLo, self.ysHi))
-        self.famChk = QCheckBox('exact families (zero flips of the Parratt amplitude)')
+        self.famChk = QCheckBox('exact families')
         self.famChk.setChecked(True)
         self.famChk.setToolTip('after the search: for each parent, every flip of the complex zeros of the reflection '
                                'amplitude -- partners with the same |r| at every q under the full (Parratt) '
@@ -456,7 +477,9 @@ class EDPEnumerator(QDialog):
                               'reports at least every few seconds while it works; a single polish at a large '
                               'grid can take a minute or more.')
         v.addWidget(self.prog); v.addWidget(self.status); v.addWidget(self.clock)
-        gr = QGroupBox('Result (acts on the result shown -- no new run)')
+        gr = QGroupBox('Result (no new run)')
+        gr.setToolTip('these act on the result shown: "Apply to this result" recomputes acceptance, clusters and '
+                      'the ranking from its saved endpoints')
         fr = QFormLayout(gr)
         fr.addRow('accept window T', self.acceptSpin)
         fr.addRow('identity tol (e/A^3)', self.tolSpin)
@@ -566,7 +589,8 @@ class EDPEnumerator(QDialog):
         vv.addWidget(self.caption)
         top.addWidget(vw)
         right = QWidget(); rv = QVBoxLayout(right)
-        self.showAll = QCheckBox('show every endpoint (saddles, uncertified, outside window)')
+        self.showAll = QCheckBox('show every endpoint')
+        self.showAll.setToolTip('also list saddles, uncertified endpoints and those outside the accept window')
         self.showAll.stateChanged.connect(self._fill_table)
         rv.addWidget(self.showAll)
         self.table = QTableWidget()
@@ -583,14 +607,16 @@ class EDPEnumerator(QDialog):
         top.setStretchFactor(1, 2)
         vs = QSplitter(Qt.Vertical)
         vs.addWidget(top)
-        vs.addWidget(self._build_fit_tab())
+        vs.addWidget(self._scrolled(self._build_fit_tab()))
         vs.setStretchFactor(0, 3)
         vs.setStretchFactor(1, 2)
         v.addWidget(vs)
         return w
 
     def _build_fit_tab(self):
-        g = QGroupBox('Box model: screen the selected EDPs, fit them, push one to the main window')
+        g = QGroupBox('Box model')
+        g.setToolTip('screen the EDPs selected above for a box count, fit them with a box model, and push one '
+                     'to the main window')
         v = QVBoxLayout(g)
         self.fitInfo = QLabel(''); self.fitInfo.setWordWrap(True)
         v.addWidget(self.fitInfo)
@@ -613,8 +639,12 @@ class EDPEnumerator(QDialog):
                                   'The suggested box count is the lowest AIC. Runs in the worker processes.')
         self.screenBtn.clicked.connect(self._screen_selected)
         self.screenBtn.setEnabled(False)
-        for wdg in (QLabel('model'), self.funcCombo, self.perSigChk, QLabel('max boxes'), self.maxBoxSpin,
-                    self.screenBtn):
+        for wdg in (QLabel('model'), self.funcCombo, self.perSigChk):
+            h.addWidget(wdg)
+        h.addStretch(1)
+        v.addLayout(h)
+        h = QHBoxLayout()
+        for wdg in (QLabel('max boxes'), self.maxBoxSpin, self.screenBtn):
             h.addWidget(wdg)
         h.addStretch(1)
         v.addLayout(h)
@@ -640,7 +670,9 @@ class EDPEnumerator(QDialog):
         mid.addLayout(col)
         v.addLayout(mid)
         h = QHBoxLayout()
-        self.resizeChk = QCheckBox('box count from the screen (resize the table on push)')
+        self.resizeChk = QCheckBox('resize to the box count')
+        self.resizeChk.setToolTip('give each fit the box count chosen above (the screen\'s lowest AIC unless changed), '
+                                  'and resize the main window\'s layer table to it on push')
         self.resizeChk.setChecked(True)
         self.weightCombo = QComboBox(); self.weightCombo.addItems(['uniform', 'band (1/sigma_rho)'])
         self.weightCombo.setToolTip('uniform was measured best: band weighting and data-metric '
@@ -648,12 +680,18 @@ class EDPEnumerator(QDialog):
         self.blurSpin = self._dspin(0, 10, 0.0, 2, 0.5)
         self.blurSpin.setToolTip('Gaussian blur (A) of the MODEL EDP before comparison: use for PDB '
                                  'templates whose detail is finer than pi/q_max')
-        self.refineChk = QCheckBox('refine each against R (on a copy)'); self.refineChk.setChecked(True)
+        self.refineChk = QCheckBox('refine against R'); self.refineChk.setChecked(True)
+        self.refineChk.setToolTip('after the z-space fit, refine each box model against the reflectivity with the '
+                                  'model\'s own forward model (on a copy; the main window is untouched)')
         self.fitBtn = QPushButton('Fit selected EDPs'); self.fitBtn.clicked.connect(self._fit_all)
         self.fitBtn.setToolTip('fit the box model to each EDP selected above (z-space, then refined against R with '
                                'the model\'s own forward model). EDPs not screened yet are screened first.')
-        for wdg in (self.resizeChk, QLabel('weights'), self.weightCombo, QLabel('blur'), self.blurSpin,
-                    self.refineChk, self.fitBtn):
+        for wdg in (QLabel('weights'), self.weightCombo, QLabel('blur'), self.blurSpin):
+            h.addWidget(wdg)
+        h.addStretch(1)
+        v.addLayout(h)
+        h = QHBoxLayout()
+        for wdg in (self.resizeChk, self.refineChk, self.fitBtn):
             h.addWidget(wdg)
         h.addStretch(1)
         v.addLayout(h)
@@ -669,7 +707,8 @@ class EDPEnumerator(QDialog):
         self.pushFitBtn = QPushButton('Push + fit in main window'); self.pushFitBtn.clicked.connect(lambda: self._push(True))
         self.revertBtn = QPushButton('Revert push'); self.revertBtn.clicked.connect(self._do_revert)
         self.revertBtn.setEnabled(False)
-        for wdg in (self.useRefined, self.pushBtn, self.pushFitBtn, self.revertBtn):
+        v.addWidget(self.useRefined)
+        for wdg in (self.pushBtn, self.pushFitBtn, self.revertBtn):
             h.addWidget(wdg)
         h.addStretch(1)
         v.addLayout(h)
