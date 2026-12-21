@@ -53,8 +53,10 @@ try:
     from edpscan import results as ES_RES
     from edpscan import scan as ES_SCAN
     from edpscan import seams as ES_SEAMS
+    from edpscan import boxes as ES_BOX
+    from edpscan import workers as ES_WK
 except Exception as _ex:                         # noqa: BLE001
-    ES_AD = ES_DATA = ES_FIT = ES_FAM = ES_GRID = ES_RES = ES_SCAN = ES_SEAMS = None
+    ES_AD = ES_DATA = ES_FIT = ES_FAM = ES_GRID = ES_RES = ES_SCAN = ES_SEAMS = ES_BOX = ES_WK = None
     _ENGINE_ERR = '%s: %s' % (type(_ex).__name__, _ex)
 
 try:
@@ -109,6 +111,8 @@ class EDPEnumerator(QDialog):
         self._res_path = None                    # the dataset self.res was computed for
         self._preview_shown = False              # the views hold the pre-run preview, not self.res
         self._live = None
+        self._screens = {}                       # minimum index -> box screen (boxes.screen_many)
+        self._boxN = {}                          # minimum index -> box count chosen for it
         self._t_start = None
         self._t_last = None
         self._clock = QTimer(self)
@@ -325,7 +329,7 @@ class EDPEnumerator(QDialog):
         v.addWidget(g)
 
         s = ES_RES.Settings() if ES_RES is not None else None
-        g = QGroupBox('Settings')
+        g = QGroupBox('Search settings (a change needs a new run)')
         f = QFormLayout(g)
         self.rtSpin = self._dspin(-1, 5, 0.0); f.addRow('rho top (e/A^3)', self.rtSpin)
         self.rbSpin = self._dspin(-1, 5, 0.334); f.addRow('rho bottom (e/A^3)', self.rbSpin)
@@ -417,9 +421,7 @@ class EDPEnumerator(QDialog):
         self.acceptSpin = self._dspin(0, 1000, 10.0, 1, 1.0)
         self.acceptSpin.setToolTip('accept certified minima with AIC = chi2 + 2(K+3) <= best + T*max(1, chi2/nu). '
                                    'A convention, reported with every result.')
-        f.addRow('accept window T', self.acceptSpin)
         self.tolSpin = self._dspin(0.001, 0.2, 0.01, 3, 0.005)
-        f.addRow('identity tol (e/A^3)', self.tolSpin)
         self.auditSpin = QSpinBox(); self.auditSpin.setRange(0, 1024); self.auditSpin.setValue(64)
         self.auditSpin.setToolTip('Sobol starts per K for the completeness audit (0 = off)')
         f.addRow('audit starts / K', self.auditSpin)
@@ -439,7 +441,6 @@ class EDPEnumerator(QDialog):
             'domain reflectivities; any such curve also has single-profile "effective" solutions '
             '(Fejer-Riesz), which are neither the average nor any phase. One curve cannot tell '
             'the two apart.')
-        f.addRow('lateral regime', self.lateralCombo)
         v.addWidget(g)
 
         h = QHBoxLayout()
@@ -455,6 +456,30 @@ class EDPEnumerator(QDialog):
                               'reports at least every few seconds while it works; a single polish at a large '
                               'grid can take a minute or more.')
         v.addWidget(self.prog); v.addWidget(self.status); v.addWidget(self.clock)
+        gr = QGroupBox('Result (acts on the result shown -- no new run)')
+        fr = QFormLayout(gr)
+        fr.addRow('accept window T', self.acceptSpin)
+        fr.addRow('identity tol (e/A^3)', self.tolSpin)
+        self.dipSpin = self._dspin(0.0, 10.0, 1.0, 2, 0.25)
+        self.dipSpin.setSpecialValueText('off')
+        self.dipSpin.setToolTip('leave out every endpoint whose model R/R_F drops further than this (decades) between '
+                                'two neighbouring data points: structure the points do not sample (a zero of the '
+                                'amplitude placed between them). Also used by the model order of a new run. off = keep all.')
+        fr.addRow('dip limit (decades)', self.dipSpin)
+        self.rankCurvSpin = self._dspin(0.0, 1000.0, 0.0, 3, 0.1)
+        self.rankCurvSpin.setSpecialValueText('off')
+        self.rankCurvSpin.setToolTip('curvature penalty lambda used only to RANK the endpoints of this result (the '
+                                     'polished endpoints stay as they are). Not available when the result was '
+                                     'polished with the curvature "in the fit" -- that needs a new run.')
+        fr.addRow('curvature, rank only', self.rankCurvSpin)
+        fr.addRow('lateral regime', self.lateralCombo)
+        self.applyBtn = QPushButton('Apply to this result')
+        self.applyBtn.setToolTip('recompute acceptance, identity clusters and the ranking of the result shown with '
+                                 'the settings in this box (from the saved endpoints: no polish). Save to keep it.')
+        self.applyBtn.clicked.connect(self._apply_result)
+        self.applyBtn.setEnabled(False)
+        fr.addRow(self.applyBtn)
+        v.addWidget(gr)
         h = QHBoxLayout()
         for txt, fn in (('Load...', self._load), ('Save...', self._save), ('Export EDPs...', self._export)):
             bb = QPushButton(txt); bb.clicked.connect(fn); h.addWidget(bb)
@@ -466,7 +491,7 @@ class EDPEnumerator(QDialog):
                                   'extends the coverage. Acceptance is recomputed; Save to keep it.')
         self.famResBtn.clicked.connect(self._families_on_result)
         self.famResBtn.setEnabled(False)
-        v.addWidget(self.famResBtn)
+        fr.addRow(self.famResBtn)
         v.addStretch(1)
         return w
 
@@ -546,9 +571,12 @@ class EDPEnumerator(QDialog):
         rv.addWidget(self.showAll)
         self.table = QTableWidget()
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setToolTip('click an EDP to show it; ctrl/shift-click to select several for the box screen '
+                              'and the box fits below')
         self.table.itemSelectionChanged.connect(self._selected_changed)
+        self.table.currentCellChanged.connect(lambda *a: self._selected_changed())
         rv.addWidget(self.table)
         top.addWidget(right)
         top.setStretchFactor(0, 3)
@@ -562,12 +590,57 @@ class EDPEnumerator(QDialog):
         return w
 
     def _build_fit_tab(self):
-        g = QGroupBox('Fit the current model to the EDPs (z-space), then push one to the main window')
+        g = QGroupBox('Box model: screen the selected EDPs, fit them, push one to the main window')
         v = QVBoxLayout(g)
         self.fitInfo = QLabel(''); self.fitInfo.setWordWrap(True)
         v.addWidget(self.fitInfo)
         h = QHBoxLayout()
-        self.resizeChk = QCheckBox('layer count from each EDP (resize the table on push)')
+        self.funcCombo = QComboBox()
+        self.funcCombo.setToolTip('the box model the EDPs are fitted with and pushed as. Pushing selects it in the '
+                                  'main window (no function needs to be set there first).')
+        self.funcCombo.currentIndexChanged.connect(lambda *_: self._refresh_fit_tab())
+        self.perSigChk = QCheckBox('roughness per interface'); self.perSigChk.setChecked(True)
+        self.perSigChk.setToolTip('one roughness for every box interface (XLayers fix_sig off). Measured on a protein '
+                                  'film: 1.5-6x closer to the EDP\'s fit at 12-14 boxes than one shared roughness.')
+        self.maxBoxSpin = QSpinBox(); self.maxBoxSpin.setRange(0, 200); self.maxBoxSpin.setValue(0)
+        self.maxBoxSpin.setSpecialValueText('auto (K/2.5)')
+        self.maxBoxSpin.setToolTip('largest box count the screen tries. auto = K/2.5 (K cells carry ~K/1.25 numbers; '
+                                   'a box costs two). Each larger N costs more starts: set it lower for a faster screen.')
+        self.screenBtn = QPushButton('Screen selected EDPs')
+        self.screenBtn.setToolTip('for every EDP selected in the table above and N = 1, 2, ... boxes: refit the N-box '
+                                  'model to the REFLECTIVITY (fast Parratt, exact Jacobian, starts from the EDP\'s optimal '
+                                  'N-split and from the N-1 fit with a box split) and plot AIC - AIC(EDP) against N. '
+                                  'The suggested box count is the lowest AIC. Runs in the worker processes.')
+        self.screenBtn.clicked.connect(self._screen_selected)
+        self.screenBtn.setEnabled(False)
+        for wdg in (QLabel('model'), self.funcCombo, self.perSigChk, QLabel('max boxes'), self.maxBoxSpin,
+                    self.screenBtn):
+            h.addWidget(wdg)
+        h.addStretch(1)
+        v.addLayout(h)
+        mid = QHBoxLayout()
+        self.boxPlot = pg.PlotWidget() if pg else QWidget()
+        if pg:
+            self.boxPlot.setLabel('bottom', 'boxes N')
+            self.boxPlot.setLabel('left', 'AIC - AIC(EDP) [acceptance windows]')
+            self.boxPlot.setLogMode(False, True)
+        self.boxPlot.setMinimumHeight(150)
+        mid.addWidget(self.boxPlot, 1)
+        col = QVBoxLayout()
+        col.addWidget(QLabel('boxes for this EDP'))
+        self.boxNSpin = QSpinBox(); self.boxNSpin.setRange(1, 200); self.boxNSpin.setEnabled(False)
+        self.boxNSpin.setToolTip('box count used for the EDP shown above when it is fitted (default: the screen\'s '
+                                 'lowest AIC). Its row in the table shows the count.')
+        self.boxNSpin.valueChanged.connect(self._box_n_changed)
+        col.addWidget(self.boxNSpin)
+        self.boxInfo = QLabel('not screened'); self.boxInfo.setWordWrap(True)
+        self.boxInfo.setMinimumWidth(220)
+        col.addWidget(self.boxInfo)
+        col.addStretch(1)
+        mid.addLayout(col)
+        v.addLayout(mid)
+        h = QHBoxLayout()
+        self.resizeChk = QCheckBox('box count from the screen (resize the table on push)')
         self.resizeChk.setChecked(True)
         self.weightCombo = QComboBox(); self.weightCombo.addItems(['uniform', 'band (1/sigma_rho)'])
         self.weightCombo.setToolTip('uniform was measured best: band weighting and data-metric '
@@ -576,7 +649,9 @@ class EDPEnumerator(QDialog):
         self.blurSpin.setToolTip('Gaussian blur (A) of the MODEL EDP before comparison: use for PDB '
                                  'templates whose detail is finer than pi/q_max')
         self.refineChk = QCheckBox('refine each against R (on a copy)'); self.refineChk.setChecked(True)
-        self.fitBtn = QPushButton('Fit all distinct EDPs'); self.fitBtn.clicked.connect(self._fit_all)
+        self.fitBtn = QPushButton('Fit selected EDPs'); self.fitBtn.clicked.connect(self._fit_all)
+        self.fitBtn.setToolTip('fit the box model to each EDP selected above (z-space, then refined against R with '
+                               'the model\'s own forward model). EDPs not screened yet are screened first.')
         for wdg in (self.resizeChk, QLabel('weights'), self.weightCombo, QLabel('blur'), self.blurSpin,
                     self.refineChk, self.fitBtn):
             h.addWidget(wdg)
@@ -600,6 +675,141 @@ class EDPEnumerator(QDialog):
         v.addLayout(h)
         return g
 
+    # ------------------------------------------------------------ the box screen --
+    def _window_of(self, i):
+        m = self.res.minima[i]
+        nu = max(len(self.res.q) - (m.K + 3), 1)
+        return self.res.settings.accept_T * max(1.0, m.chi2 / nu)
+
+    def _boxes_text(self, i):
+        sc = self._screens.get(i)
+        if not sc or not sc.get('fits'):
+            return ''
+        n = self._boxN.get(i, sc['best'])
+        return '%d%s' % (n, '' if n == sc['best'] else ' (AIC %d)' % sc['best'])
+
+    def _screen_selected(self):
+        if self.res is None:
+            return
+        idx = self._selected_indices()
+        if not idx:
+            QMessageBox.information(self, 'Nothing selected', 'Select one or more EDPs in the table first.',
+                                    QMessageBox.Ok)
+            return
+        res = self.res
+        per = self.perSigChk.isChecked()
+        nmx = self.maxBoxSpin.value() or None
+        workers = self.workersSpin.value()
+        self.status.setText('box screen of %d EDP(s)...' % len(idx))
+        self._start_thread(lambda prog, canc, snap: self._screen_job(res, idx, nmx, per, workers, prog, canc),
+                           self._screen_done, 'Box screen')
+
+    @staticmethod
+    def _screen_job(res, idx, nmx, per, workers, prog, canc):
+        def chk(*_):
+            if canc is not None and canc():
+                raise ES_SCAN.Cancelled()
+        pool = ES_WK.Polisher(dict(q=res.q, r=res.r, noise=ES_SCAN.noise_of(res), st=res.settings, dz=res.dz),
+                              workers, chk)
+        try:
+            info = ES_BOX.screen_many(res, idx, n_max=nmx, pool=pool, per_sigma=per, cancel=canc,
+                                      progress=None if prog is None else
+                                      (lambda n, t: prog(n / max(t, 1), 'box screen: N %d of %d' % (n, t))))
+        finally:
+            pool.close()
+        for sc in info.values():
+            sc['per_sigma'] = bool(per)
+        return info
+
+    def _screen_done(self, info):
+        self._set_busy(False)
+        self.prog.setValue(1000)
+        self._screens.update(info or {})
+        for i in (info or {}):
+            self._boxN.pop(i, None)              # a new screen: back to its lowest AIC
+        self._fill_table()
+        self._update_box_panel()
+        self.status.setText('box screen of %d EDP(s): lowest-AIC box counts %s' % (
+            len(info or {}), ', '.join(str(v['best']) for v in (info or {}).values())))
+
+    def _update_box_panel(self):
+        i = self._current_index()
+        if pg:
+            self.boxPlot.clear()
+        sc = self._screens.get(i) if (i is not None and self.res is not None) else None
+        if not sc or not sc.get('fits'):
+            self.boxNSpin.setEnabled(False)
+            self.boxInfo.setText('not screened' if self.res is not None else '')
+            return
+        win = self._window_of(i)
+        Ns = sorted(sc['fits'])
+        y = [max((sc['fits'][n]['aic'] - sc['edp_aic']) / win, 1e-3) for n in Ns]
+        n_use = self._boxN.get(i, sc['best'])
+        if pg:
+            self.boxPlot.plot(Ns, y, pen=pg.mkPen(60, 60, 160, width=2), symbol='o', symbolSize=6)
+            if n_use in sc['fits']:
+                k = Ns.index(n_use)
+                self.boxPlot.plot([n_use], [y[k]], pen=None, symbol='o', symbolSize=11,
+                                  symbolBrush=pg.mkBrush(220, 60, 20))
+        self.boxNSpin.blockSignals(True)
+        self.boxNSpin.setRange(1, max(Ns))
+        self.boxNSpin.setValue(n_use)
+        self.boxNSpin.blockSignals(False)
+        self.boxNSpin.setEnabled(True)
+        f = sc['fits'].get(n_use)
+        self.boxInfo.setText('lowest AIC at N = %d (tried 1..%d, %s)<br>N = %d: AIC - AIC(EDP) = %.3g windows'
+                             % (sc['best'], max(Ns), 'roughness per interface' if sc.get('per_sigma') else
+                                'one roughness', n_use, (f['aic'] - sc['edp_aic']) / win if f else float('nan')))
+
+    def _box_n_changed(self, n):
+        i = self._current_index()
+        if i is None or i not in self._screens:
+            return
+        self._boxN[i] = int(n)
+        for r_ in range(self.table.rowCount()):
+            it = self.table.item(r_, 0)
+            if it is not None and it.data(Qt.UserRole) == i:
+                c = [self.table.horizontalHeaderItem(k).text() for k in range(self.table.columnCount())].index('boxes')
+                self.table.item(r_, c).setText(self._boxes_text(i))
+        self._update_box_panel()
+
+    # ------------------------------------------------------------ result box -----
+    def _sync_result_box(self):
+        if self.res is None:
+            return
+        st = self.res.settings
+        pn = self.res.audit.get('penalties') or {}
+        for wdg, val in ((self.acceptSpin, st.accept_T), (self.tolSpin, st.dedup_tol),
+                         (self.dipSpin, float(getattr(st, 'dip_max', 0.0) or 0.0))):
+            wdg.blockSignals(True); wdg.setValue(float(val)); wdg.blockSignals(False)
+        ok = ES_SCAN.rank_curvature_allowed(self.res)
+        self.rankCurvSpin.setEnabled(ok)
+        self.rankCurvSpin.blockSignals(True)
+        self.rankCurvSpin.setValue(float(pn.get('curvature', st.curvature) or 0.0) if ok else 0.0)
+        self.rankCurvSpin.blockSignals(False)
+        self.lateralCombo.blockSignals(True)
+        self.lateralCombo.setCurrentIndex([k for k, _ in LATERAL].index(st.lateral))
+        self.lateralCombo.blockSignals(False)
+        self.applyBtn.setEnabled(not self.cancelBtn.isEnabled())
+
+    def _apply_result(self):
+        if self.res is None:
+            return
+        ch = dict(accept_T=self.acceptSpin.value(), dedup_tol=self.tolSpin.value(), dip_max=self.dipSpin.value(),
+                  lateral=LATERAL[self.lateralCombo.currentIndex()][0])
+        if ES_SCAN.rank_curvature_allowed(self.res):
+            ch['curvature'] = self.rankCurvSpin.value()
+        try:
+            new = ES_SCAN.reapply(self.res, **ch)
+        except ValueError as ex:
+            QMessageBox.information(self, 'Not applied', str(ex), QMessageBox.Ok)
+            return
+        self.res = new
+        s = new.summary()
+        self._show_result()
+        self.status.setText('applied to the result: %d accepted, %d distinct -- unsaved' % (s['n_accepted'],
+                                                                                          s['n_distinct']))
+
     # ================================================================ settings =====
     def _settings(self):
         return ES_RES.Settings(rho_top=self.rtSpin.value(), rho_bottom=self.rbSpin.value(), E=self.eSpin.value(),
@@ -616,6 +826,7 @@ class EDPEnumerator(QDialog):
                                qoff_max=self.qoffSpin.value(), rho_lo=self.rhoLo.value(), rho_hi=self.rhoHi.value(),
                                accept_T=self.acceptSpin.value(), dedup_tol=self.tolSpin.value(),
                                audit_n=self.auditSpin.value(), max_polish=self.polishSpin.value(),
+                               dip_max=self.dipSpin.value(),
                                workers=self.workersSpin.value(),
                                lateral=LATERAL[self.lateralCombo.currentIndex()][0])
 
@@ -655,6 +866,8 @@ class EDPEnumerator(QDialog):
             self._tick_clock()
         self.runBtn.setEnabled(not busy)
         self.fitBtn.setEnabled(not busy)
+        self.screenBtn.setEnabled(not busy and self.res is not None)
+        self.applyBtn.setEnabled(not busy and self.res is not None)
         self.famResBtn.setEnabled(not busy and self.res is not None)
         self.cancelBtn.setEnabled(busy)
         for b in (self.pushBtn, self.pushFitBtn):
@@ -813,6 +1026,7 @@ class EDPEnumerator(QDialog):
         self._set_busy(False)
         self._live = None
         self.res = res
+        self._screens, self._boxN = {}, {}
         self._res_path = getattr(self, '_run_path', None)
         self.prog.setValue(1000)
         s = res.summary()
@@ -832,7 +1046,7 @@ class EDPEnumerator(QDialog):
         res = self.res
         rows = self._rows()
         cols = ['chi2/N', 'chi2/N (error column)', 'dAIC', 'K', 'sigma', 'qoff', 'yscale', 'label', 'origin',
-                'family', 'n', 'roughness', 'prior wt', 'flags']
+                'family', 'n', 'roughness', 'prior wt', 'dip (dec)', 'boxes', 'flags']
         self.table.blockSignals(True)
         self.table.clear()
         self.table.setColumnCount(len(cols))
@@ -857,12 +1071,17 @@ class EDPEnumerator(QDialog):
                     m.origin, self._family_text(i, m), str(csize.get(m.cluster, '')) if i in acc else '',
                     '%.3g' % getattr(m, 'roughness', float('nan')),
                     ('%.3g' % res.prior_weight(m)) if (pen_on and i in acc) else '',
-                    ', '.join(m.flags)]
+                    ('%.2f' % m.dip) if np.isfinite(getattr(m, 'dip', float('nan'))) else '',
+                    self._boxes_text(i),
+                    ', '.join(m.flags + (['dips > %g decades' % res.settings.dip_max]
+                                         if ES_RES.dips_too_far(m, res.settings) else []))]
             for c, t in enumerate(vals):
                 it = QTableWidgetItem(t)
                 it.setData(Qt.UserRole, i)
                 if i not in acc:
                     it.setForeground(QColor('#909090'))
+                if c == cols.index('dip (dec)') and ES_RES.dips_too_far(m, res.settings):
+                    it.setForeground(QColor('#c03020'))
                 if 'audit-only' in m.flags:
                     it.setBackground(QColor('#ffe0e0'))
                 self.table.setItem(r_, c, it)
@@ -880,8 +1099,20 @@ class EDPEnumerator(QDialog):
         return '#%d' % fam if (i == fam or not pat) else '#%d:%s' % (fam, pat)
 
     def _current_index(self):
-        it = self.table.selectedItems()
-        return it[0].data(Qt.UserRole) if it else None
+        r_ = self.table.currentRow()
+        if r_ < 0 or self.table.item(r_, 0) is None:
+            it = self.table.selectedItems()
+            return it[0].data(Qt.UserRole) if it else None
+        return self.table.item(r_, 0).data(Qt.UserRole)
+
+    def _selected_indices(self):
+        """The minima selected in the EDP table (ctrl/shift-click), in table order; the current one
+        when nothing else is selected."""
+        rows = sorted({it.row() for it in self.table.selectedItems()})
+        out = [self.table.item(r_, 0).data(Qt.UserRole) for r_ in rows if self.table.item(r_, 0) is not None]
+        if not out and self._current_index() is not None:
+            out = [self._current_index()]
+        return out
 
     def _zgrid(self):
         res = self.res
@@ -916,6 +1147,7 @@ class EDPEnumerator(QDialog):
     def _show_result(self):
         self._preview_shown = False
         self.famResBtn.setEnabled(self.res is not None and not self.cancelBtn.isEnabled())
+        self._sync_result_box()
         self._fill_table()
         self._draw_patterson()
         self._write_report()
@@ -927,6 +1159,7 @@ class EDPEnumerator(QDialog):
             return
         self._draw_edps(i)
         self._draw_reflectivity(i)
+        self._update_box_panel()
 
     def _draw_edps(self, sel):
         res = self.res
@@ -1074,20 +1307,43 @@ class EDPEnumerator(QDialog):
         fit = getattr(self.host, 'fit', None)
         return getattr(fit, 'func', None) if fit is not None else None
 
+    def _model_kind(self):
+        return self.funcCombo.currentData() or 'XLayers'
+
     def _refresh_fit_tab(self):
-        f = self._func()
-        if f is None or ES_AD is None:
-            self.fitInfo.setText('No model selected.')
+        if ES_AD is None:
+            self.fitInfo.setText('The edpscan engine is not available.')
             self.fitBtn.setEnabled(False)
             return
-        ad = ES_AD.adapter_for(f)
-        kind = type(f).__name__
+        f = self._func()
+        host_kind = type(f).__name__ if f is not None else None
+        want = [('XLayers', 'XLayers')]
+        if host_kind is not None and host_kind != 'XLayers':
+            # the main window's own model, whatever it is (mixtures, and any other through the
+            # generic adapter -- as before 2026-12-21, when only the main window's model was used)
+            want.append(('%s (main window)' % host_kind, host_kind))
+        cur = self.funcCombo.currentData()
+        if [self.funcCombo.itemData(k) for k in range(self.funcCombo.count())] != [k for _, k in want]:
+            self.funcCombo.blockSignals(True)
+            self.funcCombo.clear()
+            for txt, k in want:
+                self.funcCombo.addItem(txt, k)
+            pick = cur if cur in [k for _, k in want] else (host_kind if host_kind in [k for _, k in want] else 'XLayers')
+            self.funcCombo.setCurrentIndex([k for _, k in want].index(pick))
+            self.funcCombo.blockSignals(False)
+        kind = self._model_kind()
         lateral = self.res.settings.lateral if self.res is not None else LATERAL[self.lateralCombo.currentIndex()][0]
         can_resize = kind in ES_AD.LAYER_MODELS
         self.resizeChk.setEnabled(can_resize)
+        self.perSigChk.setEnabled(can_resize)
         if not can_resize:
             self.resizeChk.setChecked(False)
-        msg = 'Model <b>%s</b>: %s.' % (kind, ad.describe())
+        if host_kind == kind:
+            src = 'the main window\'s %s (its table and bounds are the starting point)' % kind
+        else:
+            src = 'a new %s (pushing selects it in the main window%s)' % (
+                kind, '' if host_kind is None else ', replacing %s' % host_kind)
+        msg = 'Model <b>%s</b>: %s.' % (kind, src)
         if kind in ES_AD.MIXTURE_MODELS:
             msg += (' The fit compares the model\'s AREA-AVERAGED EDP; the split into phases is not '
                     'determined by one curve -- read the per-phase parameters as unidentified.')
@@ -1098,7 +1354,35 @@ class EDPEnumerator(QDialog):
         if not can_resize:
             msg += ' The layer table is used as is (no resizing for this model).'
         self.fitInfo.setText(msg)
-        self.fitBtn.setEnabled(ok)
+        self.fitBtn.setEnabled(ok and not self.cancelBtn.isEnabled())
+        self.screenBtn.setEnabled(self.res is not None and can_resize and not self.cancelBtn.isEnabled())
+
+    def _fit_function(self):
+        """(func, params, native) for the box fits: a copy of the main window's function when it is
+        the model chosen, else a new XLayers in R/R_F with the result's bulks and energy (the
+        tool's own data, and its covariance if it used one, then serve as ``native``)."""
+        kind = self._model_kind()
+        hf = self._func()
+        per = self.perSigChk.isChecked()
+        if hf is not None and type(hf).__name__ == kind:
+            func = copy.deepcopy(hf)
+            params = copy.deepcopy(self.host.fit.fit_params)
+            func.params = params
+            return func, params, self._native()
+        if kind != 'XLayers':
+            raise RuntimeError('%s is only available as the main window\'s own function' % kind)
+        from Functions.XRR.XLayers import XLayers
+        st = self.res.settings
+        mp = {'Model': {'Layers': ['top', 'bottom'], 'd': [0.0, 1.0], 'rho': [float(st.rho_top), float(st.rho_bottom)],
+                        'mu': [0.0, 0.0], 'sig': [0.0, 3.0]}}
+        func = XLayers(x=np.asarray(self.res.q, float), E=float(st.E), mpar=mp, rrf=True, fix_sig=not per)
+        q = np.asarray(self.res.q, float)
+        if getattr(self.res, 'C', None) is not None:
+            from edpscan.grid import Noise
+            err = Noise(C=np.asarray(self.res.C, float))
+        else:
+            err = np.maximum(np.asarray(self.res.e, float), 1e-12)
+        return func, func.params, (q, np.asarray(self.res.r, float), err)
 
     def _native(self):
         """(q, y, err) in the MODEL's own convention, for the reflectivity check."""
@@ -1118,23 +1402,45 @@ class EDPEnumerator(QDialog):
     def _fit_all(self):
         if self.res is None:
             return
-        f = self._func()
-        if f is None:
+        idx = self._selected_indices()
+        if not idx:
+            QMessageBox.information(self, 'Nothing selected', 'Select one or more EDPs in the table first.',
+                                    QMessageBox.Ok)
             return
-        func = copy.deepcopy(f)
-        params = copy.deepcopy(self.host.fit.fit_params)
-        func.params = params
+        try:
+            func, params, native = self._fit_function()
+        except Exception as ex:                  # noqa: BLE001
+            QMessageBox.warning(self, 'No model', str(ex), QMessageBox.Ok)
+            return
         z = self._zgrid()
-        native = self._native()
         resize = self.resizeChk.isChecked() and self.resizeChk.isEnabled()
         weighting = 'uniform' if self.weightCombo.currentIndex() == 0 else 'band'
         blur = self.blurSpin.value()
         refine = self.refineChk.isChecked()
+        per = self.perSigChk.isChecked()
+        nmx = self.maxBoxSpin.value() or None
+        workers = self.workersSpin.value()
         res = self.res
-        job = lambda prog, canc, snap=None: ES_FIT.fit_family(func, params, res, z, native=native, weighting=weighting,
-                                                   resize=resize, blur_sigma=blur, progress=prog, cancel=canc,
-                                                   refine=refine)
-        if ES_AD.adapter_for(f).thread_safe:
+        screens = dict(self._screens)
+        boxN = dict(self._boxN)
+        screen_job = self._screen_job
+
+        def job(prog, canc, snap=None):
+            new = {}
+            if resize:
+                todo = [i for i in idx if not screens.get(i) or bool(screens[i].get('per_sigma')) != per]
+                if todo:
+                    new = screen_job(res, todo, nmx, per, workers,
+                                     None if prog is None else (lambda f, m: prog(0.5 * f, m)), canc)
+                    screens.update(new)
+            boxes = {i: ES_FIT.propose_boxes(res, i, N=boxN.get(i), screen=screens[i], per_sigma=per)
+                     for i in idx if screens.get(i)} if resize else 'aic'
+            fits = ES_FIT.fit_family(func, params, res, z, native=native, weighting=weighting, resize=resize,
+                                     blur_sigma=blur, refine=refine, which=idx, boxes=boxes,
+                                     per_sigma=per if resize else None, cancel=canc,
+                                     progress=None if prog is None else (lambda f, m: prog(0.5 + 0.5 * f, m)))
+            return dict(fits=fits, screens=new)
+        if ES_AD.adapter_for(func).thread_safe:
             self._start_thread(job, self._fits_done, 'EDP fit')
         else:
             # XPR: one process-wide Julia slot. Run on the GUI thread WITHOUT processEvents,
@@ -1149,6 +1455,11 @@ class EDPEnumerator(QDialog):
 
     def _fits_done(self, fits):
         self._set_busy(False)
+        if isinstance(fits, dict):               # from _fit_all: the fits and any screens run first
+            self._screens.update(fits.get('screens') or {})
+            fits = fits.get('fits')
+            self._fill_table()
+            self._update_box_panel()
         self.fits = fits or []
         nR = len(self.res.q)
         cols = ['target chi2/N', 'N layers', 'EDP rms', 'EDP-fit label', 'R chi2/N (EDP params)',
@@ -1391,7 +1702,11 @@ class EDPEnumerator(QDialog):
                     and len(p.C_native) == len(q):
                 from edpscan.grid import Noise
                 noise = Noise(C=p.C_native)
-            chi2, ys = ES_FIT.reflectivity_check(ft.func, vals, q, y, noise)
+            f = copy.deepcopy(ft.func)
+            hf = self._func()
+            if hf is not None and hasattr(hf, 'rrf') and hasattr(f, 'rrf'):
+                f.rrf = hf.rrf                       # the main window's data convention (raw R or R/R_F)
+            chi2, ys = ES_FIT.reflectivity_check(f, vals, q, y, noise)
             old = vals['yscale']
             vals['yscale'] = float(old) * float(ys)
             return 'yscale re-profiled over the main window (%d points): %.4f -> %.4f' % (len(q), old, vals['yscale'])
@@ -1439,12 +1754,18 @@ class EDPEnumerator(QDialog):
         if why:
             QMessageBox.information(self, 'Not available', why, QMessageBox.Ok)
             return
-        if type(ft.func).__name__ != type(self._func()).__name__:
-            QMessageBox.warning(self, 'Model changed', 'The main window\'s model is no longer the one these '
-                                'EDP fits were made with.', QMessageBox.Ok)
-            return
-        vals = dict(ft.refined if (self.useRefined.isChecked() and ft.refined) else ft.values)
         h = self.host
+        switched = None
+        hf = self._func()
+        if hf is None or type(ft.func).__name__ != type(hf).__name__:
+            old = type(hf).__name__ if hf is not None else None
+            if not self._switch_host_function(ft.func):
+                QMessageBox.warning(self, 'Model not selected', 'Could not select %s in the main window.'
+                                    % type(ft.func).__name__, QMessageBox.Ok)
+                return
+            switched = old or '(none)'
+        fixed_note = self._set_host_fixed(ft.func, new_function=switched is not None)
+        vals = dict(ft.refined if (self.useRefined.isChecked() and ft.refined) else ft.values)
         nudged = self._off_bounds(vals, ft)      # first: yscale is profiled for the values pushed
         ys_note = self._host_yscale(ft, vals)
         if nudged:
@@ -1471,9 +1792,10 @@ class EDPEnumerator(QDialog):
             return
         self._revert = snap
         self.revertBtn.setEnabled(True)
-        self.status.setText('pushed (%s values, %s layers, %d free-flag change(s); %s)%s' % (
+        self.status.setText('%spushed (%s values, %s layers, %d free-flag change(s); %s%s)%s' % (
+            '' if switched is None else 'main window switched from %s to %s; ' % (switched, type(ft.func).__name__),
             'R-refined' if (self.useRefined.isChecked() and ft.refined) else 'EDP-fit', ft.n_layers, len(freed),
-            ys_note or 'yscale as fitted',
+            ys_note or 'yscale as fitted', ('; ' + fixed_note) if fixed_note else '',
             '; the layer table was resized -- use "Revert push" (Undo Fit cannot undo a resize)'
             if need_rows is not None and snap['rows'] != need_rows else
             '; Undo Fit restores the values, "Revert push" also the free flags'))
@@ -1482,6 +1804,68 @@ class EDPEnumerator(QDialog):
                 h.doFit()
             except Exception:                    # noqa: BLE001
                 QMessageBox.warning(self, 'The fit failed', traceback.format_exc()[-1500:], QMessageBox.Ok)
+
+    def _switch_host_function(self, func):
+        """Select ``func``'s class in the main window (its category, then the function), as a user
+        would. Returns True when the main window's function is now of that class."""
+        h = self.host
+        mod = type(func).__module__.split('.')
+        name = type(func).__name__
+        cat = mod[1] if len(mod) >= 3 and mod[0] == 'Functions' else 'XRR'
+        items = h.categoryListWidget.findItems(cat, Qt.MatchExactly)
+        if not items:
+            return False
+        h.categoryListWidget.setCurrentItem(items[0])
+        QApplication.processEvents()
+        it = h.funcListWidget.findItems(name, Qt.MatchExactly)
+        if not it:
+            return False
+        h.funcListWidget.clearSelection()
+        h.funcListWidget.setCurrentItem(it[0])
+        it[0].setSelected(True)
+        QApplication.processEvents()
+        f = self._func()
+        return f is not None and type(f).__name__ == name
+
+    def _set_host_fixed(self, func, new_function=False):
+        """Set the main window's fixed parameters the push depends on, through its own table:
+        fix_sig as the fitted model (one roughness or one per interface), and -- for a function the
+        push just selected -- rrf for the main window's data (raw R or R/R_F) and the energy.
+        Returns a note (or '')."""
+        h = self.host
+        want = {}
+        if hasattr(func, 'fix_sig'):
+            want['fix_sig'] = bool(func.fix_sig)
+        if new_function:
+            if self.prep is not None:
+                want['rrf'] = not bool(self.prep.normalised_here)
+            if self.res is not None:
+                want['E'] = float(self.res.settings.E)
+        t = getattr(h, 'fixedParamTableWidget', None)
+        done = []
+        if t is None:
+            return ''
+        for row in range(t.rowCount()):
+            key = t.item(row, 0).text() if t.item(row, 0) is not None else None
+            if key not in want:
+                continue
+            wdg = t.cellWidget(row, 1)
+            if isinstance(wdg, QComboBox):
+                k = wdg.findText(str(want[key]))
+                if k >= 0 and k != wdg.currentIndex():
+                    wdg.setCurrentIndex(k)
+                    done.append('%s=%s' % (key, want[key]))
+            elif t.item(row, 1) is not None:
+                cur = t.item(row, 1).text()
+                try:
+                    same = abs(float(cur) - float(want[key])) < 1e-12
+                except Exception:                # noqa: BLE001
+                    same = cur == str(want[key])
+                if not same:
+                    t.item(row, 1).setText(str(want[key]))
+                    done.append('%s=%s' % (key, want[key]))
+        QApplication.processEvents()
+        return ('main window set: ' + ', '.join(done)) if done else ''
 
     def _do_revert(self):
         snap = self._revert
@@ -1521,10 +1905,11 @@ class EDPEnumerator(QDialog):
         if not fn:
             return
         try:
-            self.res = ES_RES.load(fn)
+            self.res = ES_SCAN.reapply(ES_RES.load(fn))      # fills the dips of results saved before 2026-12-21
         except Exception:                        # noqa: BLE001
             QMessageBox.warning(self, 'Could not load', traceback.format_exc()[-1500:], QMessageBox.Ok)
             return
+        self._screens, self._boxN = {}, {}
         self._res_path = self.prep.path if self.prep is not None else None
         self.fits = []
         self._show_result()

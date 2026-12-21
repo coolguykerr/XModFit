@@ -369,6 +369,106 @@ def main():
     ok('revert after a main-window fit restores the row count', w.mfitParamTableWidget[mkey].rowCount() == rows0,
        '%d vs %d' % (w.mfitParamTableWidget[mkey].rowCount(), rows0))
 
+    say('\n--- G6a  the Result box (no new run), the dip column, several EDPs selected ---')
+    WARNINGS = []                        # warning boxes raised by the dialog from here on
+    _qmb = sys.modules[type(dlg).__module__].QMessageBox
+    _qmb_warning = _qmb.warning
+    _qmb.warning = staticmethod(lambda *a, **k: WARNINGS.append(str(a[2] if len(a) > 2 else a)))
+    res0 = dlg.res
+    cols = [dlg.table.horizontalHeaderItem(c).text() for c in range(dlg.table.columnCount())]
+    ok('the EDP table shows each endpoint\'s dip and a box-count column', 'dip (dec)' in cols and 'boxes' in cols)
+    ok('Apply to this result is enabled with a result shown', dlg.applyBtn.isEnabled())
+    dlg.acceptSpin.setValue(1.0)
+    dlg._apply_result()
+    app.processEvents()
+    narrow = dlg.res
+    dlg.acceptSpin.setValue(res0.settings.accept_T)
+    dlg._apply_result()
+    app.processEvents()
+    ok('a narrower accept window applied to the result accepts a subset; restoring it restores the result',
+       set(narrow.accepted) <= set(res0.accepted) and dlg.res.accepted == res0.accepted,
+       '%d / %d / %d accepted' % (len(narrow.accepted), len(res0.accepted), len(dlg.res.accepted)))
+    dlg.lateralCombo.setCurrentIndex(1)
+    dlg._apply_result()
+    app.processEvents()
+    ok('lateral regime incoherent (applied): the box fit is disabled', not dlg.fitBtn.isEnabled())
+    dlg.lateralCombo.setCurrentIndex(0)
+    dlg._apply_result()
+    app.processEvents()
+    ok('...and coherent again enables it', dlg.fitBtn.isEnabled())
+    from PyQt5.QtCore import QItemSelectionModel
+    dlg.table.clearSelection()
+    sm = dlg.table.selectionModel()
+    for r_ in (0, 1):
+        sm.select(dlg.table.model().index(r_, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows)
+    app.processEvents()
+    sel = dlg._selected_indices()
+    ok('ctrl-click style selection gives two EDPs', len(sel) == 2, str(sel))
+
+    say('\n--- G7  box screen, chosen N, fit, and a push that selects XLayers in the main window ---')
+    res = dlg.res
+    i0 = sel[0]
+    info = dlg._screen_job(res, [i0], 4, True, 1, None, None)
+    dlg._screen_done(info)
+    app.processEvents()
+    dlg.table.setCurrentCell(0, 0)
+    app.processEvents()
+    sc = dlg._screens.get(i0)
+    ok('the screen ran (N 1..4, roughness per interface) and the table shows the box count',
+       sc is not None and sorted(sc['fits']) == [1, 2, 3, 4] and sc['per_sigma']
+       and dlg.table.item(0, cols.index('boxes')).text().startswith(str(sc['best'])),
+       'best N %s' % (sc['best'] if sc else None))
+    ok('the box panel follows the EDP shown (N spin on its lowest AIC)', dlg.boxNSpin.isEnabled() and
+       dlg.boxNSpin.value() == sc['best'], dlg.boxInfo.text()[:120])
+    n_pick = 2 if sc['best'] != 2 else 3
+    dlg.boxNSpin.setValue(n_pick)
+    app.processEvents()
+    ok('choosing another N records it and the table says so', dlg._boxN.get(i0) == n_pick and
+       dlg.table.item(0, cols.index('boxes')).text().startswith(str(n_pick)))
+    # the main window on an unrelated function: the tool brings its own XLayers
+    cat = w.categoryListWidget.findItems('PeakFunctions', Qt.MatchExactly)
+    w.categoryListWidget.setCurrentItem(cat[0])
+    it = w.funcListWidget.findItems('Gaussian', Qt.MatchExactly)
+    w.funcListWidget.clearSelection()
+    w.funcListWidget.setCurrentItem(it[0])
+    it[0].setSelected(True)
+    app.processEvents()
+    dlg.refresh()
+    app.processEvents()
+    ok('with Gaussian in the main window the tool is still ready and offers XLayers',
+       dlg._not_ready() is None and dlg._model_kind() == 'XLayers' and 'replacing Gaussian' in dlg.fitInfo.text(),
+       dlg.fitInfo.text()[:160])
+    func, params, native = dlg._fit_function()
+    ok('the tool builds its own XLayers (R/R_F, roughness per interface)', type(func).__name__ == 'XLayers'
+       and func.rrf and not func.fix_sig)
+    prop = EF.propose_boxes(res, i0, N=n_pick, screen=sc, per_sigma=True)
+    fits = EF.fit_family(func, params, res, dlg._zgrid(), native=native, resize=True, which=[i0],
+                         boxes={i0: prop}, per_sigma=True)
+    dlg._fits_done(fits)
+    dlg.fitTable.selectRow(0)
+    app.processEvents()
+    n_warn = len(WARNINGS)
+    dlg._push(False)
+    app.processEvents()
+    hf = w.fit.func
+    mkey = w.mfitParamTabWidget.tabText(0)
+    ok('the push selected XLayers in the main window', type(hf).__name__ == 'XLayers', dlg.status.text()[:200])
+    ok('...with one roughness per interface, the data convention and the energy set',
+       w.fit.params.get('fix_sig') is False and w.fit.params.get('rrf') == (not dlg.prep.normalised_here)
+       and abs(float(w.fit.params.get('E', 0)) - res.settings.E) < 1e-9,
+       'fix_sig %s rrf %s E %s' % (w.fit.params.get('fix_sig'), w.fit.params.get('rrf'), w.fit.params.get('E')))
+    ok('...the layer table has the chosen box count', w.mfitParamTableWidget[mkey].rowCount() == n_pick + 2,
+       '%d rows' % w.mfitParamTableWidget[mkey].rowCount())
+    ft = dlg._selected_fit()
+    vals = dict(ft.refined if ft.refined else ft.values)
+    dlg._off_bounds(vals, ft)
+    names = [k for k in vals if k.startswith('__%s_' % mkey) and k in w.fit.fit_params and not w.fit.fit_params[k].expr]
+    bad = [k for k in names if abs(w.fit.fit_params[k].value - vals[k]) > 1e-4 * max(1, abs(vals[k]))]
+    ok('...and the pushed values, no roughness tied', not bad and names and
+       not any(w.fit.fit_params['__%s_sig_%03d' % (mkey, k)].expr for k in range(n_pick + 2)), ', '.join(bad[:5]))
+    ok('no warning box during the switching push', len(WARNINGS) == n_warn, '; '.join(WARNINGS[n_warn:])[:200])
+    _qmb.warning = _qmb_warning
+
     say('\n--- G6  guards ---')
     w.dataListWidget.clearSelection()
     app.processEvents()

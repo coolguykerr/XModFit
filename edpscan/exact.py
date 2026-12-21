@@ -43,6 +43,7 @@ INV_NEAR = 1.0            # 'near' partner: polished and judged by the normal ac
                           # 13-cell, one-sigma profile; physical ones at 0.05-0.06 already sit at chi2/N 1.23-1.24
                           # vs the parent's 1.21 before polishing. On K 14-15 grids all were < 0.1.
 MAX_UNITS = 10            # cap: 2^10 patterns
+ANALYTIC = True           # inversions use amplitude_jac (2026-12-21); False = 2-point differences
 
 
 @njit(cache=False)
@@ -73,6 +74,105 @@ def _amp(Qr, Qi, h, U, kc2):
         B = 0.5 * (psi - dpsi / (1j * k0))
         out[j] = B / A
     return out
+
+
+@njit(cache=False)
+def _amp_grad(Qr, Qi, h, U, kc2):
+    """``_amp`` and d r / d U_s for every slice (2026-12-21): one forward pass keeping each slice's
+    input state, one reverse (adjoint) pass. The slice map is linear,
+    (psi, dpsi) -> M_s (psi, dpsi), M_s = [[c, -sk], [k2 sk, c]], c = cos(kh), sk = sin(kh)/k,
+    k2 = k0^2 - U_s, all even in k; dM/dk2 = [[-h sk/2, -(h c - sk)/(2 k2)], [(sk + h c)/2, -h sk/2]]
+    and dk2/dU = -1. Returns (r (n,), dr/dU (n, nslices)), complex."""
+    n = Qr.shape[0]
+    ns = U.shape[0]
+    out = np.zeros(n, dtype=np.complex128)
+    dU = np.zeros((n, ns), dtype=np.complex128)
+    pin = np.empty(ns, dtype=np.complex128)
+    din = np.empty(ns, dtype=np.complex128)
+    cc = np.empty(ns, dtype=np.complex128)
+    ss = np.empty(ns, dtype=np.complex128)
+    kk2 = np.empty(ns, dtype=np.complex128)
+    for j in range(n):
+        k0 = complex(Qr[j], Qi[j]) / 2.0
+        kb = k0 * np.sqrt(1.0 - kc2 / (k0 * k0))
+        psi = complex(1.0, 0.0)
+        dpsi = 1j * kb
+        for s in range(ns - 1, -1, -1):
+            k2 = k0 * k0 - U[s]
+            k = np.sqrt(k2)
+            kh = k * h
+            c = np.cos(kh)
+            if abs(k) > 1e-14:
+                sk = np.sin(kh) / k
+            else:
+                sk = complex(h, 0.0)
+            pin[s] = psi
+            din[s] = dpsi
+            cc[s] = c
+            ss[s] = sk
+            kk2[s] = k2
+            p1 = c * psi - sk * dpsi
+            d1 = k2 * sk * psi + c * dpsi
+            psi = p1
+            dpsi = d1
+        A = 0.5 * (psi + dpsi / (1j * k0))
+        B = 0.5 * (psi - dpsi / (1j * k0))
+        out[j] = B / A
+        # adjoint of the final state: d r / d psi, d r / d dpsi
+        lp = 0.5 * (A - B) / (A * A)
+        ld = -0.5 * (A + B) / (1j * k0 * A * A)
+        for s in range(0, ns):                     # M_0 was applied last
+            c = cc[s]
+            sk = ss[s]
+            k2 = kk2[s]
+            if abs(k2) > 1e-10:
+                dsk = (h * c - sk) / (2.0 * k2)      # d sk / d k2
+            else:
+                dsk = -h * h * h / 6.0               # its k2 -> 0 limit
+            m11 = -h * sk / 2.0
+            m12 = -dsk
+            m21 = (sk + h * c) / 2.0
+            m22 = -h * sk / 2.0
+            ps = pin[s]
+            ds = din[s]
+            # d r / d U_s = -(lambda . dM/dk2 . v_in)
+            dU[j, s] = -(lp * (m11 * ps + m12 * ds) + ld * (m21 * ps + m22 * ds))
+            # lambda <- lambda M_s (the adjoint of the input of M_s)
+            lp, ld = lp * c + ld * k2 * sk, -lp * sk + ld * c
+    return out, dU
+
+
+def amplitude_jac(grid, g, sigma, Q, shift=0.0):
+    """``amplitude`` and its exact derivatives in the inversion's coordinates
+    (cells (K), sigma, shift): returns (r, J) with J complex, shape (len(Q), K + 2). The slab
+    densities are those of ``Grid.profile`` at z - shift; the trimmed pure-bulk slices and the
+    reference-plane phase are held (piecewise constant in the parameters)."""
+    from scipy.special import erf
+    Q = np.asarray(Q, complex).ravel()
+    zz = grid.zs - shift
+    x = (zz[:, None] - grid.zpos[None, :]) / (math.sqrt(2.0) * float(sigma))
+    rho = grid.rt + 0.5 * ((1.0 + erf(x)) @ np.asarray(g, float))
+    tol = 1e-13
+    live = np.flatnonzero((np.abs(rho - grid.rt) > tol) & (np.abs(rho - grid.rb) > tol))
+    i0, i1 = (int(live[0]), int(live[-1])) if len(live) else (0, len(rho) - 1)
+    cst = 4.0 * np.pi * R_E
+    U = cst * (rho[i0:i1 + 1] - grid.rt)
+    kc2 = cst * (grid.rb - grid.rt)
+    r, dU = _amp_grad(np.ascontiguousarray(Q.real), np.ascontiguousarray(Q.imag), grid.slab, U, kc2)
+    ph = np.exp(1j * Q * i0 * grid.slab)
+    xs = x[i0:i1 + 1]
+    E = erf(xs)
+    ex = np.exp(-xs * xs)
+    K = grid.K
+    Dc = 0.5 * (E[:, :-1] - E[:, 1:])                                 # d rho / d cell_j
+    Ds = (ex * (-xs / (math.sqrt(math.pi) * float(sigma)))) @ np.asarray(g, float)
+    Dsh = (ex * (-1.0 / (math.sqrt(2.0 * math.pi) * float(sigma)))) @ np.asarray(g, float)
+    J = np.empty((len(Q), K + 2), dtype=complex)
+    dUw = dU * cst * ph[:, None]
+    J[:, :K] = dUw @ Dc
+    J[:, K] = dUw @ Ds
+    J[:, K + 1] = dUw @ Dsh
+    return r * ph, J
 
 
 def amplitude(grid, g, sigma, Q, shift=0.0, scale=1.0):
@@ -182,10 +282,11 @@ def kin_flip(x, units, pattern, contrast):
     return gk * (contrast / gk.sum())
 
 
-def invert(grid, target, Q, sig_r, cells0, sigma0, sig_bounds, nfev=300, checkpoint=None):
+def invert(grid, target, Q, sig_r, cells0, sigma0, sig_bounds, nfev=300, checkpoint=None, analytic=None):
     """Fit (cells, sigma, shift) on ``grid`` to the complex amplitude ``target``.
     Returns (cells, sigma, shift, chi2 per point). ``checkpoint()`` (optional) is called on every
-    residual evaluation (the process pool's cancel)."""
+    residual evaluation (the process pool's cancel). ``analytic`` (2026-12-21): the exact
+    Jacobian of ``amplitude_jac`` instead of 2-point differences (K + 2 amplitudes per iteration)."""
     K, dz = grid.K, grid.dz
     lo = np.r_[np.full(K, -1.0), sig_bounds[0], -2.0 * dz]
     hi = np.r_[np.full(K, 2.0), sig_bounds[1], 2.0 * dz]
@@ -197,10 +298,20 @@ def invert(grid, target, Q, sig_r, cells0, sigma0, sig_bounds, nfev=300, checkpo
         dd = (rr - target) / sig_r
         return np.r_[dd.real, dd.imag]
 
+    analytic = ANALYTIC if analytic is None else bool(analytic)
+
+    def jac(xv):
+        if checkpoint is not None:
+            checkpoint()
+        _, J = amplitude_jac(grid, grid.g_from_cells(xv[:K]), xv[K], Q, shift=xv[K + 1])
+        Jw = J / np.asarray(sig_r, float)[:, None]
+        return np.vstack([Jw.real, Jw.imag])
+
     best = None
     for z0 in (0.0, -dz, dz):
         x0 = np.clip(np.r_[cells0, sigma0, z0], lo + 1e-9, hi - 1e-9)
-        sol = least_squares(resid, x0, bounds=(lo, hi), x_scale='jac', max_nfev=nfev)
+        sol = least_squares(resid, x0, jac=jac if analytic else '2-point', bounds=(lo, hi), x_scale='jac',
+                            max_nfev=nfev)
         if best is None or sol.cost < best.cost:
             best = sol
         if 2 * best.cost / len(Q) < 0.1 * INV_TOL:

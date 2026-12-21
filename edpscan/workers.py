@@ -79,7 +79,13 @@ def _invert(*args):
     return EX.invert(*args, checkpoint=_checkpoint)
 
 
-_FUNCS = {'polish': _task, 'invert': _invert}
+def _boxfit(*args):
+    """One N-box refit of the box screen (``boxes.box_fit``)."""
+    from . import boxes as BX
+    return BX.box_fit(*args)
+
+
+_FUNCS = {'polish': _task, 'invert': _invert, 'boxfit': _boxfit}
 
 
 # ---------------------------------------------------------------- main side -----

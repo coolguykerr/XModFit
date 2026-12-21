@@ -47,18 +47,26 @@ U  analytic Jacobian (2026-12-18): parratt_grad = Richardson differences (dR/drh
    unchanged by merging frozen layers; Objective.jac = differences with each penalty, correlated
    noise and a clipped scale; analytic default, old settings load with it; the polish ends
    where the differenced one does; a DPPC scan picks the same K and best AIC, faster.
+   Also the exact-family inversion's adjoint (exact.amplitude_jac) and a family with it = differences.
 V  certificate from the exact gradient (2026-12-18): the part H toys as residuals with a Jacobian
    (saddle with its exact Hessian, minimum, flat, railed stiff minimum, the KKT cases); on a real
    objective the same verdicts as the chi2-difference certificate, better step agreement, at most
    4n+2 gradients; a DPPC scan gives the same K, best AIC and labels.
-W  process pool (2026-12-18): auto worker count; old settings load with it; pooled polishes and
-   pooled exact-family inversions = serial bit for bit; a DPPC scan with audit and families and
+W  process pool (2026-12-18): auto worker count; old settings load with it; pooled polishes = serial
+   bit for bit, pooled exact-family inversions = serial to rounding (BLAS threads); a DPPC scan with audit and families and
    the family stage on a saved result = serial bit for bit; Cancel inside a pooled batch is
    immediate and leaves no worker running.
 X  certificate at the scale bound (2026-12-21): inside the bounds the free branch, unchanged;
    just past a bound ('on bound') the free branch at every step size; well past it ('clipped')
    the held-scale branch; held - free is rank-1 PSD at the kink; a DPPC K=24 endpoint on the
    bound gets one label at every step size.
+Y  dip filter and result-only settings (2026-12-21): a single interface has no dip, a minimum between
+   two points is seen; every endpoint carries its dip and no accepted one exceeds the limit; reapply
+   is idempotent, monotone in the window and the dip limit, fills old results' dips, re-ranks with a
+   rank-only curvature, refuses a curvature change for 'fit'-mode results and search settings.
+Z  box screen (2026-12-21): the box-model Jacobian (one roughness and one per interface); data from a
+   3-box film give a lowest AIC at 3-4 boxes; chi2 never rises with N; pooled = serial bit for bit;
+   propose_boxes / resized_layer_function / fit_family carry the refitted boxes and per-interface sigma.
 
 Run:  "C:/Users/kerr/.conda/envs/cmc-py39/python.exe" validate_edpscan.py [--part ABC...]
 """
@@ -103,7 +111,7 @@ RT, RB = 0.0, 0.334
 def _parts():
     if '--part' in sys.argv:
         return set(sys.argv[sys.argv.index('--part') + 1].upper())
-    return set('ABCDEFGHIJKLMNOPQRSTUVWX')
+    return set('ABCDEFGHIJKLMNOPQRSTUVWXYZ')
 
 
 def part_A():
@@ -1283,6 +1291,41 @@ def part_U():
         tf.append(time.perf_counter() - t0)
     check('one analytic Jacobian is faster than 2-point differences (K=36, best of 5)', min(ta) < min(tf),
           '%.1f ms vs %.1f ms' % (1e3 * min(ta), 1e3 * min(tf)))
+    # 5. the exact-family inversion: amplitude_jac = Richardson differences; a family with it = with differences
+    from edpscan import exact as EX
+    worst = 0.0
+    for K in (6, 20):
+        gr = GR.Grid(K, 5.0, RT, RB, sig_hi=8.0)
+        cells = np.clip(0.33 + 0.12 * rng.standard_normal(K), 0.0, 0.9)
+        Qa = np.linspace(0.03, 0.5, 60) + 1e-4
+        xa = np.r_[cells, 3.0, 1.3]
+        fa = lambda xv: EX.amplitude(gr, gr.g_from_cells(xv[:K]), xv[K], Qa, shift=xv[K + 1])
+        _, Ja = EX.amplitude_jac(gr, gr.g_from_cells(cells), 3.0, Qa, 1.3)
+        cols = []
+        for j in range(len(xa)):
+            h = 1e-5
+            a, b, a2, b2 = xa.copy(), xa.copy(), xa.copy(), xa.copy()
+            a[j] += h; b[j] -= h; a2[j] += h / 2; b2[j] -= h / 2
+            cols.append((4 * (fa(a2) - fa(b2)) / h - (fa(a) - fa(b)) / (2 * h)) / 3)
+        F = np.array(cols).T
+        worst = max(worst, float(np.max(np.linalg.norm(Ja - F, axis=0) / np.maximum(np.linalg.norm(F, axis=0), 1e-300))))
+    check('exact.amplitude_jac (adjoint of the transfer matrix) = Richardson differences (K 6, 20)', worst < 1e-5,
+          'max column rel %.1e' % worst)
+    m0 = r_new.minima[r_new.reps[0]]
+    gr0 = SC.grid_of(r_new, m0)
+    st0 = r_new.settings
+    out = {}
+    for an in (False, True):
+        EX.ANALYTIC = an
+        t0 = time.time()
+        out[an] = (EX.family(gr0, m0.g, m0.sigma, m0.qoff, r_new.q, r_new.r, r_new.e, st0.rho_lo, st0.rho_hi,
+                             (st0.sig_lo, st0.sig_hi), max_units=4)['members'], time.time() - t0)
+    EX.ANALYTIC = True
+    a_, f_ = out[True][0], out[False][0]
+    check('an exact family with the analytic inversion = with differences (same partners, residuals)',
+          len(a_) == len(f_) and all(x['ok'] == y['ok'] and x['near'] == y['near'] and abs(x['resid'] - y['resid']) < 1e-5
+                                     for x, y in zip(a_, f_)),
+          '%d patterns, %.1f s -> %.1f s' % (len(a_), out[False][1], out[True][1]))
 
 def part_V():
     print('Part V: the certificate from the exact gradient (Hessian = differences of 2 J^T r)')
@@ -1435,11 +1478,17 @@ def part_W():
                        invert_many=pol.invert_many)
     finally:
         pol.close()
+    # Since the analytic inversion Jacobian (2026-12-21) its matrix products go through BLAS, whose
+    # threading differs between this process and the single-threaded workers: rounding-level
+    # differences (measured: cells 4e-7 along flat directions, residuals 5e-13; bit for bit with
+    # one BLAS thread here). The verdicts must not differ.
     same = len(fa['members']) == len(fb['members']) and all(
-        a['pattern'] == b['pattern'] and np.array_equal(a['cells'], b['cells']) and a['resid'] == b['resid']
+        a['pattern'] == b['pattern'] and a['ok'] == b['ok'] and a['near'] == b['near'] and a['phys'] == b['phys']
+        and float(np.max(np.abs(a['cells'] - b['cells']))) < 1e-5 and abs(a['resid'] - b['resid']) < 1e-9
         for a, b in zip(fa['members'], fb['members']))
-    check('exact family with pooled inversions = the serial loop, bit for bit', same,
-          '%d patterns' % fa['n_patterns'])
+    check('exact family with pooled inversions = the serial loop (same partners; values to rounding)', same,
+          '%d patterns, max |dcells| %.1e' % (fa['n_patterns'], max(float(np.max(np.abs(a['cells'] - b['cells'])))
+                                                                    for a, b in zip(fa['members'], fb['members']))))
     path = os.path.join(FIXTURES, 'new_rrf.txt')
     if not os.path.isfile(path):
         print('    fixture missing (%s), the scan checks of part W skipped' % path)
@@ -1567,6 +1616,150 @@ def part_X():
     check('DPPC K=24 endpoint with the scale on its bound: the same label at rel 1e-4, 1e-5, 1e-6',
           len(labs) == 1, '%s' % sorted(labs))
 
+def part_Y():
+    print('Part Y: the dip filter and the result-only settings (reapply)')
+    import copy as _copy
+    from edpscan import grid as GR, results as RS, scan as SC
+    q = np.linspace(0.02, 0.5, 60)
+    gr = GR.Grid(6, 5.0, RT, RB)
+    g1 = gr.g_from_cells(np.full(6, RB))                       # a single interface: no dip at all
+    check('a single interface never dips between the points', SC.dip_of(gr, g1, 3.0, 0.0, q) < 0.05,
+          '%.3f decades' % SC.dip_of(gr, g1, 3.0, 0.0, q))
+    # a slab at half the bulk density: equal steps at both faces, so the amplitude has zeros
+    # (Kiessig minima reaching ~0); two points half a fringe either side of one see none of it
+    gf = gr.g_from_cells(np.r_[np.full(4, RB / 2), RB, RB])
+    qq = np.linspace(0.1, 0.5, 8000)
+    R = gr.parratt_rrf(qq, gf, 1.0, 0.0)
+    k = int(np.argmin(R))
+    half = 0.5 * np.pi / (4 * 5.0)
+    qs = np.array([qq[k] - half, qq[k] + half])
+    want = float(np.log10(min(gr.parratt_rrf(qs, gf, 1.0, 0.0)) / R[k]))
+    d = SC.dip_of(gr, gf, 1.0, 0.0, qs)
+    check('a deep minimum between two points is seen: the drop below the lower neighbour, in decades',
+          d > 1.0 and d <= want + 0.05, '%.2f decades (a lower bound; a fine grid: %.2f)' % (d, want))
+    s = RS.Settings()
+    check('the dip limit defaults to 1 decade; old settings load with it', s.dip_max == 1.0 and
+          RS.Settings(**{k_: v for k_, v in s.to_dict().items() if k_ != 'dip_max'}).dip_max == 1.0)
+    path = os.path.join(FIXTURES, 'new_rrf.txt')
+    if not os.path.isfile(path):
+        print('    fixture missing (%s), the scan checks of part Y skipped' % path)
+        return
+    dd = np.loadtxt(path)
+    base = dict(rho_top=RT, rho_bottom=RB, audit_n=0, max_polish=60, exact_family=False)
+    res = SC.run_scan(dd[:, 0], dd[:, 1], dd[:, 2], RS.Settings(**base))
+    check('every endpoint of a scan carries its dip', all(np.isfinite(m.dip) for m in res.minima),
+          'max %.2f decades' % max(m.dip for m in res.minima))
+    check('no accepted endpoint dips beyond the limit', all(res.minima[i].dip <= res.settings.dip_max for i in res.accepted))
+    same = SC.reapply(res)
+    check('reapply with no change reproduces acceptance and clusters', same.accepted == res.accepted and
+          same.reps == res.reps)
+    off = SC.reapply(res, dip_max=0.0)
+    check('dip limit off accepts a superset', set(res.accepted) <= set(off.accepted),
+          '%d -> %d accepted' % (len(res.accepted), len(off.accepted)))
+    tight = SC.reapply(res, accept_T=1.0)
+    back = SC.reapply(tight, accept_T=res.settings.accept_T)
+    check('a narrower window accepts a subset, and going back restores it', set(tight.accepted) <= set(res.accepted)
+          and back.accepted == res.accepted, '%d / %d / %d' % (len(tight.accepted), len(res.accepted), len(back.accepted)))
+    old = _copy.deepcopy(res)
+    for m in old.minima:
+        m.dip = float('nan')
+    filled = SC.reapply(old)
+    check('a result saved before the dip score gets its dips on reapply (the same values)',
+          all(abs(a.dip - b.dip) < 1e-12 for a, b in zip(filled.minima, res.minima)) and filled.accepted == res.accepted)
+    rk = SC.reapply(res, curvature=1.0)
+    check('rank-only curvature on a result polished without it: penalties set, acceptance unchanged',
+          set(rk.accepted) == set(res.accepted) and all(m.penalty > 0 for m in rk.minima if m.certified)
+          and rk.audit['penalties']['curvature_mode'] == 'rank' and res.audit['penalties'].get('curvature', 0.0) == 0.0)
+    fit_mode = _copy.deepcopy(res)
+    fit_mode.audit['penalties'] = dict(curvature=2.0, curvature_mode='fit')
+    try:
+        SC.reapply(fit_mode, curvature=1.0)
+        refused = False
+    except ValueError:
+        refused = True
+    check('a new curvature lambda is refused for a result polished WITH the curvature (needs a rerun)', refused)
+    try:
+        SC.reapply(res, K_min=5)
+        refused = False
+    except ValueError:
+        refused = True
+    check('a search setting is refused by reapply', refused)
+    inc = SC.reapply(res, lateral='incoherent')
+    check('the lateral regime is result-only: its warning follows the setting',
+          any(w_.startswith('lateral regime') for w_ in inc.warnings) and
+          not any(w_.startswith('lateral regime') for w_ in SC.reapply(inc, lateral='coherent').warnings))
+
+
+def part_Z():
+    print('Part Z: the box screen (N-box models refitted to R, N by AIC)')
+    from scipy.optimize._numdiff import approx_derivative
+    from edpscan import grid as GR, results as RS, scan as SC, boxes as BX, edpfit as EF, workers as WK
+    st = RS.Settings(rho_top=RT, rho_bottom=RB, rho_hi=SC.auto_rho_hi(RT, RB))
+    q = np.linspace(0.02, 0.5, 90)
+    rng = np.random.default_rng(41)
+    worst = {}
+    for per in (False, True):
+        for N in (1, 4):
+            ob = BX.BoxObjective(q, np.ones_like(q), np.ones_like(q), st, N, 4.0, 60.0, per_sigma=per)
+            u = np.r_[rng.uniform(5, 15, N), rng.uniform(0.1, 0.5, N), rng.uniform(2, 5, ob.nsig), 2e-4]
+            r0 = ob.model(u)
+            ob = BX.BoxObjective(q, r0 * 1.02, 0.03 * r0, st, N, 4.0, 60.0, per_sigma=per)
+            J = ob.jac(u)
+            cols = []
+            for j in range(len(u)):
+                h = 1e-4 * (ob.hi[j] - ob.lo[j])
+
+                def c(hh):
+                    a, b = u.copy(), u.copy()
+                    a[j] += hh
+                    b[j] -= hh
+                    return (ob.resid(a) - ob.resid(b)) / (2 * hh)
+                cols.append((4 * c(h / 2) - c(h)) / 3)
+            F = np.array(cols).T
+            worst[per] = max(worst.get(per, 0.0), float(np.max(np.linalg.norm(J - F, axis=0) /
+                                                                 np.maximum(np.linalg.norm(F, axis=0), 1e-300))))
+    check('box-model Jacobian = Richardson differences (one roughness; N 1, 4)', worst[False] < 1e-6, '%.1e' % worst[False])
+    check('box-model Jacobian = Richardson differences (roughness per interface)', worst[True] < 1e-6, '%.1e' % worst[True])
+    # synthetic data from a 3-box model: the screen should want ~3 boxes
+    ob = BX.BoxObjective(q, np.ones_like(q), np.ones_like(q), st, 3, 0.0, 60.0)
+    u_true = np.r_[12.0, 8.0, 14.0, 0.45, 0.25, 0.40, 3.0, 0.0]
+    r0 = ob.model(u_true)
+    e0 = 0.02 * r0
+    rd = r0 + e0 * rng.standard_normal(len(q))
+    base = dict(rho_top=RT, rho_bottom=RB, audit_n=0, max_polish=40, exact_family=False, workers=1)
+    res = SC.run_scan(q, rd, e0, RS.Settings(**base))
+    i = res.reps[0]
+    sc = BX.screen(res, i, n_max=6, per_sigma=False)
+    win = res.settings.accept_T * max(1.0, res.minima[i].chi2 / max(len(res.q) - (res.minima[i].K + 3), 1))
+    a3 = (sc['fits'][3]['aic'] - sc['edp_aic']) / win
+    check('data from a 3-box film: the screen\'s lowest AIC is at 3 or 4 boxes, and 3 boxes fit like the EDP',
+          sc['best'] in (3, 4) and a3 < 1.0, 'best N %d; AIC(3) - AIC(EDP) = %.3g windows' % (sc['best'], a3))
+    nested = all(sc['fits'][n + 1]['aic'] <= sc['fits'][n]['aic'] + 2.0 * (2 if True else 0) + 1e-6
+                 for n in sorted(sc['fits'])[:-1])
+    check('with the nested starts chi2 never rises with N', all(sc['fits'][n + 1]['chi2'] <= sc['fits'][n]['chi2'] + 1e-6
+                                                                for n in sorted(sc['fits'])[:-1]) and nested)
+    pool = WK.Polisher(dict(q=res.q, r=res.r, noise=SC.noise_of(res), st=res.settings, dz=res.dz), 3, lambda: None)
+    try:
+        scp = BX.screen(res, i, n_max=6, per_sigma=False, pool=pool)
+    finally:
+        pool.close()
+    check('the screen in 3 workers = serial, bit for bit', all(
+        scp['fits'][n]['aic'] == sc['fits'][n]['aic'] and np.array_equal(scp['fits'][n]['d'], sc['fits'][n]['d'])
+        for n in sc['fits']) and scp['best'] == sc['best'])
+    pb = EF.propose_boxes(res, i, N=3, screen=sc)
+    check('propose_boxes hands on the refitted 3 boxes (d, rho, one sigma per interface)',
+          pb['N'] == 3 and len(pb['d']) == 3 and np.asarray(pb['sig']).shape == (4,) and abs(pb['aic'] - sc['fits'][3]['aic']) < 1e-9)
+    func = _xlayers(q)
+    f2 = EF.resized_layer_function(func, 3, pb, fix_sig=False)
+    mkey = list(f2.__mpar__.keys())[0]
+    sig = [f2.params['__%s_sig_%03d' % (mkey, k)] for k in range(5)]
+    check('the resized XLayers takes one roughness per interface (fix_sig off, no ties, the screened values)',
+          not f2.fix_sig and all(p_.expr is None for p_ in sig) and
+          np.allclose([p_.value for p_ in sig[1:]], np.broadcast_to(pb['sig'], (4,))))
+    fits = EF.fit_family(func, func.params, res, np.arange(-30, 80, 0.5), native=(res.q, res.r, res.e), resize=True,
+                         which=[i], boxes={i: pb}, per_sigma=True, refine=False)
+    check('fit_family uses the box count it is given', len(fits) == 1 and fits[0].n_layers == 3, str(fits[0].n_layers))
+
 if __name__ == '__main__':
     parts = _parts()
     res = None
@@ -1594,4 +1787,6 @@ if __name__ == '__main__':
     if 'V' in parts: part_V()
     if 'W' in parts: part_W()
     if 'X' in parts: part_X()
+    if 'Y' in parts: part_Y()
+    if 'Z' in parts: part_Z()
     sys.exit(finish())

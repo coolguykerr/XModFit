@@ -784,6 +784,92 @@ off.
     - **Validators:** part W (9 checks; timings informational only). Part P's progress-text
       match was loosened ("polish + certify" instead of "... start"). The dialog validator
       checks the control, and its runs go through the pool from the worker thread.
+  - **film17 diagnosis (2026-12-21, blind scripts in `edpscan_tests/runs/film17/`, nothing from the
+    data printed).** A dialog-default run took 54.5 min with 16 workers; the model order chose
+    K* = 55, whereas earlier runs had K fixed at 38.
+    - 22 of the 23 accepted EDPs drop 1.2-4.3 decades between two neighbouring data points in a
+      trough, where chi2 cannot see it. The K = 38 runs drop at most 0.8, and only the EDP the
+      user picked out by eye dips less than 1 decade.
+    - The film length is 0.28 of the sampling limit pi/dq, so the dips are zeros of the
+      amplitude placed between the samples, not under-sampling.
+    - The curvature penalty was off in that run (dialog default); half of the dipping EDPs are
+      smooth in z, so it would not have helped.
+    - q resolution of 3.8e-4 (sigma, 0.08 of the point spacing): chi2 changes by +7 to +69 %
+      without re-polishing, but the dips stay (to 2.0-2.5 decades). Resolution is not the cure;
+      the user decided to defer it as a feature for all of XModFit.
+  - Dip filter (2026-12-21, user request). `scan.dip_of` returns the deepest drop of the model
+    between neighbouring points, in decades. It is a lower bound: 24 samples per interval, so a
+    sharp zero reads 2.7 of 6.1 decades. Every endpoint stores it (`Minimum.dip`).
+    - `Settings.dip_max` (default 1 decade, 0 = off) leaves dipping endpoints out of acceptance
+      (and of `best_fit`, `best_minimum`, via `results.admissible`) and out of the model order:
+      a K whose fits all dip is not an improvement, and K* is chosen among admissible K.
+    - film17 saved result: 1 of 23 accepted survives, the one the user chose by eye.
+    - DPPC: no endpoint dips (max 0.01), so nothing changes.
+  - Result-only settings (2026-12-21, user request). `scan.reapply(res, ...)` changes accept_T,
+    dedup_tol, dip_max, lateral, and a rank-only curvature on a saved result, recomputing
+    acceptance, clusters and the ranking from the saved endpoints.
+    - A curvature change is refused when the result was polished with it ("in the fit", lambda
+      > 0). Any search setting is refused.
+    - Results saved before the dip score get their dips computed.
+    - Dialog: a "Result" group (accept window, identity tol, dip limit, rank-only curvature,
+      lateral regime, "Apply to this result", "Exact families on this result"), apart from
+      "Search settings (a change needs a new run)". Loading a result runs reapply once (dips).
+  - Box screen (2026-12-21, user choice "refit, N by AIC"), new `edpscan/boxes.py`.
+    - **Why:** the first rule (fewest boxes inside the EDP's own 1-sigma band) failed on
+      film17: 22 optimally split boxes stayed ~10x outside the band, and unrefitted box
+      profiles missed the data chi2 by thousands of acceptance windows at every N.
+    - **What it does:** for N = 1..n_max (default K/2.5) the N-box XLayers-style model (erf at
+      every interface; one sigma or one per interface) is REFITTED to R on the fast kernel
+      with an exact Jacobian (`BoxObjective`, checked to 1e-7), scored by AIC = chi2 + 2p.
+    - **Starts per N:** the optimal split of the EDP's cells and of its finely sampled profile
+      (`seed_fine`); nested splits of the best BEAM = 3 fits of N-1; a backward pass merging
+      neighbours of the N+1 fit; and a final pass from unperturbed splits wherever chi2 rose
+      with N.
+    - **Measured on synthetic 3-box data:** without the merge pass the 3-box truth basin was
+      missed (chi2/N 89 vs 0.74); with it, recovered exactly and AIC picks N = 3.
+    - **film17, one roughness for all:** AIC keeps falling to the cap (~22) on every EDP; box
+      models need ~20 boxes to come within a few windows of the grid EDP (8 boxes: 130-180
+      windows behind).
+    - **film17, a roughness per interface:** 1.5-6x closer at 12-14 boxes, still ~14+. The
+      default in the dialog is per interface, and XLayers then gets fix_sig off.
+    - **Screens:** run in the worker pool, several EDPs per batch (`screen_many`); all 23
+      film17 EDPs to N 22 took 432 s (single start; more starts now).
+    - `edpfit.propose_boxes` hands the refitted boxes to `fit_family(boxes=..., per_sigma=...)`;
+      `resized_layer_function` seeds one sigma per interface. `fit_family(boxes='plateaus')`
+      keeps the old rule.
+  - Why the dialog's box fit "hung" (2026-12-21): it didn't. The plateau rule gave film17 EDPs
+    6-51 boxes. Row 1 got 44 boxes, about 90 free parameters, and XLayers' own forward model
+    took 0.23 s per call: about 2 h projected for its R refinement. Row 2 (7 boxes) took 21 s.
+  - Dialog box panel (2026-12-21, user requests).
+    - Model selector: XLayers, plus the main window's own model if it is anything else, so the
+      fork's XPR and any generic-adapter model stay available. No function is needed in the
+      main window: `data.from_host` reads the host's data store then.
+    - "roughness per interface"; "max boxes"; "Screen selected EDPs".
+    - The AIC-against-N curve of the EDP shown, and a per-EDP box count (default the lowest AIC).
+    - "Fit selected EDPs", which screens first where needed. The EDP table is multi-select
+      (ctrl/shift-click) and shows dip and box-count columns.
+    - Push selects the model's class in the main window when it differs, then sets its fixed
+      parameters through the host's own table: fix_sig, and for a newly selected function rrf
+      (from the data convention) and E. `_host_yscale` uses the host's rrf.
+    - Revert after a switching push restores values within the new function (the switch itself
+      is not undone).
+  - Analytic Jacobian for the exact-family inversions (2026-12-21, user request).
+    `exact._amp_grad` is an adjoint pass through the transfer matrix, with complex adjoints and
+    dM/dk2 in closed form. `amplitude_jac` chains it through the slab densities, sigma and the
+    shift; `invert(analytic=None -> exact.ANALYTIC)`.
+    - Agreement with Richardson-extrapolated differences: 2.5e-7. K=55: 7.3 ms against ~111 ms
+      for the 2-point Jacobian.
+    - DPPC families: identical partners (ok and near flags) and residuals to 1e-8, 13 s ->
+      4 s per parent at K 8-9.
+    - Pooled inversions now match serial only to rounding (cells 4e-7 along flat directions,
+      residuals 5e-13, verdicts identical): the Jacobian's matrix products go through BLAS,
+      threaded here but single-threaded in the workers (bit for bit with one thread). Part W's
+      check now asks for the same verdicts.
+  - **Validators (2026-12-21):** parts Y (13) and Z (8); part U +2 (inversion Jacobian, family
+    with it = with differences). Dialog: G6a (Result box, dip column, multi-select) and G7
+    (screen, chosen N, fit with the tool's own XLayers while the main window has Gaussian, then
+    a push that selects XLayers with fix_sig off, rrf and E set, the chosen box count, the
+    values, no ties).
 
 ## 7. Claims to verify (audit hooks)
 

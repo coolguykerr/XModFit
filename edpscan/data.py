@@ -92,6 +92,26 @@ def lateral_default(func):
     return 'coherent'
 
 
+def host_fit_like(host, fname):
+    """A stand-in with a Fit's ``x``, ``y``, ``yerr`` for dataset ``fname``, read straight from the
+    host's data store, for when the main window has no function (so no Fit)."""
+    d = getattr(host, 'data', {}).get(fname)
+    if not d:
+        raise NotApplicable('The selected dataset has no data.')
+
+    class _FitLike(object):
+        func = None
+        cov = None
+    f = _FitLike()
+    if len(d) > 1:
+        f.x = {k: np.asarray(v['x'], float) for k, v in d.items()}
+        return f
+    col = d[list(d.keys())[0]]
+    f.x, f.y, f.yerr = (np.asarray(col['x'], float), np.asarray(col['y'], float),
+                        np.asarray(col['yerr'], float))
+    return f
+
+
 def sidecar_next_to(path):
     """The LSS_Reader2 sidecar written beside a data file (``<stem>.cov.json``), or ''."""
     if not path:
@@ -194,30 +214,35 @@ def from_host(host, use_covariance=True):
         raise NotApplicable('No dataset is selected in the individual data list.')
     fname = names[-1]
     fit = getattr(host, 'fit', None)
-    if fit is None or getattr(fit, 'func', None) is None:
-        raise NotApplicable('No fit function is set for the selected dataset.')
+    func = getattr(fit, 'func', None) if fit is not None else None
+    notes = []
+    if func is None:
+        # 2026-12-21: no function needed -- the tool picks its own box model; the data come from
+        # the host's data store (a Fit-like stand-in, so the fit window and an attached
+        # covariance are read as for a Fit)
+        fit = host_fit_like(host, fname)
+        notes.append('no function in the main window: bulk densities and energy from the boxes below, '
+                     'raw R vs R/R_F guessed from the data')
     if isinstance(fit.x, dict):
         raise NotApplicable('The selected dataset has several columns; the tool needs a single '
                             'reflectivity curve.')
     from fastscan.core import active_arrays
     q, y, err = active_arrays(fit, host.xmin[fname], host.xmax[fname])
-    func = fit.func
-    model = type(func).__name__
-    notes = []
+    model = type(func).__name__ if func is not None else '(none)'
     if len(names) > 1:
         notes.append('%d datasets are selected; analysing the detail dataset %s only'
                      % (len(names), fname.split('<>')[-1]))
     if model in FOOTPRINT_MODELS:
         raise NotApplicable('%s fits raw R including a beam-footprint factor. Remove the footprint '
                             '(footprint-corrected R/R_F) before a model-independent analysis.' % model)
-    bulks = layer_bulks(func)
+    bulks = layer_bulks(func) if func is not None else None
     if bulks is None:
         rt, rb = 0.0, 0.334
         notes.append('bulk densities not taken from the model (no layer table): using 0 / 0.334')
     else:
         rt, rb = bulks
     E = float(getattr(func, 'E', 10.0))
-    rrf = getattr(func, 'rrf', None)
+    rrf = getattr(func, 'rrf', None) if func is not None else None
     raw = (rrf is False) or (rrf is None and looks_raw(q, y))
     if rrf is True and looks_raw(q, y):
         notes.append('the model says R/R_F but the data look like raw R; treated as raw')
@@ -264,5 +289,5 @@ def from_host(host, use_covariance=True):
     e = np.maximum(np.asarray(err, float), 1e-12)
     return Prepared(q=np.asarray(q, float), r=np.asarray(y, float), e=e, dataset=fname,
                     path=fname.split('<>')[-1], model=model, rho_top=rt, rho_bottom=rb, E=E,
-                    normalised_here=bool(raw), lateral=lateral_default(func), notes=notes,
-                    C=C, C_native=C_native, cov_source=cov_source, sidecar=sidecar)
+                    normalised_here=bool(raw), lateral=lateral_default(func) if func is not None else 'coherent',
+                    notes=notes, C=C, C_native=C_native, cov_source=cov_source, sidecar=sidecar)

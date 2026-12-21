@@ -10,6 +10,7 @@ from . import certify as CE
 from .results import Settings, Minimum, ScanResult
 from . import workers as WK
 from .workers import Cancelled
+from .results import admissible
 
 SAMPLES_PER_CELL = 8          # profile sampling for identity: dz/8
 K_CAP_EXTRA = 3               # v1 only: the old cap ceil(Patterson span / dz) + this (v2 uses model order)
@@ -58,7 +59,27 @@ def _window(q, r, e, st):
 # add_exact_families; both build their objectives and identity tests here.
 
 ACCEPT_WARNINGS = ('no endpoint certified', 'COMPLETENESS:', 'the best minimum has cells on the density window',
-                   'on the error column alone')
+                   'on the error column alone', 'DIPS:', 'every certified endpoint dips', 'lateral regime')
+DIP_SAMPLES = 24              # model points inside each interval between neighbouring data points
+
+
+def dip_of(grid, g, sigma, qoff, q, n=DIP_SAMPLES):
+    """The deepest drop of the model R/R_F between two neighbouring data points, in decades below
+    the lower of the two (0 = it never dips below its sampled neighbours). A LOWER bound: DIP_SAMPLES
+    points per interval can miss the bottom of a sharp zero (a slab with an exact zero: 2.7 of
+    6.1 decades), never add depth -- every dip beyond the limit it reports is real. 2026-12-21: on a film
+    at K 55 most accepted EDPs dropped 2-4 decades between points in a trough, where chi2 cannot
+    see it (a zero of the amplitude placed between samples); measured at q resolution
+    sigma 3.8e-4 (0.08 of the point spacing) the dips stay, so the forward model is not the cure."""
+    qs = np.sort(np.asarray(q, float))
+    if len(qs) < 2:
+        return 0.0
+    t = np.arange(1, n + 1) / (n + 1.0)
+    inner = qs[:-1, None] + (qs[1:] - qs[:-1])[:, None] * t[None, :]
+    y_end = np.maximum(grid.parratt_rrf(qs, g, sigma, qoff), 1e-300)
+    y_in = np.maximum(grid.parratt_rrf(inner.ravel(), g, sigma, qoff), 1e-300).reshape(inner.shape)
+    d = np.log10(np.minimum(y_end[:-1], y_end[1:]) / y_in.min(axis=1))
+    return float(max(np.max(d), 0.0))
 
 
 class _Machinery(object):
@@ -94,7 +115,8 @@ class _Machinery(object):
         mm = Minimum(K=K, dz=self.dz, g=g1, sigma=s1, qoff=q1, yscale=obj.yscale(u), chi2=cd, penalty=pen,
                      label=cert['label'], eigmin=cert['eigmin'], cond=cert['cond'],
                      decrement=cert['decrement'], agree=cert['agree'], converged=cert['converged'],
-                     origin=origin, basin=basin, note=note, H=cert['H'], roughness=obj.roughness(u))
+                     origin=origin, basin=basin, note=note, H=cert['H'], roughness=obj.roughness(u),
+                     dip=dip_of(obj.grid, g1, s1, q1, self.q))
         mm.flags = _flags(mm, self.st, obj.grid.contrast) + list(extra_flags)
         return mm
 
@@ -247,10 +269,21 @@ def _acceptance(minima, st, q, r, Cw, e_diag, prof, max_shift, audit, truncated=
     """Certified endpoints inside the DATA-AIC window of the best fit, in the preferred (score)
     order, clustered into distinct profiles. Returns (accepted, reps, nu, warnings); sets
     ``cluster`` on the accepted minima and the audit's completeness summary."""
+    from .results import admissible, dips_too_far
     warns = []
     cert = [m for m in minima if m.certified]
     for m in minima:
         m.cluster = -1
+    n_dip = sum(1 for m in cert if dips_too_far(m, st))
+    if cert and n_dip == len(cert):
+        warns.append('every certified endpoint dips more than %g decades between two neighbouring data points '
+                     '(%d endpoints): nothing accepted -- lower K, add a penalty, or raise the dip limit'
+                     % (st.dip_max, n_dip))
+        return [], [], max(len(q) - 3, 1), warns
+    if n_dip:
+        warns.append('DIPS: %d certified endpoint(s) left out: their model drops more than %g decades between two '
+                     'neighbouring data points (structure the points do not sample)' % (n_dip, st.dip_max))
+    cert = [m for m in cert if not dips_too_far(m, st)]
     if not cert:
         nrail = sum(1 for m in minima if any(f.startswith('interior rail') for f in m.flags))
         warns.append('no endpoint certified as a converged minimum (%d endpoints, %d of them on the density '
@@ -262,7 +295,7 @@ def _acceptance(minima, st, q, r, Cw, e_diag, prof, max_shift, audit, truncated=
     best = aic(bm)
     nu = max(len(q) - (bm.K + 3), 1)
     win = best + st.accept_T * max(1.0, bm.chi2 / nu)
-    accepted = [i for i, m in enumerate(minima) if m.certified and aic(m) <= win]
+    accepted = [i for i, m in enumerate(minima) if admissible(m, st) and aic(m) <= win]
     # in the preferred order (= data AIC with penalties off), so each identity cluster is
     # represented by its most preferred member
     accepted.sort(key=lambda i: (ScanResult.score(minima[i]), aic(minima[i])))
@@ -561,7 +594,7 @@ def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot
     # -- model order (Parratt, bounded scale) ------------------------------------------------------
     t0 = time.time()
     kin = []
-    order, order_cert, best_at = {}, {}, {}
+    order, order_cert, order_adm, best_at = {}, {}, {}, {}
     polished = set()                 # (kin index, member index) already polished as a model-order seed
     prev_sq = []
     best_aic, K_star, stall = np.inf, None, 0
@@ -604,14 +637,18 @@ def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot
                              progress=lambda k, n, K=K: mo_tick(K, 0.4 + 0.6 * k / max(n, 1),
                                                                 'K=%d, polish + certify %d/%d done' % (K, k, n)))
         minima.extend(here)
-        pool = [m_ for m_ in here if m_.certified] or here
+        # admissible = certified and not dipping between the data points (dip_max): a K whose fits
+        # all dip is not an improvement, however low its AIC (2026-12-21: film17 grew to K 55 on such fits)
+        adm = [m_ for m_ in here if admissible(m_, st)]
+        pool = adm or [m_ for m_ in here if m_.certified] or here
         if pool:
             bm_ = min(pool, key=ScanResult.aic)
             best_at[K] = bm_
             order[K] = float(ScanResult.aic(bm_))
             order_cert[K] = any(m_.certified for m_ in here)
+            order_adm[K] = bool(adm)
             if not fixed_range:
-                if K_star is None or order[K] < best_aic - st.K_daic:
+                if adm and (K_star is None or order[K] < best_aic - st.K_daic):
                     best_aic, K_star, stall = order[K], K, 0
                 else:
                     stall += 1
@@ -622,7 +659,8 @@ def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot
     if not order:
         raise ValueError('no Parratt endpoint at any K (%d..%d)' % (K_lo, K_hard))
     if fixed_range or K_star is None:
-        K_star = min(order, key=order.get)
+        pref = {k: v for k, v in order.items() if order_adm.get(k)} or order
+        K_star = min(pref, key=pref.get)
     if fixed_range:
         kept_K = sorted(order)
     else:
@@ -762,6 +800,7 @@ def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot
                  widened=[int(kin[i]['K']) for i in widened],
                  model_order=dict(aic={int(k): v for k, v in order.items()},
                                   certified={int(k): bool(v) for k, v in order_cert.items()},
+                                  admissible={int(k): bool(v) for k, v in order_adm.items()},
                                   K_floor=int(K_floor), K_hard=int(K_hard), K_star=int(K_star),
                                   kept=[int(k) for k in kept_K], reached_cap=bool(reached_cap),
                                   fixed_range=bool(fixed_range), ys_bounds=[st.ys_lo, st.ys_hi]),
@@ -793,7 +832,7 @@ def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot
                 mm = Minimum(K=Ka, dz=dz, g=g1, sigma=s1, qoff=q1, yscale=obj.yscale(u), chi2=obj.chi2_data(u), penalty=chi2 - obj.chi2_data(u),
                              label=cert['label'], eigmin=cert['eigmin'], cond=cert['cond'],
                              decrement=cert['decrement'], agree=cert['agree'], converged=cert['converged'],
-                             origin='audit', note=note, H=cert['H'])
+                             origin='audit', note=note, H=cert['H'], dip=dip_of(obj.grid, g1, s1, q1, q))
                 snap_min(mm)
                 p = prof(mm)
                 match = None
@@ -859,10 +898,7 @@ def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot
         warnings.append(seam_note)
     elif Cw is not None:
         warnings.append('fitted with the full covariance (GLS, data mode): chi2 is r^T C^-1 r')
-    if st.lateral in ('incoherent', 'unknown'):
-        warnings.append('lateral regime "%s": these are EFFECTIVE profiles whose kinematic |F|^2 matches '
-                        'the data; for an incoherent mixture they are neither the area average nor any '
-                        'phase' % st.lateral)
+    warnings.extend(_lateral_warning(st))
     timings['total'] = time.time() - t_start
     tick(1.0, 'done')
     return ScanResult(settings=st, dataset=dataset, q=q, r=r, e=e.e, dz=dz, span=span, C=Cw,
@@ -921,12 +957,82 @@ def add_exact_families(res, parents=0, progress=None, cancel=None):
                                    skipped=fskip, on_saved_result=True)
     tick(0.98, 'exact families: acceptance')
     accepted, reps, nu, awarn = _acceptance(minima, st, q, r, Cw, e_diag, prof, max_shift, audit)
-    warnings = [w for w in res.warnings if not w.startswith(ACCEPT_WARNINGS)] + fwarn + awarn
+    warnings = [w for w in res.warnings if not w.startswith(ACCEPT_WARNINGS)] + fwarn + awarn + _lateral_warning(st)
     timings = dict(res.timings)
     timings['families_saved'] = time.time() - t0
     tick(1.0, 'done: %d parents, %d new partners' % (len(fstats), len(minima) - n0))
     return replace(res, settings=replace(st, exact_family=True), minima=minima, accepted=accepted, reps=reps,
                    audit=audit, warnings=warnings, timings=timings, nu=nu)
+
+
+def _lateral_warning(st):
+    if st.lateral in ('incoherent', 'unknown'):
+        return ['lateral regime "%s": these are EFFECTIVE profiles whose kinematic |F|^2 matches '
+                'the data; for an incoherent mixture they are neither the area average nor any '
+                'phase' % st.lateral]
+    return []
+
+
+# Settings that act on a FINISHED result (``reapply``): none changes a polished endpoint
+RESULT_SETTINGS = ('accept_T', 'dedup_tol', 'dip_max', 'curvature', 'lateral')
+
+
+def rank_curvature_allowed(res):
+    """True when the endpoints were polished WITHOUT a curvature term ('rank' mode, or no curvature),
+    so a new curvature lambda only re-scores them; in 'fit' mode with lambda > 0 it needs a rerun."""
+    pn = res.audit.get('penalties') or {}
+    mode = str(pn.get('curvature_mode', getattr(res.settings, 'curvature_mode', 'fit')) or 'fit')
+    lam = float(pn.get('curvature', res.settings.curvature) or 0.0)
+    return mode == 'rank' or lam == 0.0
+
+
+def reapply(res, **changes):
+    """A NEW ScanResult with the result-only settings (``RESULT_SETTINGS``) changed and acceptance,
+    clusters and the preferred ranking recomputed from the saved endpoints -- no polish, no rerun.
+
+    ``curvature`` re-scores the endpoints with that lambda ('rank only': the endpoints stay as
+    polished); refused (ValueError) when they were polished with a curvature term (see
+    ``rank_curvature_allowed``). Dips missing from a result saved before 2026-12-21 are computed
+    here. ``res`` is not modified."""
+    import copy
+    bad = [k for k in changes if k not in RESULT_SETTINGS]
+    if bad:
+        raise ValueError('not a result-only setting (needs a rerun): %s' % ', '.join(bad))
+    st0 = res.settings
+    changes = {k: v for k, v in changes.items() if v is not None}
+    st = replace(st0, **changes)
+    minima = copy.deepcopy(res.minima)
+    audit = copy.deepcopy(res.audit)
+    q, r = np.asarray(res.q, float), np.asarray(res.r, float)
+    e_diag = np.asarray(res.e, float)
+    Cw = None if getattr(res, 'C', None) is None else np.asarray(res.C, float)
+    for m in minima:
+        if not np.isfinite(getattr(m, 'dip', float('nan'))):
+            m.dip = dip_of(grid_of(res, m), m.g, m.sigma, m.qoff, q)
+    pn = dict(audit.get('penalties') or {})
+    lam_old = float(pn.get('curvature', st0.curvature) or 0.0)
+    if 'curvature' in changes and float(changes['curvature']) != lam_old:
+        if not rank_curvature_allowed(res):
+            raise ValueError('the endpoints were polished with curvature lambda %g ("in the fit"): a new '
+                             'lambda changes the endpoints -- rerun the scan' % lam_old)
+        lam = float(changes['curvature'])
+        noise = noise_of(res)
+        objs = {}
+        for m in minima:
+            if m.K not in objs:
+                objs[m.K] = WK.make_objective(q, r, noise, st, res.dz, m.K, lam, None)
+            ob_ = objs[m.K]
+            u_ = np.r_[m.rho_cells(st.rho_top), m.sigma, m.qoff]
+            m.penalty = float(ob_.chi2(u_) - ob_.chi2_data(u_)) if (ob_.curvature > 0 or len(ob_.qu)) else 0.0
+            m.roughness = float(ob_.roughness(u_))
+        pn.update(curvature=lam, curvature_mode='rank' if lam > 0 else pn.get('curvature_mode', 'fit'))
+        audit['penalties'] = pn
+        st = replace(st, curvature_auto=False)
+    prof, max_shift = _identity(minima, res.kin, res.dz, st)
+    accepted, reps, nu, awarn = _acceptance(minima, st, q, r, Cw, e_diag, prof, max_shift, audit)
+    warnings = [w for w in res.warnings if not w.startswith(ACCEPT_WARNINGS)] + awarn + _lateral_warning(st)
+    return replace(res, settings=st, minima=minima, accepted=accepted, reps=reps, audit=audit,
+                   warnings=warnings, nu=nu)
 
 
 def grid_of(res, m):

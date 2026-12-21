@@ -62,6 +62,9 @@ class Settings:
                                          # (scipy 2-point differences, the behaviour before 2026-12-18)
     workers: int = 0                     # processes polishing independent starts in parallel (edpscan.workers):
                                          # 0 = auto (cores - 1, at most 16), 1 = serial in the calling process
+    dip_max: float = 1.0                 # decades: an endpoint whose model R/R_F drops further than this between
+                                         # two neighbouring data points is not accepted and does not set K
+                                         # (0 = off; scan.dip_of). Applies to a finished result (scan.reapply)
 
     def to_dict(self):
         return asdict(self)
@@ -95,6 +98,8 @@ class Minimum:
     chi2_diag: float = float('nan')      # with a covariance: chi2 of the same model on the error column alone
     family: int = -1                     # v2: index (into minima) of the parent whose exact family contains it
     pattern: str = ''                    # v2: flip pattern relative to that parent ('' = the parent itself)
+    dip: float = float('nan')            # deepest drop of the model between neighbouring data points, decades
+                                         # (scan.dip_of; nan in results saved before 2026-12-21)
 
     def rho_cells(self, rho_top):
         return float(rho_top) + np.cumsum(self.g)[:-1]
@@ -138,16 +143,20 @@ class ScanResult:
         """aic + penalties: the regularised (preferred) ranking; equals aic with penalties off."""
         return m.chi2 + getattr(m, 'penalty', 0.0) + 2.0 * (m.K + 3)
 
+    def admissible(self, m):
+        """Certified, and not dipping between the data points by more than ``settings.dip_max``."""
+        return admissible(m, self.settings)
+
     @property
     def best_minimum(self):
-        """The preferred certified minimum (lowest score); the best fit when penalties are off."""
-        c = [m for m in self.minima if m.certified]
+        """The preferred admissible minimum (lowest score); the best fit when penalties are off."""
+        c = [m for m in self.minima if self.admissible(m)]
         return min(c, key=self.score) if c else None
 
     @property
     def best_fit(self):
-        """The certified minimum with the lowest data AIC (defines the acceptance window)."""
-        c = [m for m in self.minima if m.certified]
+        """The admissible minimum with the lowest data AIC (defines the acceptance window)."""
+        c = [m for m in self.minima if self.admissible(m)]
         return min(c, key=self.aic) if c else None
 
     def prior_weight(self, m):
@@ -182,6 +191,18 @@ class ScanResult:
                     dchi2_spread=spread[1] - spread[0], window_aic=self.chi2_window(),
                     lateral=self.settings.lateral, audit=self.audit.get('summary'),
                     covariance=getattr(self, 'C', None) is not None)
+
+
+def dips_too_far(m, st):
+    """True when ``m``'s model drops more than ``st.dip_max`` decades between two neighbouring data
+    points (unknown dips, nan, never count)."""
+    dmax = float(getattr(st, 'dip_max', 0.0) or 0.0)
+    d = float(getattr(m, 'dip', float('nan')))
+    return dmax > 0 and np.isfinite(d) and d > dmax
+
+
+def admissible(m, st):
+    return m.certified and not dips_too_far(m, st)
 
 
 # ------------------------------------------------------------------ persistence ---

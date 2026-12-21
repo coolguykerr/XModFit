@@ -121,12 +121,67 @@ def propose_layers(minimum, rho_top, rho_bottom, tol=0.05):
     return dict(N=len(d), d=d, rho=rho, sig=float(minimum.sigma), offset=off)
 
 
-def resized_layer_function(func, N, seed=None):
+def segmentations(x, N_max):
+    """Optimal splits of the sequence ``x`` into 1..N_max contiguous segments (least squares about
+    each segment's mean), by one dynamic programme. Returns ``edges(N)``: the N+1 segment edges."""
+    x = np.asarray(x, float)
+    n = len(x)
+    N_max = max(1, min(int(N_max), n))
+    c1 = np.r_[0.0, np.cumsum(x)]
+    c2 = np.r_[0.0, np.cumsum(x * x)]
+    a_ = np.arange(n + 1)
+    D = np.full((N_max + 1, n + 1), np.inf)
+    P = np.zeros((N_max + 1, n + 1), int)
+    D[0, 0] = 0.0
+    for k in range(1, N_max + 1):
+        for b in range(k, n + 1):
+            a = a_[k - 1:b]                          # last segment x[a:b]
+            m = b - a
+            v = D[k - 1, a] + (c2[b] - c2[a] - (c1[b] - c1[a]) ** 2 / m)
+            j = int(np.argmin(v))
+            D[k, b], P[k, b] = v[j], a[j]
+
+    def edges(N):
+        N = max(1, min(int(N), N_max))
+        out = [n]
+        for k in range(N, 0, -1):
+            out.append(int(P[k, out[-1]]))
+        return out[::-1]
+    return edges
+
+
+def propose_boxes(res, i, N=None, screen=None, pool=None, per_sigma=True):
+    """Boxes for EDP ``res.minima[i]`` from the box screen (``boxes.screen``, 2026-12-21): the N-box
+    model refitted to the REFLECTIVITY with the lowest AIC, or the forced count ``N``. ``screen``
+    reuses a screen already run. Returns the :func:`propose_layers` dict (N, d, rho, sig, offset)
+    of the refitted boxes plus ``chi2``, ``aic`` and ``screen``."""
+    from . import boxes as BX
+    sc = screen if screen is not None else BX.screen(res, i, pool=pool, per_sigma=per_sigma)
+    if not sc['fits']:
+        return dict(N=0, d=np.array([]), rho=np.array([]), sig=float(res.minima[i].sigma), offset=0.0,
+                    chi2=np.nan, aic=np.nan, screen=sc)
+    n = int(N) if N else sc['best']
+    if n not in sc['fits']:
+        m = res.minima[i]
+        from . import scan as SC
+        d0, rho0, off, _ = BX.seed(res, i, n)
+        sc['fits'][n] = BX.box_fit(res.q, res.r, SC.noise_of(res), res.settings, m.K, m.dz, m.qoff, m.sigma,
+                                   d0, rho0, off, 400, bool(per_sigma))
+    f = sc['fits'][n]
+    return dict(N=int(n), d=np.asarray(f['d']), rho=np.asarray(f['rho']), sig=np.asarray(f['sig'], float),
+                offset=float(f['offset']), chi2=float(f['chi2']), aic=float(f['aic']), screen=sc)
+
+
+def resized_layer_function(func, N, seed=None, fix_sig=None):
     """A deep copy of an XLayers-family ``func`` whose first table has N boxes
     (N+2 rows: top medium, N boxes, bulk), parameters re-initialised and the scalar
     parameters copied from ``func``. Box d/rho/sig are seeded from ``seed`` when given
-    (a :func:`propose_layers` dict) and set to vary."""
+    (a :func:`propose_layers` / :func:`propose_boxes` dict; ``sig`` one value or one per
+    interface, N+1) and set to vary. ``fix_sig`` (None = as ``func``) sets the copy's one-roughness
+    switch: False = a roughness per interface."""
     f = copy.deepcopy(func)
+    if fix_sig is not None and hasattr(f, 'fix_sig'):
+        f.fix_sig = bool(fix_sig)
     mkey = list(f.__mpar__.keys())[0]
     tab = f.__mpar__[mkey]
     old = {k: list(v) for k, v in tab.items()}
@@ -143,7 +198,8 @@ def resized_layer_function(func, N, seed=None):
         new['d'][1:-1] = list(map(float, seed['d']))
         new['rho'][1:-1] = list(map(float, seed['rho']))
         if 'sig' in new:
-            new['sig'][1:] = [float(seed['sig'])] * (N + 1)
+            sg = np.broadcast_to(np.asarray(seed['sig'], float), (N + 1,))
+            new['sig'][1:] = list(map(float, sg))
     f.__mpar__[mkey] = new
     f.__mkeys__ = list(f.__mpar__.keys())
     oldp = func.params
@@ -386,12 +442,16 @@ def target_profile(res, i, z):
 
 
 def fit_family(func, params, res, z, native=None, weighting='uniform', resize=False, blur_sigma=0.0,
-               progress=None, cancel=None, which=None, refine=True):
+               progress=None, cancel=None, which=None, refine=True, boxes='aic', per_sigma=None):
     """Fit ``func`` to every representative EDP of ``res``. Returns a list of EDPFit.
 
     ``native`` = (q, y, e) of the dataset in the model's own convention, for the
     reflectivity check. With ``resize`` (XLayers only) each target gets its own layer
-    count from :func:`propose_layers`, seeded from the plateaus."""
+    count: ``boxes`` = 'aic' (default, :func:`propose_boxes`: the box screen's lowest-AIC count, its
+    boxes refitted to R), 'plateaus' (:func:`propose_layers`, the rule before 2026-12-21), an int
+    (that many boxes), or a dict {minimum index: count, or a propose_boxes dict}; missing ones use
+    'aic'. ``which`` = the minima indices to fit (default: every distinct EDP). ``per_sigma``
+    (None = as ``func``): True gives each resized table a roughness per interface (fix_sig off)."""
     out = []
     targets = res.reps if which is None else list(which)
     for n, i in enumerate(targets):
@@ -406,9 +466,17 @@ def fit_family(func, params, res, z, native=None, weighting='uniform', resize=Fa
         nl = None
         z0 = 0.0
         if resize and type(func).__name__ in AD.LAYER_MODELS:
-            prop = propose_layers(m, res.settings.rho_top, res.settings.rho_bottom)
+            nb = boxes.get(i, 'aic') if isinstance(boxes, dict) else boxes
+            if isinstance(nb, dict):
+                prop = nb
+            elif nb == 'plateaus':
+                prop = propose_layers(m, res.settings.rho_top, res.settings.rho_bottom)
+            else:
+                prop = propose_boxes(res, i, N=None if nb == 'aic' else int(nb),
+                                     per_sigma=True if per_sigma is None else bool(per_sigma))
             if prop['N'] >= 1:
-                f = resized_layer_function(func, prop['N'], prop)
+                f = resized_layer_function(func, prop['N'], prop,
+                                           fix_sig=None if per_sigma is None else (not per_sigma))
                 nl = prop['N']
                 z0 = prop['offset']
         if f is func and type(func).__name__ in AD.LAYER_MODELS:
