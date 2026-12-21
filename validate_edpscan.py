@@ -50,11 +50,15 @@ U  analytic Jacobian (2026-12-18): parratt_grad = Richardson differences (dR/drh
 V  certificate from the exact gradient (2026-12-18): the part H toys as residuals with a Jacobian
    (saddle with its exact Hessian, minimum, flat, railed stiff minimum, the KKT cases); on a real
    objective the same verdicts as the chi2-difference certificate, better step agreement, at most
-   4n+1 gradients; a DPPC scan gives the same K, best AIC and labels.
+   4n+2 gradients; a DPPC scan gives the same K, best AIC and labels.
 W  process pool (2026-12-18): auto worker count; old settings load with it; pooled polishes and
    pooled exact-family inversions = serial bit for bit; a DPPC scan with audit and families and
    the family stage on a saved result = serial bit for bit; Cancel inside a pooled batch is
    immediate and leaves no worker running.
+X  certificate at the scale bound (2026-12-21): inside the bounds the free branch, unchanged;
+   just past a bound ('on bound') the free branch at every step size; well past it ('clipped')
+   the held-scale branch; held - free is rank-1 PSD at the kink; a DPPC K=24 endpoint on the
+   bound gets one label at every step size.
 
 Run:  "C:/Users/kerr/.conda/envs/cmc-py39/python.exe" validate_edpscan.py [--part ABC...]
 """
@@ -99,7 +103,7 @@ RT, RB = 0.0, 0.334
 def _parts():
     if '--part' in sys.argv:
         return set(sys.argv[sys.argv.index('--part') + 1].upper())
-    return set('ABCDEFGHIJKLMNOPQRSTUVW')
+    return set('ABCDEFGHIJKLMNOPQRSTUVWX')
 
 
 def part_A():
@@ -1357,7 +1361,7 @@ def part_V():
     check('... the two Hessians agree to the chi2-difference noise', worst_dH < 1e-4, 'max rel %.1e' % worst_dH)
     check('... step agreement of the exact-gradient Hessian far better', worst_ag < 1e-6 and worst_ag < 0.01 * worst_old,
           'agree %.1e (chi2 differences: %.1e)' % (worst_ag, worst_old))
-    check('... at most 4n + 1 gradients per certificate, and faster', max(nj) <= 4 * n + 1 and tn < to,
+    check('... at most 4n + 2 gradients per certificate, and faster', max(nj) <= 4 * n + 2 and tn < to,
           '%d gradients (n=%d), %.2f s vs %.2f s for 4' % (max(nj), n, tn, to))
     path = os.path.join(FIXTURES, 'new_rrf.txt')
     if not os.path.isfile(path):
@@ -1478,6 +1482,91 @@ def part_W():
           lat is not None and lat < 1.0 and alive == 0,
           'stopped %s s after the request, %d workers alive 1.5 s later' % ('%.2f' % lat if lat is not None else '-', alive))
 
+def part_X():
+    print('Part X: the certificate at the scale bound (one smooth branch per Hessian)')
+    from edpscan import grid as GR, certify as CE, results as RS, scan as SC
+    rng = np.random.default_rng(37)
+    q = np.linspace(0.015, 0.5, 90)
+    st = RS.Settings(rho_top=RT, rho_bottom=RB, rho_hi=SC.auto_rho_hi(RT, RB))
+    gr = GR.Grid(12, 5.0, RT, RB)
+    lo, hi = CE.bounds_for(gr, st)
+    g0 = gr.g_from_cells(np.clip(0.33 + 0.1 * rng.standard_normal(12), 0.05, 0.6))
+    r0 = gr.parratt_rrf(q, g0, 3.0, 2e-4)
+    e0 = 0.03 * r0
+    rd = 1.05 * (r0 + e0 * rng.standard_normal(len(q)))
+    free = CE.Objective(q, rd, e0, gr, lo, hi, ys_bounds=(None, None))
+    u = CE.polish(free, lo + rng.random(len(lo)) * (hi - lo), stall=0).x
+    raw = GR.profiled_yscale(free.model(u), rd, GR.Noise(e=e0))
+    Hf = CE.certify(free, u)['H']
+
+    def at(ys_hi):
+        return CE.Objective(q, rd, e0, gr, lo, hi, ys_bounds=(None, ys_hi))
+    # inside the bounds: the free branch, as before
+    c_in = CE.certify(at(raw * 1.5), u)
+    check('scale inside its bounds: state "free", the Hessian of the unbounded objective',
+          c_in['scale'] == 'free' and np.max(np.abs(c_in['H'] - Hf)) <= 1e-9 * np.max(np.abs(Hf)), c_in['scale'])
+    # just past the bound (chi2 changes by far less than the tolerance): on the kink
+    ob = at(raw * (1 - 1e-7))
+    labs, hs, states = [], [], []
+    for rel in (1e-4, 1e-5, 1e-6):
+        c = CE.certify(ob, u, rel=rel)
+        labs.append(c['label']); hs.append(c['H']); states.append(c['scale'])
+    spread = max(np.max(np.abs(h - hs[1])) for h in hs) / np.max(np.abs(hs[1]))
+    check('scale 1e-7 past its bound: state "on bound", the FREE branch decides, at every step size',
+          set(states) == {'on bound'} and len(set(labs)) == 1 and np.max(np.abs(hs[1] - Hf)) <= 1e-6 * np.max(np.abs(Hf)),
+          '%s %s, Hessian spread over rel 1e-4..1e-6: %.1e' % (states[1], labs[1], spread))
+    # well past it: the clipped branch (scale held) decides
+    oc = at(raw * 0.95)
+    cc = [CE.certify(oc, u, rel=rel) for rel in (1e-4, 1e-5, 1e-6)]
+    held = CE.Objective(q, rd, e0, gr, lo, hi, ys_bounds=(raw * 0.95, raw * 0.95))
+    hh = CE.certify(held, u)['H']
+    check('scale 5 % past its bound: state "clipped", the Hessian with the scale held, at every step size',
+          all(c['scale'] == 'clipped' for c in cc) and len({c['label'] for c in cc}) == 1
+          and np.max(np.abs(cc[1]['H'] - hh)) <= 1e-6 * np.max(np.abs(hh)),
+          '%s %s' % (cc[1]['scale'], cc[1]['label']))
+    # the theory behind "the free branch decides": at the kink, held - free = a rank-1 PSD term
+    ok_ = at(raw)
+    span = ok_.hi - ok_.lo
+    rl = np.zeros(len(u), dtype=bool)
+    sg = np.ones(len(u))
+    HH = {}
+    for b in (float(raw), 'free'):              # each branch's Hessian, directly
+        ok_.scale_branch = b
+        HH[b] = CE._hessian_from_gradient(ok_, u, CE.REL_STEP * span, 0.5 * CE.REL_STEP * span, rl, sg)[0]
+    ok_.scale_branch = None
+    w = np.linalg.eigvalsh(HH[float(raw)] - HH['free'])
+    check('at the kink: Hessian(scale held) - Hessian(scale free) is rank 1 and positive',
+          w[-1] > 0 and np.max(np.abs(w[:-1])) <= 1e-6 * w[-1] and w[0] > -1e-6 * w[-1],
+          'eigenvalues: top %.3g, rest within %.1e of 0' % (w[-1], np.max(np.abs(w[:-1]))))
+    path = os.path.join(FIXTURES, 'new_rrf.txt')
+    if not os.path.isfile(path):
+        print('    fixture missing (%s), the DPPC check of part X skipped' % path)
+        return
+    dd = np.loadtxt(path)
+    st2 = RS.Settings(rho_top=RT, rho_bottom=RB, rho_hi=SC.auto_rho_hi(RT, RB))
+    idx, qmin, qmax = SC._window_index(dd[:, 0], dd[:, 1], dd[:, 2], st2)
+    qq, rr, ee = dd[idx, 0], dd[idx, 1], dd[idx, 2]
+    dz = np.pi / (st2.oversample * qmax)
+    g24 = GR.Grid(24, dz, RT, RB, sig_hi=st2.sig_hi, E=st2.E)
+    l24, h24 = CE.bounds_for(g24, st2)
+    o24 = CE.Objective(qq, rr, GR.Noise(e=ee), g24, l24, h24, ys_bounds=(st2.ys_lo, st2.ys_hi))
+    r1 = np.random.default_rng(1)
+    for k in (12, 24):
+        r1.random(k + 2)
+    best = None
+    for t in range(3):                         # the endpoints measured in doc 37 rail the scale at K=24
+        uu = CE.polish(o24, l24 + r1.random(len(l24)) * (h24 - l24), stall=0).x
+        c = CE.certify(o24, uu)
+        if c['scale'] == 'on bound':
+            best = (uu, c)
+            break
+    if best is None:
+        print('    no DPPC K=24 endpoint on the scale bound from 3 starts; the DPPC check of part X skipped')
+        return
+    labs = {CE.certify(o24, best[0], rel=rel)['label'] for rel in (1e-4, 1e-5, 1e-6)}
+    check('DPPC K=24 endpoint with the scale on its bound: the same label at rel 1e-4, 1e-5, 1e-6',
+          len(labs) == 1, '%s' % sorted(labs))
+
 if __name__ == '__main__':
     parts = _parts()
     res = None
@@ -1504,4 +1593,5 @@ if __name__ == '__main__':
     if 'U' in parts: part_U()
     if 'V' in parts: part_V()
     if 'W' in parts: part_W()
+    if 'X' in parts: part_X()
     sys.exit(finish())

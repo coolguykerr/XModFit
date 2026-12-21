@@ -727,9 +727,30 @@ off.
     within a neighbourhood ~1e-5 wide, because the scale's multiplier is proportional to the
     8e-6 overshoot. Saddle descent does find lower chi2 from it (K=36: 20.7802 -> 20.7647), so
     SADDLE is the practically useful verdict, but it comes from the step size, not by design.
-    Not fixed. The natural fix is to certify in (u, ys) with ys as an explicit bounded
-    coordinate (the railed/KKT machinery then handles it), plus an explicit rule for
-    near-degenerate multipliers.
+    FIXED 2026-12-21 (next bullet), in u-space rather than the (u, ys) formulation first
+    proposed here: that one does not reproduce the minimised objective when the band-limit
+    penalty is on, because its sqrt(ys) factor is not part of the scale's profiling.
+  - Scale-bound certificate fix (2026-12-21, user request). `certify.scale_branch` takes each
+    Hessian on ONE smooth branch: `Objective.scale_branch` is None (clipped, what is minimised),
+    'free' (unclipped profiled scale) or a number (scale held). Each branch is smooth, so its
+    exact gradient differences cleanly.
+    - **The rule:** scale inside its bounds -> free branch (state 'free', unchanged). Clipped,
+      but clipping changes chi2 by at most the decrement tolerance -> the point is on the kink
+      to within what the certificate resolves (state 'on bound'). There it is a minimum only if
+      chi2 rises on both sides. A quadratic form is even, so each branch's Hessian must have no
+      negative direction anywhere. Held = free + a rank-1 PSD term (checked numerically), so the
+      FREE branch decides. Clipped by more -> the held-scale branch (state 'clipped'), the bound
+      acting as a hard constraint.
+    - **The gradient** in the decrement is still the true (clipped) one. The certificate
+      records the state as `cert['scale']`.
+    - **Measured on the DPPC endpoints:** one label at rel 1e-4, 1e-5 and 1e-6 everywhere,
+      step agreement ~1e-9 (was 1e-2 at the kink). K=24: SADDLE-BOUND, eigmin -2 (free branch,
+      a real negative direction). K=36: DEGENERATE-BOUND, eigmin -0.15 (flat); before, its
+      SADDLE came from the stencil mixing (eigmin -9e3). So no saddle descent runs there now.
+      The descent had found chi2 0.016 lower along that flat direction 2 % of the bounds away,
+      and the point is not certified either way (acceptance unchanged).
+    - **Validators:** part X (7 checks). Part V's gradient budget is now 4n+2 (one extra exact
+      gradient for the true slope).
   - Process pool (2026-12-18, user request). New `edpscan/workers.py`; `Settings.workers` (0 =
     auto = cores - 1, at most 16; 1 = serial), with a "worker processes" control in the dialog.
     The scan's `_Machinery` (formerly the `_machinery` closures) sends batches of independent

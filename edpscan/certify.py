@@ -99,6 +99,9 @@ class Objective(object):
         # runs away on grids that are too small (1.24-1.37 measured) and keeps AIC falling with K
         # (Tim4_F2: to K 19 at 0.87), so the model-order test needs it bounded. None = free on that side.
         self.ys_lo, self.ys_hi = ys_bounds
+        # the certificate's scale branch (``scale_branch``): None = clipped to the bounds (what is
+        # minimised), 'free' = the unclipped profiled scale, a number = the scale held there
+        self.scale_branch = None
         self.qu = unmeasured_band(self.q.max(), grid.dz) if self.bandlimit > 0 else np.zeros(0)
         if len(self.qu):
             self._Eu = np.exp(1j * np.outer(self.qu, grid.zpos))
@@ -171,7 +174,9 @@ class Objective(object):
         den = float(mw @ mw)
         ys_raw = float(mw @ rw / den) if den > 0 else 1.0
         ys = self._ys(m)
-        dys = (rw @ Jw - 2.0 * ys_raw * (mw @ Jw)) / den if (den > 0 and ys == ys_raw) else np.zeros(n)
+        b = self.scale_branch
+        free = den > 0 and (b == 'free' or (b is None and ys == ys_raw))
+        dys = (rw @ Jw - 2.0 * ys_raw * (mw @ Jw)) / den if free else np.zeros(n)
         parts = [ys * Jw + np.outer(mw, dys)]
         D = np.zeros((K + 1, K))                    # dg/dcell: cell j raises g_j and lowers g_j+1
         D[np.arange(K), np.arange(K)] = 1.0
@@ -209,6 +214,11 @@ class Objective(object):
 
     def _ys(self, m):
         ys = profiled_yscale(m, self.r, self.noise)
+        b = self.scale_branch
+        if b == 'free':
+            return ys
+        if b is not None:
+            return float(b)
         if self.ys_lo is not None:
             ys = max(ys, self.ys_lo)
         if self.ys_hi is not None:
@@ -323,6 +333,44 @@ def unit_gradient(obj, u):
     return float(r @ r), 2.0 * (obj.jac(u).T @ r) * (obj.hi - obj.lo)
 
 
+def scale_branch(obj, u, f0, n):
+    """Which smooth branch of chi2 the certificate's Hessian is taken on (2026-12-21).
+
+    The profiled scale is clipped to [ys_lo, ys_hi], so chi2 is C1 but not C2 where the
+    unclipped scale crosses a bound: on the clipped side the scale is held, on the free side it
+    is profiled, and the free side's Hessian is lower by a rank-1 term. A stencil that crosses
+    the kink mixes the two, so the label depended on the step size (measured at K 24/36 on DPPC:
+    SADDLE at rel 1e-5, MIN at 1e-6). Each branch is smooth, so the Hessian is differenced on ONE:
+
+    * 'free' -- the scale is inside its bounds: the profiled branch (no change);
+    * 'on bound' -- clipped, but clipping changes chi2 here by no more than the decrement
+      tolerance: the point is on the kink to within what the certificate resolves. It is a
+      minimum only if chi2 rises on both sides; a quadratic form is even (d and -d), so that
+      means each branch's Hessian has no negative direction at all, and since the free one is
+      the lower of the two, the FREE branch decides;
+    * 'clipped' -- clipping changes chi2 by more than the tolerance: the bound acts as a hard
+      constraint and the clipped branch (scale held) decides.
+
+    Returns ``(branch, state)`` with branch as for ``Objective.scale_branch``."""
+    lo, hi = getattr(obj, 'ys_lo', None), getattr(obj, 'ys_hi', None)
+    if not hasattr(obj, 'scale_branch') or (lo is None and hi is None):
+        return None, 'free'
+    from .grid import profiled_yscale
+    raw = profiled_yscale(obj.model(u), obj.r, obj.noise)
+    if (lo is None or raw >= lo) and (hi is None or raw <= hi):
+        return 'free', 'free'
+    held = float(lo if (lo is not None and raw < lo) else hi)
+    prev = obj.scale_branch
+    obj.scale_branch = 'free'
+    try:
+        fp = obj.chi2(u)
+    finally:
+        obj.scale_branch = prev
+    if f0 - fp <= decrement_tol(obj, f0, n):
+        return 'free', 'on bound'
+    return held, 'clipped'
+
+
 def _hessian_from_gradient(obj, u, h1, h2, railed, sgn):
     """Unit-cube Hessian by differences of the exact gradient (2026-12-18).
 
@@ -384,8 +432,19 @@ def certify(obj, u, rel=REL_STEP):
     # chi2-difference path, stencils at a copy of the point shifted inward (only those)
     sgn = np.where(u - obj.lo <= obj.hi - u, 1.0, -1.0)        # inward direction
     free = ~railed
+    scale_state = 'n/a'
     if exact_gradient(obj):
-        H2, agree, gvec, f0 = _hessian_from_gradient(obj, u, h1, h2, railed, sgn)
+        f0, gvec = unit_gradient(obj, u)
+        branch, scale_state = scale_branch(obj, u, f0, n)
+        if hasattr(obj, 'scale_branch'):
+            prev = obj.scale_branch
+            obj.scale_branch = branch
+            try:
+                H2, agree, _, _ = _hessian_from_gradient(obj, u, h1, h2, railed, sgn)
+            finally:
+                obj.scale_branch = prev
+        else:
+            H2, agree, _, _ = _hessian_from_gradient(obj, u, h1, h2, railed, sgn)
     else:
         uc = np.where(railed, np.clip(u, obj.lo + 2.0 * h1, obj.hi - 2.0 * h1), u)
         S = np.diag(span)
@@ -460,7 +519,7 @@ def certify(obj, u, rel=REL_STEP):
     converged = bool(np.isfinite(dec) and abs(dec) <= dec_tol)
     return dict(label=label, eigmin=eigmin, cond=cond, null=null, H=H2, agree=agree,
                 gnorm=float(np.linalg.norm(gvec)), decrement=dec, converged=converged,
-                railed=railed, dec_tol=dec_tol, kkt=kkt, kkt_active=kkt_active)
+                railed=railed, dec_tol=dec_tol, kkt=kkt, kkt_active=kkt_active, scale=scale_state)
 
 
 def polish_and_certify(obj, u0, max_saddle_steps=3, step=0.02):
