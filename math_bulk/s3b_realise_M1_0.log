@@ -1,0 +1,16 @@
+M1: c=3 L=1; 13 exterior B-zeros with Re k>0 in band; closest to the real axis:
+   k = 17.13231 -0.21862i   (w = (33.999952 - 0.44066397j))
+   k = 9.66744 -0.33242i   (w = (18.858251 - 0.68207185j))
+   k = 23.38527 -0.35497i   (w = (46.577368 - 0.7129014j))
+   k = 40.19981 -0.39295i   (w = (80.287528 - 0.78700525j))
+   k = 31.74695 -0.39721i   (w = (63.351864 - 0.79619704j))
+   k = 15.55080 +0.96435i   (w = (30.810659 + 1.9470953j))
+   k = 26.61608 +1.45769i   (w = (53.063055 + 2.9246994j))
+   k = 36.56842 +1.51691i   (w = (73.013784 + 3.0389501j))
+
+flip k_eta = 17.13231-0.21862i : |target(t=1) - r*P| max = 5.0e-16 ; |P| on R: [1.000000000000000, 1.000000000000000]
+   continuation done (p=8, M=60): rel. residual 5.42e-03  [294 s]
+   p=12 M=120 : rel. residual 6.03e-05 | off-band (k in (135, 270]) rel. error 1.19e-04 | interface jumps [-16.9965  13.0032] (parent [-17.  13.]) | V(0+)=8.0001 V(L-)=11.9997
+   p=16 M=240 : rel. residual 7.27e-06 | off-band (k in (135, 270]) rel. error 4.37e-05 | interface jumps [-16.9981  13.0013] (parent [-17.  13.]) | V(0+)=8.0001 V(L-)=11.9997
+   p=20 M=400 : rel. residual 2.24e-06 | off-band (k in (135, 270]) rel. error 3.02e-05 | interface jumps [-16.9981  13.0012] (parent [-17.  13.]) | V(0+)=8.0001 V(L-)=11.9998
+   p=26 M=600 : rel. residual 1.32e-06 | off-band (k in (135, 270]) rel. error 2.90e-05 | interface jumps [-16.9981  13.0012] (parent [-17.  13.]) | V(0+)=8.0001 V(L-)=11.9998

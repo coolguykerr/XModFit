@@ -1,0 +1,13 @@
+S1: first resonances (zeros of A, physical LHP) and the second-sheet zeros of r they induce:
+   resonance k=(4.793999 - 1.525531j) -> second-sheet zero of r at k=(-4.793999 + 1.525531j) (|B| there 9.9e-31; Im k > 0: True); r on the physical sheet at that k = (0.1141 - 0.015022j) ; |r~| at 1e-8 from it = 3.68e+07
+   resonance k=(6.134394 - 3.406035j) -> second-sheet zero of r at k=(-6.134394 + 3.406035j) (|B| there 1.7e-30; Im k > 0: True); r on the physical sheet at that k = (0.014749 + 0.027794j) ; |r~| at 1e-8 from it = 2.45e+07
+   resonance k=(9.084321 - 3.838423j) -> second-sheet zero of r at k=(-9.084321 + 3.838423j) (|B| there 2.3e-30; Im k > 0: True); r on the physical sheet at that k = (0.012482 + 0.01957j) ; |r~| at 1e-8 from it = 1.93e+07
+   resonance k=(12.54791 - 4.615147j) -> second-sheet zero of r at k=(-12.54791 + 4.615147j) (|B| there 3.2e-30; Im k > 0: True); r on the physical sheet at that k = (0.010012 + 0.0070454j) ; |r~| at 1e-8 from it = 1.20e+07
+S2: exterior-sheet w(k) vs principal sqrt(k^2-c^2):
+   k=(5.0 - 1.0j) kb_ext=(4.06373 - 1.2304j)      kb_principal=(4.06373 - 1.2304j)      same sheet: True
+   k=(-5.0 - 1.0j) kb_ext=(-4.06373 - 1.2304j)     kb_principal=(4.06373 + 1.2304j)      same sheet: False
+   k=(-5.0 + 1.0j) kb_ext=(-4.06373 + 1.2304j)     kb_principal=(4.06373 - 1.2304j)      same sheet: False
+   k=(2.0 - 0.1j) kb_ext=(0.0892824 - 2.24008j)   kb_principal=(0.0892824 - 2.24008j)   same sheet: True
+   k=(-2.0 - 0.1j) kb_ext=(-0.0892824 - 2.24008j)  kb_principal=(0.0892824 + 2.24008j)   same sheet: False
+S3: 8 exterior B-zeros tracked from lam=1 to lam=1e-3; min over the path of (|w|/c - 1) per zero: [ 3.149  3.388  5.342  9.393 10.439 14.68  16.893 16.945]
+    all stay outside the circle: True

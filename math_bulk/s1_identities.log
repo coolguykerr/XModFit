@@ -1,0 +1,7 @@
+n=1 slabs:  I1 residual = 0   I2 residual = 0   I3 residual = 0
+n=2 slabs:  I1 residual = 0   I2 residual = 0   I3 residual = 0
+n=3 slabs:  I1 residual = 0   I2 residual = 0   I3 residual = 0
+I4: h(w)h(-w)-1 = 0 ;  h(-c^2/w)/h(w) - P(k(w)) = 0 ;  F - 1/(h(w)h(c^2/w)) = 0
+I4d: K(-c^2/z) + K(z) = 0
+I5 (trig, 3 slabs, 20 random w, 50 digits): max |I1| rel 8.3e-51, |I2| 7.8e-47, |I3| 7.8e-47
+ALL IDENTITIES VERIFIED

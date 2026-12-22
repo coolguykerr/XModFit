@@ -1,0 +1,52 @@
+M1 (c=3, 10 in-band exterior zeros):
+   parent                                     min Im m / Im k^2 = +7.430e-02  Herglotz
+   flip k=6.256+1.6987i                       min Im m / Im k^2 = +6.677e-02  Herglotz
+   flip k=6.345-2.3851i                       min Im m / Im k^2 = +7.891e-02  Herglotz
+   flip k=9.667-0.3324i                       min Im m / Im k^2 = +7.468e-02  Herglotz
+   flip k=15.551+0.9644i                      min Im m / Im k^2 = +7.403e-02  Herglotz
+   flip k=15.935-2.1440i                      min Im m / Im k^2 = +7.490e-02  Herglotz
+   flip k=17.132-0.2186i                      min Im m / Im k^2 = +7.435e-02  Herglotz
+   flip k=23.385-0.3550i                      min Im m / Im k^2 = +7.433e-02  Herglotz
+   flip k=26.610-2.5609i                      min Im m / Im k^2 = +7.447e-02  Herglotz
+   flip k=26.616+1.4577i                      min Im m / Im k^2 = +7.422e-02  Herglotz
+   flip k=31.747-0.3972i                      min Im m / Im k^2 = +7.432e-02  Herglotz
+   ALL 10 in-band flips at once               min Im m / Im k^2 = +7.642e-02  Herglotz
+   control C1 (added zero at 18.703+0.30i)    min Im m / Im k^2 = +7.435e-02  Herglotz
+M2s (c=0.511, 7 in-band exterior zeros):
+   parent                                     min Im m / Im k^2 = +8.304e-02  Herglotz
+   flip k=3.739-1.0723i                       min Im m / Im k^2 = +8.320e-02  Herglotz
+   flip k=6.063-0.6980i                       min Im m / Im k^2 = +8.310e-02  Herglotz
+   flip k=9.073-0.7971i                       min Im m / Im k^2 = +8.307e-02  Herglotz
+   flip k=12.837-1.2395i                      min Im m / Im k^2 = +8.306e-02  Herglotz
+   flip k=15.875-1.1304i                      min Im m / Im k^2 = +8.305e-02  Herglotz
+   flip k=18.676-0.3761i                      min Im m / Im k^2 = +8.304e-02  Herglotz
+   flip k=21.939-0.9994i                      min Im m / Im k^2 = +8.305e-02  Herglotz
+   ALL 7 in-band flips at once                min Im m / Im k^2 = +8.324e-02  Herglotz
+   control C1 (added zero at 20.247+0.30i)    min Im m / Im k^2 = +8.304e-02  Herglotz
+M3 (c=3, 23 in-band exterior zeros):
+   parent                                     min Im m / Im k^2 = +8.111e-02  Herglotz
+   flip k=2.593+0.8819i                       min Im m / Im k^2 = +7.827e-02  Herglotz
+   flip k=2.801+0.0002i                       min Im m / Im k^2 = +8.111e-02  Herglotz
+   flip k=4.090-0.6936i                       min Im m / Im k^2 = +8.192e-02  Herglotz
+   flip k=5.062+1.2299i                       min Im m / Im k^2 = +7.940e-02  Herglotz
+   flip k=5.461+0.0168i                       min Im m / Im k^2 = +8.109e-02  Herglotz
+   flip k=6.655-0.7568i                       min Im m / Im k^2 = +8.153e-02  Herglotz
+   flip k=7.752+0.0330i                       min Im m / Im k^2 = +8.110e-02  Herglotz
+   flip k=8.026+1.1442i                       min Im m / Im k^2 = +8.062e-02  Herglotz
+   flip k=9.589-0.7185i                       min Im m / Im k^2 = +8.128e-02  Herglotz
+   flip k=10.506-0.0327i                      min Im m / Im k^2 = +8.112e-02  Herglotz
+   flip k=11.131+1.1318i                      min Im m / Im k^2 = +8.094e-02  Herglotz
+   flip k=12.627-0.6799i                      min Im m / Im k^2 = +8.118e-02  Herglotz
+   flip k=13.443-0.0876i                      min Im m / Im k^2 = +8.112e-02  Herglotz
+   flip k=14.247+1.1331i                      min Im m / Im k^2 = +8.104e-02  Herglotz
+   flip k=15.708-0.6482i                      min Im m / Im k^2 = +8.114e-02  Herglotz
+   flip k=16.459-0.1281i                      min Im m / Im k^2 = +8.112e-02  Herglotz
+   flip k=17.371+1.1349i                      min Im m / Im k^2 = +8.107e-02  Herglotz
+   flip k=18.809-0.6226i                      min Im m / Im k^2 = +8.113e-02  Herglotz
+   flip k=19.516-0.1588i                      min Im m / Im k^2 = +8.111e-02  Herglotz
+   flip k=20.500+1.1363i                      min Im m / Im k^2 = +8.109e-02  Herglotz
+   flip k=21.923-0.6016i                      min Im m / Im k^2 = +8.112e-02  Herglotz
+   flip k=22.597-0.1831i                      min Im m / Im k^2 = +8.111e-02  Herglotz
+   flip k=23.631+1.1372i                      min Im m / Im k^2 = +8.110e-02  Herglotz
+   ALL 23 in-band flips at once               min Im m / Im k^2 = +7.729e-02  Herglotz
+   control C1 (added zero at 3.325+0.30i)     min Im m / Im k^2 = +8.160e-02  Herglotz

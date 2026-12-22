@@ -1,0 +1,6 @@
+M4: c=3 L=0.8 h=0.008, 1023082 k-points up to 5000, 9 exterior zeros in band
+h=0.0080: parent |V_rec - c^2| beyond L 1.03e+00 | max|V~ - V_rec| beyond L: near-cut flip 2.809+0.008i 3.32e+00, all flips 8.87e-01, control C1 2.22e+01
+M4: c=3 L=0.8 h=0.004, 1023082 k-points up to 5000, 9 exterior zeros in band
+h=0.0040: parent |V_rec - c^2| beyond L 1.19e-02 | max|V~ - V_rec| beyond L: near-cut flip 2.809+0.008i 2.27e-02, all flips 4.46e-02, control C1 2.22e+01
+M4: c=3 L=0.8 h=0.002, 1023082 k-points up to 5000, 9 exterior zeros in band
+h=0.0020: parent |V_rec - c^2| beyond L 4.53e-03 | max|V~ - V_rec| beyond L: near-cut flip 2.809+0.008i 1.15e-02, all flips 7.17e-03, control C1 2.22e+01

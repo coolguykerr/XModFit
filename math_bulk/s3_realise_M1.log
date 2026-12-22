@@ -1,0 +1,41 @@
+M1: c=3 L=1; 10 exterior B-zeros with Re k>0 in band; closest to the real axis:
+   k = 17.13231 -0.21862i   (w = (33.999952 - 0.44066397j))
+   k = 9.66744 -0.33242i   (w = (18.858251 - 0.68207185j))
+   k = 23.38527 -0.35497i   (w = (46.577368 - 0.7129014j))
+   k = 31.74695 -0.39721i   (w = (63.351864 - 0.79619704j))
+   k = 15.55080 +0.96435i   (w = (30.810659 + 1.9470953j))
+   k = 26.61608 +1.45769i   (w = (53.063055 + 2.9246994j))
+   k = 6.25552 +1.69874i   (w = (11.814325 + 3.6103872j))
+   k = 15.93513 -2.14401i   (w = (31.590618 - 4.3263234j))
+
+flip k_eta = 17.13231-0.21862i : |target(t=1) - r*P| max = 5.0e-16 ; |P| on R: [1.000000000000000, 1.000000000000000]
+   continuation done (p=8, M=60): rel. residual 5.54e-04  [62 s]
+   p= 8 M= 60 : rel. residual 5.54e-04 | off-band (k in (45, 90]) rel. error 3.49e-02 | interface jumps [-15.879   14.0559] (parent [-17.  13.]) | V(0+)=8.0624 V(L-)=11.9252
+   p=12 M=120 : rel. residual 3.29e-07 | off-band (k in (45, 90]) rel. error 1.34e-02 | interface jumps [-16.1802  13.8067] (parent [-17.  13.]) | V(0+)=7.9791 V(L-)=12.0040
+   p=16 M=240 : rel. residual 1.36e-08 | off-band (k in (45, 90]) rel. error 1.48e-02 | interface jumps [-16.1639  13.8132] (parent [-17.  13.]) | V(0+)=7.9699 V(L-)=12.0085
+   p=20 M=400 : rel. residual 1.19e-08 | off-band (k in (45, 90]) rel. error 1.47e-02 | interface jumps [-16.1634  13.8131] (parent [-17.  13.]) | V(0+)=7.9713 V(L-)=12.0084
+   with a free segment [L, 1.3L]: rel. residual 9.13e-09, max |V - c^2| there = 1.13e-03 (c^2 = 9)
+
+flip k_eta = 9.66744-0.33242i : |target(t=1) - r*P| max = 4.7e-16 ; |P| on R: [1.000000000000000, 1.000000000000000]
+   continuation done (p=8, M=60): rel. residual 7.79e-06  [89 s]
+   p= 8 M= 60 : rel. residual 7.79e-06 | off-band (k in (45, 90]) rel. error 5.81e-04 | interface jumps [-17.0292  13.0024] (parent [-17.  13.]) | V(0+)=7.9995 V(L-)=11.9992
+   p=12 M=120 : rel. residual 1.83e-08 | off-band (k in (45, 90]) rel. error 4.67e-04 | interface jumps [-17.0285  13.0036] (parent [-17.  13.]) | V(0+)=8.0009 V(L-)=11.9990
+   p=16 M=240 : rel. residual 9.74e-09 | off-band (k in (45, 90]) rel. error 4.93e-04 | interface jumps [-17.0285  13.0035] (parent [-17.  13.]) | V(0+)=8.0016 V(L-)=11.9989
+   p=20 M=400 : rel. residual 7.00e-09 | off-band (k in (45, 90]) rel. error 5.28e-04 | interface jumps [-17.0282  13.0026] (parent [-17.  13.]) | V(0+)=8.0014 V(L-)=11.9987
+   with a free segment [L, 1.3L]: rel. residual 2.21e-09, max |V - c^2| there = 3.01e-04 (c^2 = 9)
+
+flip k_eta = 6.25552+1.69874i : |target(t=1) - r*P| max = 6.3e-16 ; |P| on R: [1.000000000000000, 1.000000000000000]
+   continuation done (p=8, M=60): rel. residual 3.03e-06  [107 s]
+   p= 8 M= 60 : rel. residual 3.03e-06 | off-band (k in (45, 90]) rel. error 2.77e-04 | interface jumps [-17.0136  13.005 ] (parent [-17.  13.]) | V(0+)=8.0006 V(L-)=11.9999
+   p=12 M=120 : rel. residual 1.24e-08 | off-band (k in (45, 90]) rel. error 2.22e-04 | interface jumps [-17.0144  13.0043] (parent [-17.  13.]) | V(0+)=8.0009 V(L-)=11.9999
+   p=16 M=240 : rel. residual 1.10e-08 | off-band (k in (45, 90]) rel. error 2.41e-04 | interface jumps [-17.0148  13.0044] (parent [-17.  13.]) | V(0+)=8.0005 V(L-)=11.9999
+   p=20 M=400 : rel. residual 7.02e-09 | off-band (k in (45, 90]) rel. error 3.25e-04 | interface jumps [-17.0156  13.004 ] (parent [-17.  13.]) | V(0+)=8.0012 V(L-)=11.9999
+   with a free segment [L, 1.3L]: rel. residual 6.33e-09, max |V - c^2| there = 3.19e-04 (c^2 = 9)
+control C1 add zero at k=18.7031+0.3000i : p= 8 M= 60 rel. residual 3.77e-02
+control C1 add zero at k=18.7031+0.3000i : p=12 M=120 rel. residual 3.60e-02
+control C1 add zero at k=18.7031+0.3000i : p=16 M=240 rel. residual 3.60e-02
+control C1 add zero at k=18.7031+0.3000i : p=20 M=400 rel. residual 3.60e-02
+control C1 add zero at k=17.1323+0.2186i : p= 8 M= 60 rel. residual 5.54e-04
+control C1 add zero at k=17.1323+0.2186i : p=12 M=120 rel. residual 3.52e-07
+control C1 add zero at k=17.1323+0.2186i : p=16 M=240 rel. residual 1.64e-08
+control C1 add zero at k=17.1323+0.2186i : p=20 M=400 rel. residual 1.39e-08

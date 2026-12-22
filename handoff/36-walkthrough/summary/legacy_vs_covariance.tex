@@ -1,0 +1,237 @@
+\documentclass[10pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[a4paper,margin=2.1cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+\captionsetup{font=small,labelfont=bf}
+\definecolor{leg}{HTML}{257DE0}
+\definecolor{new}{HTML}{00B894}
+\definecolor{boxbg}{HTML}{F3F6F9}
+\newcommand{\A}{\text{\AA}}
+\newcommand{\keybox}[1]{\par\noindent\colorbox{boxbg}{\begin{minipage}{\dimexpr\linewidth-2\fboxsep}\small #1\end{minipage}}\par}
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+
+\title{\textbf{Legacy versus new: what the new reduction and covariance fitting change}\\[0.3em]
+\large A worked example on one specular reflectivity measurement}
+\author{XModJointFit handoff, doc 36 companion}
+\date{10 December 2026}
+
+\begin{document}
+\maketitle
+
+\keybox{\textbf{In short.}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \textbf{The data barely change.} The new reduction moves each scan by 0.1--0.2\,\%, by the same amount at every point of the scan.
+\item \textbf{The error estimate changes in kind, not just in size.} Each point's error is split into counting noise and
+  a per-scan scale uncertainty. The scale part grows from scan to scan, and it is \emph{shared} by every point of a
+  scan. That makes the points correlated: for some points, 96\,\% of the variance is this shared part.
+\item \textbf{A covariance fit reads the data differently.} A whole-scan offset of the stated size is cheap, and a change of shape
+  within a scan is expensive. Thicknesses and densities come from shape, so they are measured to counting
+  precision. Their error bars come out 2--3$\times$ smaller than legacy XModFit reported, and 1.3--2$\times$
+  smaller even without the legacy rescaling.
+\item \textbf{The fitted structure is the same within errors.} The electron-density profile agrees to 0.003\,e/\A$^3$. What
+  changes is how confidently the data choose between the two competing ways of splitting tails from head.
+\item \textbf{$\chi^2$ and the error bars are now absolute.} $\chi^2/\nu\approx2.9$ is a real statement that the two-box
+  model is incomplete, not something to divide out. The fit also reports how far it had to move each scan's
+  scale, which flags one scan for a look at its reduction.
+\end{itemize}}
+
+\section{The example}
+
+The measurement is a DPPC monolayer on water from the 2026 NX school at ChemMatCARS: specular scans S6--S9 on the
+Pilatus. The raw frames ship with LSS\_Reader2 as sample data. They were reduced twice:
+
+\begin{description}\setlength{\itemsep}{1pt}
+\item[\textcolor{leg}{Legacy}] The old reduction (LSS\_Reader2's legacy chain, which reproduces the old reader). It writes one error bar per point, and XModFit fits it point by point.
+\item[\textcolor{new}{New}] LSS\_Reader2's current reduction. It writes the same three columns plus a covariance
+  \emph{sidecar} (\texttt{.cov.json}). XModFit attaches the sidecar and fits with the full covariance.
+\end{description}
+
+Both are fitted with the same two-box model: a tail layer and a head layer between air and water, with one roughness, an
+overall scale \texttt{yscale}, and a small $Q_z$ offset. Both use the same window, $Q_z\ge0.03$\,\A$^{-1}$, 77 points.
+
+\section{What changes in the data}
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=0.82\linewidth]{figures/fig1_data.pdf}
+\caption{The same scans reduced both ways. \emph{Bottom:} the new values relative to the legacy ones. Within each
+scan the shift is constant (S7 $+0.22$\,\%, S8 $+0.11$\,\%, S9 $+0.11$\,\%; S6 is the reference). The spikes are
+overlap points, where the two reductions combine neighbouring scans differently.}
+\end{figure}
+
+The only change to the values is a re-scaling of S7--S9: the new reduction fits each join between scans differently.
+The shape of the curve within each scan is unchanged.
+
+\section{What changes in the error estimates}
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=0.95\linewidth]{figures/fig2_errors.pdf}
+\caption{\emph{Left:} relative error per point. The new reduction separates the counting part ($\sigma_\mathrm{meas}$, grey) from
+the total ($\sqrt{\mathrm{diag}\,C}$, green). The gap between them is the stitching uncertainty. \emph{Right:} each scan's
+scale uncertainty. For the new reduction it is the matrix $\Sigma$ in the sidecar. For the legacy reduction it is implied
+by the legacy error bars.}
+\end{figure}
+
+\textbf{The stitching uncertainty is a random walk.} Every scan after the first is scaled to the previous one
+through their overlap, and each such \emph{join} has its own error $\delta_m$. Scan $k$ inherits all the joins before it:
+\[
+\Sigma_{kl}=\sum_{m\le\min(k,l)}\delta_m^2,\qquad \delta=(0.49,\ 0.74,\ 0.51)\,\% \text{ for joins S6$\to$S7, S7$\to$S8, S8$\to$S9}.
+\]
+So S7, S8 and S9 carry 0.49, 0.88 and 1.02\,\% scale uncertainty, and these errors are \emph{nested}: whatever moved S7
+also moved S8 and S9. The first join is tighter because the attenuator's calibrated foil ratio could be combined
+with the overlap fit. At the other two the slits changed, and the foil ratio did not apply.
+
+\textbf{The legacy error bars handled this in two inconsistent ways.} They folded each join's error into the points as if it were independent
+noise, and they computed it with a rescaling that does not reflect the real uncertainty. Nor did they add the joins
+up: S9's implied scale error (0.30\,\%) is \emph{smaller} than S8's (0.78\,\%). So the legacy column under-states the scale
+uncertainty of the last scan, where it is largest, and it cannot say that the error is shared.
+
+\begin{figure}[!htb]\centering
+\begin{minipage}{0.40\linewidth}\centering
+\includegraphics[width=\linewidth]{figures/fig3_correlation.pdf}
+\end{minipage}\hfill
+\begin{minipage}{0.56\linewidth}
+\caption{Correlation matrix of the 87 points in the new reduction. S6 is the reference scan, with no scale error,
+so its points are independent: the diagonal line. Within each later scan the points share that scan's scale, so
+they are correlated (mean $\rho=0.56$ between two S9 points). Through the random walk S8 and S9 are correlated with each other as
+well. This is the information an error column cannot carry.}
+\end{minipage}
+\end{figure}
+
+\textbf{The full model behind the sidecar} is
+\[
+y = f\cdot e^{Wa}+\varepsilon,\qquad a\sim N(0,\Sigma),\qquad \varepsilon\sim N\!\left(0,\sigma_\mathrm{meas}^2\right)
+\quad\Longrightarrow\quad
+C=\mathrm{diag}\!\left(\sigma_\mathrm{meas}^2\right)+D\,W\Sigma W^{\mathsf T}D .
+\]
+Here $W$ says which scan each point came from, with fractions for averaged overlap points. $D=\mathrm{diag}(f)$ is the
+intensity, which turns a relative scale error into an absolute one. The new file's error column is $\sqrt{\mathrm{diag}\,C}$.
+It is there for plotting: as independent weights in a fit it gets the right size in the wrong form.
+
+\section{How to read a covariance fit}
+
+The fit minimises $\chi^2=r^{\mathsf T}C^{-1}r=\lVert L^{-1}r\rVert^2$, with $C=LL^{\mathsf T}$ (Cholesky) and $r$ the
+residual. The whitened residual $z=L^{-1}r$ has a simple meaning. Because $L$ is lower triangular, $z_i$ is how much point $i$
+\emph{surprises} the model, given all the points before it.
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=0.92\linewidth]{figures/fig4_offset_zigzag.pdf}
+\caption{Two test residuals of identical size, one error bar at every S9 point. Under independent errors both cost
+$\chi^2=29$. Under the covariance, a scan-wide offset costs 7: after the first point it is \emph{expected}, because
+it is what a scale error looks like. A zig-zag costs 106: no scale factor can make it, so each point is measured
+against the counting noise.}
+\end{figure}
+
+This is the whole mechanism:
+
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \textbf{Offsets are cheap, and shape is expensive.} The fit may move each scan's level by about its stated
+  uncertainty at little cost, but it must reproduce the shape within each scan to counting precision. Thicknesses
+  and densities are set by shape.
+\item \textbf{$\chi^2$ is absolute.} With honest errors, $\chi^2/\nu$ near 1 means the model fits, and well above 1
+  means it does not. The error bars are reported as they are, without the legacy practice of multiplying them by
+  $\sqrt{\chi^2/\nu}$.
+\item \textbf{$C$ is rebuilt from the model.} XModFit builds $D$ from the fitted model rather than the data and iterates
+  (here, 5 rounds). That avoids a known bias where low-fluctuating points get extra weight. On this example it moves
+  nothing by more than 0.2$\sigma$.
+\end{itemize}
+
+\section{What changes in the fit}
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=0.82\linewidth]{figures/fig5_fits.pdf}
+\caption{\emph{Top:} both data sets with their fits; they are nearly indistinguishable. \emph{Middle:} legacy
+residuals in units of the legacy error bar. \emph{Bottom:} the covariance fit's whitened residuals. The same slow
+wave across S8 and S9 shows in both. It is the two-box model's misfit, which the covariance version can no longer
+hide.}
+\end{figure}
+
+\begin{table}[!htb]\centering\small
+\begin{tabular}{lccc}
+\toprule
+ & \textcolor{leg}{\textbf{legacy}} (as reported) & \textcolor{new}{\textbf{new}} (covariance) & error-bar ratio \\
+\midrule
+tail thickness $d_t$ (\A) & $15.6\pm1.7$ & $15.1\pm0.7$ & 2.6 \\
+tail density $\rho_t$ (e/\A$^3$) & $0.327\pm0.011$ & $0.324\pm0.005$ & 2.1 \\
+head thickness $d_h$ (\A) & $8.3\pm3.1$ & $9.2\pm1.2$ & 2.6 \\
+head density $\rho_h$ (e/\A$^3$) & $0.465\pm0.042$ & $0.454\pm0.013$ & 3.1 \\
+roughness $\sigma$ (\A) & $3.24\pm0.31$ & $3.16\pm0.14$ & 2.2 \\
+overall scale \texttt{yscale} & $1.051\pm0.012$ & $1.060\pm0.010$ & 1.3 \\
+\midrule
+$\chi^2/\nu$ ($\nu=70$) & 2.54 & 2.92 & \\
+\bottomrule
+\end{tabular}
+\caption{Fitted parameters. The legacy errors are as legacy XModFit reports them, multiplied by $\sqrt{\chi^2/\nu}=1.60$.
+Without that factor they are $d_t\pm1.1$, $\rho_t\pm0.007$, $d_h\pm2.0$, $\rho_h\pm0.026$, $\sigma\pm0.19$ and
+\texttt{yscale}$\,\pm0.008$. Even then the covariance fit is 1.3--2$\times$ tighter on structure, and slightly
+\emph{looser} on the overall scale, which now carries the scans' scale uncertainty.}
+\end{table}
+
+\begin{figure}[!htb]\centering
+\includegraphics[width=0.95\linewidth]{figures/fig6_parameters.pdf}
+\caption{The parameters of the table, drawn to scale.}
+\end{figure}
+
+\begin{figure}[!htb]\centering
+\begin{minipage}{0.48\linewidth}\centering
+\includegraphics[width=\linewidth]{figures/fig7_edp.pdf}
+\caption{Electron-density profiles. They differ by at most 0.003\,e/\A$^3$.}
+\end{minipage}\hfill
+\begin{minipage}{0.48\linewidth}\centering
+\includegraphics[width=\linewidth]{figures/fig8_head_profile.pdf}
+\caption{$\chi^2$ with the head thickness held fixed and everything else refitted.}
+\end{minipage}
+\end{figure}
+
+\textbf{The profile is robust, and its split into boxes is not.} A thin head layer can trade thickness for
+density, and electrons can move between the head and tail boxes, while leaving the smooth profile almost unchanged. The
+data therefore fix the profile well and the box parameters less well. Two families of solutions compete:
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \textbf{A, the whole head:} $d_h\approx9$\,\A\ at average head density.
+\item \textbf{B, a thin dense head:} $d_h\approx4$\,\A\ at the density ceiling, with longer tails.
+\end{itemize}
+The legacy data cannot choose: B is even 0.4 lower in $\chi^2$, and the legacy fit lands on A only because of where it
+starts. The covariance prefers A by $\Delta\chi^2\approx2$. Both readings are right to treat this as \emph{weakly}
+determined; the covariance tilts it, and does not settle it.
+
+\textbf{The fit also reports its tension with the reduction.} Since every scan's scale may move by its stated
+uncertainty, the fit can say how far it moved each one:
+\[
+\hat\varepsilon=\Sigma W^{\mathsf T}D\,C^{-1}r:\quad \text{S7 }+0.1\,\%\ (+0.2\sigma),\quad \text{S8 }-2.1\,\%\ (-2.4\sigma),\quad \text{S9 }+0.9\,\%\ (+0.9\sigma).
+\]
+A pull near 1 means the scale freedom was used about as much as the reduction allowed. S8's $-2.4\sigma$ says the
+model wants that scan about 2\,\% lower than its stated 0.9\,\% permits. This is a diagnostic, not a correction: it
+can be the model's fault or the reduction's. Here it was referred to LSS\_Reader2 (issue
+\href{https://github.com/Dave-J-W/LSS_Reader2/issues/557}{\#557}).
+
+\section{What this means in practice}
+
+\begin{itemize}\setlength{\itemsep}{2pt}
+\item \textbf{Load the sidecar and fit with the covariance.} Do not use the new error column as independent weights:
+  it has the right total variance but treats a shared scale error as independent noise.
+\item \textbf{Leave \texttt{yscale} free.} The reference scan has no scale error, so the overall normalisation is
+  not part of $\Sigma$. \texttt{yscale} is what lets the whole curve move.
+\item \textbf{Read $\chi^2/\nu$ literally.} Above 1, the model is incomplete. Look at the whitened residuals for
+  structure. Do not inflate the errors.
+\item \textbf{Quote the absolute error bars, with the caveat that they assume the model is right.} At
+  $\chi^2/\nu\approx3$ they are a lower bound on the real uncertainty.
+\item \textbf{Report the profile, and treat the box split as weakly determined.} Where two families compete, say
+  so, with their $\Delta\chi^2$.
+\item \textbf{Look at the per-scan tensions.} A scan pulled well beyond $2\sigma$ is worth raising with the reduction.
+\end{itemize}
+
+\vfill
+{\footnotesize\textbf{Reproducing.} \texttt{make\_figures.py} in this folder rebuilds every figure and number from the
+reduced files in \texttt{../data}, with XModFit's own \texttt{XLayers} model (cmc-py39 environment). The head-thickness
+profile is read from \texttt{../part2/results}. The longer, code-level treatment is in the two walkthrough notebooks
+and in \texttt{36-guide-covariance-statistics.md}.}
+
+\end{document}

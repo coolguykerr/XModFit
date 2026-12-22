@@ -1,0 +1,3 @@
+kap = I*(c**2 - y**2)/(2*y) ; F - (-(k+kap)/(k-kap)) = 0
+F at k=0 (w = i c): 1
+pair factor P(0) = 1

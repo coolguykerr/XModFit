@@ -1,0 +1,6 @@
+M1: c=3 L=1 h=0.01, 1019975 k-points up to 4000, 10 exterior zeros in band
+h=0.0100: parent |V_rec - c^2| beyond L 1.68e+00 | max|V~ - V_rec| beyond L: flip 9.667 9.12e-02, all flips 5.09e-01, control C1 8.42e-01
+M1: c=3 L=1 h=0.005, 1019975 k-points up to 4000, 10 exterior zeros in band
+h=0.0050: parent |V_rec - c^2| beyond L 4.06e-01 | max|V~ - V_rec| beyond L: flip 9.667 2.30e-02, all flips 1.27e-01, control C1 8.82e-01
+M1: c=3 L=1 h=0.0025, 1019975 k-points up to 4000, 10 exterior zeros in band
+h=0.0025: parent |V_rec - c^2| beyond L 7.70e-02 | max|V~ - V_rec| beyond L: flip 9.667 4.36e-03, all flips 2.39e-02, control C1 9.11e-01

@@ -1,0 +1,9 @@
+M3: c=3 L=3 h=0.015, 1032614 k-points up to 1333, 23 exterior zeros in band
+parent: max |V_rec - V| away from jumps = 1.30e+05 ; max |V_rec - c^2| beyond L = 1.35e+04  [21 s]
+flip k=2.801+0.0002i                     max |V~ - V_parent_rec| on (L, 1.5L] = 2.03e+04 ; max |V~ - V| on [0, L] = 1.3e+05 ; jumps [-18.004  10.621] (parent [-18.  15.]) ; min V~ = -1.96e+04
+flip k=5.461+0.0168i                     max |V~ - V_parent_rec| on (L, 1.5L] = 3.55e+03 ; max |V~ - V| on [0, L] = 2.25e+05 ; jumps [-18.17   12.556] (parent [-18.  15.]) ; min V~ = -9.94e+04
+flip k=10.506-0.0327i                    max |V~ - V_parent_rec| on (L, 1.5L] = 1.87e+03 ; max |V~ - V| on [0, L] = 6.99e+04 ; jumps [-17.787  12.998] (parent [-18.  15.]) ; min V~ = -5.98e+04
+flip k=7.752+0.0330i                     max |V~ - V_parent_rec| on (L, 1.5L] = 4.23e+03 ; max |V~ - V| on [0, L] = 2.35e+05 ; jumps [-18.26   12.458] (parent [-18.  15.]) ; min V~ = -1.1e+05
+ALL 23 in-band flips                     max |V~ - V_parent_rec| on (L, 1.5L] = 1.35e+04 ; max |V~ - V| on [0, L] = 1.3e+05 ; jumps [  1.873 -55.563] (parent [-18.  15.]) ; min V~ = -1.19e+04
+control C1: added zero at 3.325+0.30i    max |V~ - V_parent_rec| on (L, 1.5L] = 1.36e+04 ; max |V~ - V| on [0, L] = 1.3e+05 ; jumps [-14.038  -4.467] (parent [-18.  15.]) ; min V~ = -1.38e+04
+control C1: added zero at 3.325+2.00i    max |V~ - V_parent_rec| on (L, 1.5L] = 1.35e+04 ; max |V~ - V| on [0, L] = 1.3e+05 ; jumps [-0.767 -4.182] (parent [-18.  15.]) ; min V~ = -3.51

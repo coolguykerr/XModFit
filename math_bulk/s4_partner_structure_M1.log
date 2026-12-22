@@ -1,0 +1,22 @@
+M1: parent has 11 exterior A-zeros (resonances, Re w>0 half) and 10 interior A-zeros (images of the exterior B-zeros)
+
+flip k_eta=17.1323-0.2186i (partner p=20, M=400, fit rel. residual 1.2e-08)
+  P1 max rel. shift of exterior A-zeros: 2.6e-08
+  P2 max rel. shift of unflipped interior A-zeros: 2.6e-08 ; flipped pair found at conj(zeta), -zeta to 3.3e-09, 3.3e-09 ; Newton from the old zeta converges to (-0.26466+0.00343j) (|shift| 0.0069)
+  B~ zero at conj(eta) to rel. 3.3e-09
+  P3 max |Phi~/Phi - 1| = 2.8e-07 ;  P4 max sheet-swap defect of r~/r = 6.5e-08
+  P5 |A~/A| on the arc: [0.99977 0.99806 0.99667 0.99578 0.99547 0.99578 0.99667 0.99806 0.99977] ; predicted |h|: [0.99977 0.99806 0.99667 0.99578 0.99547 0.99578 0.99667 0.99806 0.99977] ; on the real exterior axis: [1. 1. 1.]
+
+flip k_eta=9.6674-0.3324i (partner p=20, M=400, fit rel. residual 7.0e-09)
+  P1 max rel. shift of exterior A-zeros: 1.9e-08
+  P2 max rel. shift of unflipped interior A-zeros: 2.8e-08 ; flipped pair found at conj(zeta), -zeta to 6.5e-10, 6.5e-10 ; Newton from the old zeta converges to (-0.47662+0.01724j) (|shift| 0.034)
+  B~ zero at conj(eta) to rel. 6.5e-10
+  P3 max |Phi~/Phi - 1| = 2.8e-07 ;  P4 max sheet-swap defect of r~/r = 8.9e-08
+  P5 |A~/A| on the arc: [0.99876 0.9899  0.98312 0.97912 0.97783 0.97912 0.98312 0.9899  0.99876] ; predicted |h|: [0.99876 0.9899  0.98312 0.97912 0.97783 0.97912 0.98312 0.9899  0.99876] ; on the real exterior axis: [1. 1. 1.]
+
+flip k_eta=6.2555+1.6987i (partner p=20, M=400, fit rel. residual 7.0e-09)
+  P1 max rel. shift of exterior A-zeros: 1.9e-08
+  P2 max rel. shift of unflipped interior A-zeros: 5.7e-08 ; flipped pair found at conj(zeta), -zeta to 2.9e-08, 2.9e-08 ; Newton from the old zeta converges to (-0.69672-0.21291j) (|shift| 0.43)
+  B~ zero at conj(eta) to rel. 2.9e-08
+  P3 max |Phi~/Phi - 1| = 2.1e-07 ;  P4 max sheet-swap defect of r~/r = 2.0e-08
+  P5 |A~/A| on the arc: [1.01672 1.1425  1.23964 1.29334 1.30957 1.29334 1.23964 1.1425  1.01672] ; predicted |h|: [1.01672 1.1425  1.23964 1.29334 1.30957 1.29334 1.23964 1.1425  1.01672] ; on the real exterior axis: [1. 1. 1.]

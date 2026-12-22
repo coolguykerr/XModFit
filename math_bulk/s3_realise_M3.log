@@ -1,0 +1,34 @@
+M3: c=3 L=3; 22 exterior B-zeros with Re k>0 in band; closest to the real axis:
+   k = 2.80103 +0.00022i   (w = (2.8015892 + 1.0745753j))
+   k = 5.46068 +0.01678i   (w = (10.023472 + 0.036856683j))
+   k = 10.50629 -0.03270i   (w = (20.57516 - 0.066814324j))
+   k = 7.75194 +0.03298i   (w = (14.899866 + 0.06875561j))
+   k = 13.44347 -0.08757i   (w = (26.547938 - 0.17741256j))
+   k = 16.45950 -0.12806i   (w = (32.643304 - 0.25829419j))
+   k = 19.51617 -0.15883i   (w = (38.800405 - 0.3195713j))
+   k = 22.59657 -0.18308i   (w = (44.993126 - 0.36780415j))
+
+flip k_eta = 2.80103+0.00022i : |target(t=1) - r*P| max = 2.2e-12 ; |P| on R: [1.000000000000000, 1.000000000000000]
+   continuation done (p=8, M=60): rel. residual 1.18e-03  [203 s]
+   p= 8 M= 60 : rel. residual 1.18e-03 | off-band (k in (30, 60]) rel. error 9.12e-04 | interface jumps [-17.9989  14.9997] (parent [-18.  15.]) | V(0+)=2.0121 V(L-)=5.0211
+   p=12 M=120 : rel. residual 1.18e-03 | off-band (k in (30, 60]) rel. error 1.34e-03 | interface jumps [-17.9998  14.9977] (parent [-18.  15.]) | V(0+)=2.0232 V(L-)=5.0397
+   p=16 M=240 : rel. residual 1.18e-03 | off-band (k in (30, 60]) rel. error 2.62e-03 | interface jumps [-18.0532  14.9714] (parent [-18.  15.]) | V(0+)=2.0557 V(L-)=5.1054
+   p=20 M=400 : rel. residual 1.18e-03 | off-band (k in (30, 60]) rel. error 1.09e-02 | interface jumps [-17.7388  14.1012] (parent [-18.  15.]) | V(0+)=2.1398 V(L-)=5.3929
+   with a free segment [L, 1.3L]: rel. residual 5.29e-04, max |V - c^2| there = 4.58e+00 (c^2 = 9)
+
+flip k_eta = 5.46068+0.01678i : |target(t=1) - r*P| max = 2.2e-15 ; |P| on R: [1.000000000000000, 1.000000000000000]
+   continuation done (p=8, M=60): rel. residual 5.10e-05  [273 s]
+   p= 8 M= 60 : rel. residual 5.10e-05 | off-band (k in (30, 60]) rel. error 5.54e-04 | interface jumps [-18.0034  15.0133] (parent [-18.  15.]) | V(0+)=2.0013 V(L-)=4.9911
+   p=12 M=120 : rel. residual 3.35e-05 | off-band (k in (30, 60]) rel. error 1.20e-03 | interface jumps [-18.0061  15.0555] (parent [-18.  15.]) | V(0+)=2.0011 V(L-)=4.9872
+   p=16 M=240 : rel. residual 1.12e-05 | off-band (k in (30, 60]) rel. error 1.31e-03 | interface jumps [-17.9734  15.0985] (parent [-18.  15.]) | V(0+)=1.9996 V(L-)=4.9827
+   p=20 M=400 : rel. residual 3.68e-06 | off-band (k in (30, 60]) rel. error 1.50e-03 | interface jumps [-17.9663  15.1122] (parent [-18.  15.]) | V(0+)=1.9997 V(L-)=4.9870
+   with a free segment [L, 1.3L]: rel. residual 3.08e-06, max |V - c^2| there = 1.46e-03 (c^2 = 9)
+
+flip k_eta = 2.59251+0.88190i : |target(t=1) - r*P| max = 1.2e-15 ; |P| on R: [1.000000000000000, 1.000000000000000]
+   continuation done (p=8, M=60): rel. residual 1.57e-02  [571 s]
+   p= 8 M= 60 : rel. residual 1.04e-02 | off-band (k in (30, 60]) rel. error 3.88e-02 | interface jumps [-17.4296  15.2952] (parent [-18.  15.]) | V(0+)=2.2134 V(L-)=4.2373
+   p=12 M=120 : rel. residual 8.05e-03 | off-band (k in (30, 60]) rel. error 4.77e-02 | interface jumps [-17.5298  15.2823] (parent [-18.  15.]) | V(0+)=2.6186 V(L-)=3.6561
+   p=16 M=240 : rel. residual 6.61e-03 | off-band (k in (30, 60]) rel. error 5.85e-02 | interface jumps [-17.4366  15.2912] (parent [-18.  15.]) | V(0+)=2.9899 V(L-)=2.7814
+   p=20 M=400 : rel. residual 5.50e-03 | off-band (k in (30, 60]) rel. error 7.20e-02 | interface jumps [-17.4284  15.2078] (parent [-18.  15.]) | V(0+)=3.2164 V(L-)=2.4153
+   with a free segment [L, 1.3L]: rel. residual 3.61e-03, max |V - c^2| there = 4.02e-01 (c^2 = 9)
+control C1 add zero at k=3.3246+0.3000i : p= 8 M= 60 rel. residual 2.37e-01
