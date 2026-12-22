@@ -163,6 +163,9 @@ already found to be stated against a superseded implementation.
 ## 7. P4 — never exercised live
 
 Requires a human at the GUI; produce a click-through checklist rather than a script.
+**Checklist written 2026-12-22:** [38-gui-checklist.md](38-gui-checklist.md) covers these
+items, the WS6 MCMC features, fixes A1.21–A1.23 and a fresh-machine install. Its results
+table is where hand-run outcomes are recorded.
 
 - The joint MCMC window end to end: subset corner plot, summary heatmap, CI table, pop-out.
 - Per-dataset `#FitRange=` in a real two-dataset joint fit.
