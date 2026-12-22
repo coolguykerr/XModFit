@@ -49,6 +49,7 @@ of pre-corrected out of the data.
 | `Functions/XRR/XLayersPDB_H.py` | 850 | new (`d3e353e`) | Hybrid: Green's-theorem footprint area, analytic sphere-cap z profile. |
 | `Functions/XRR/XLayersPDB_dev_smooth.py` | 958 | new (`c5f697d`) | The smoothness rewrite. Self-contained, no `pdb_cache`, extensive measured docstring. |
 | `Functions/XRR/XLayers_Beamfootprint.py` | 223 | new (`c5f697d`) | `XLayers` + an erf beam-footprint factor (`fwhm`, `sub_wth`). No `rrf`. |
+| `Functions/XRR/XLayers_Coverage.py` | 89 | new (2026-12-15, committed 2026-12-22) | `XLayers` + incoherent bare phase: `coverage`, `bare_layers` (section 3.6). |
 | `Functions/XRR/XLayers_Biphasic.py` | 280 | modified | 2-char change: unused `sumd=None` kwarg on `calcProfile`. |
 | `Functions/XRR/XLayersPDB_XPR.py` | 584 | new-untracked | **Out of scope** — see `handoff/05-xpr-julia.md`. Named here only because the registration tuples list it. |
 
@@ -232,6 +233,40 @@ suppression inside the model with `fwhm` as a fit parameter*. Nothing in the rep
 together, and `XLayers_Beamfootprint` has no PDB/protein support, so it cannot currently be the
 model in a protein covariance joint fit.
 
+### 3.6 `XLayers_Coverage` (added 2026-12-15, committed 2026-12-22)
+
+`Functions/XRR/XLayers_Coverage.py` subclasses `XLayers` and adds one fit parameter, `coverage`
+(0..1), and one fixed integer, `bare_layers`:
+
+```
+R = yscale * [ coverage * R_covered + (1 - coverage) * R_bare ] + bkg
+```
+
+`R_covered` is `XLayers.y()` on the layer table unchanged. `R_bare` is the same table with layers
+`1..bare_layers` (counted from the top medium) given the top medium's `rho` and `mu`. Thicknesses,
+roughnesses and the deeper layers are shared. `bare_layers` is clipped so the substrate is never
+replaced. This is the large-patch, incoherent limit (bare patches wider than the lateral coherence
+length, so intensities add). The parameter names are exactly those of `XLayers` (`__Model_*`,
+`yscale`, `bkg`), so an `XLayers` .jpar converts by swapping the class: share groups carry over
+unchanged.
+
+Why not `XLayers_Biphasic` with `coherrent=False`, which computes the same mixture? Its second phase
+holds a full independent copy of every layer parameter. Reproducing "the same stack minus the
+lipid" would take one tie group per thickness and roughness per dataset, about 14 extra groups for
+each of the 10 bilayer datasets in the bilayer joint fit. Its profile code is also the slow,
+unvectorised one.
+
+Origin: the bilayer two-phase fit (`fit_twophase.py` in the bilayer deliverable), which first
+monkeypatched `XLayers.y` and so could not be saved as a .jpar XModFit opens. The class reproduces
+the monkeypatched χ² exactly at two saved points: 5972.5569 and 6002.5667 on 1933 points.
+Validator: `validate_xlayers_coverage.py` (22 checks). It compares the model against the
+two-XLayers mixture for `rrf` both ways, checks the reduction to XLayers at c=1 and at
+bare_layers=0, the substrate clip, the push-params scalar path, the .par/.jpar round trip, and that
+evaluation is stateless.
+
+Phase-2 note: `y()` repeats the four lines of `XLayers.y()` that build a profile and call Parratt,
+for the bare table. Merge them when `XLayers` gets a "reflectivity of this table" helper.
+
 ## 4. How to use it
 
 **GUI.** Functions tab -> category `XRR` -> pick a function. All six PDB-family files plus
@@ -281,7 +316,7 @@ declares itself drop-in with no other project files present.
 | `Fit_Routines.py` | `set_emcee_minimizer` (`:490-497`) | Upstream gates `fiterr` on `funcname=='XLayersPDB'`; ours widens to `('XLayersPDB','XLayersPDB_dev_smooth','XLayersPDB_XPR')` and adds a `stderr is None` guard nested inside | Additive to upstream's gate |
 | `lmfit/minimizer.py` | new `_PDB_FUNCNAMES` (`:88-95`), used at `:1515, 1825, 1929, 2102` | Upstream `origin/develop` has *no* `XLayersPDB` references at all; `HEAD` has 4-name or-chains; the working tree replaces them with a 6-name tuple | Additive to upstream, refactor of our own committed code |
 | `xmodfit.py` | new `_PDB_MCMC_FUNCS` (`:2634`) + `_mcmc_funcname` (`:2636`) / `_mcmc_is_pdb` (`:2655`), used at 10 sites (`:2804, 3006, 3035, 3111, 3394, 3501, 3547, 3592, 3643, …`) | Upstream has no `XLayersPDB` references; `HEAD` has eight `currentItem().text() == 'XLayersPDB' or ... == 'XLayersPDB_box'` chains; the working tree replaces them with a joint-aware, `None`-safe helper | Additive to upstream |
-| `Functions/XRR/` (new files) | `XLayersPDB_G/_H/_box/_dev_smooth.py`, `XLayers_Beamfootprint.py` | New model classes; auto-registered by the category-folder rule | Purely additive |
+| `Functions/XRR/` (new files) | `XLayersPDB_G/_H/_box/_dev_smooth.py`, `XLayers_Beamfootprint.py`, `XLayers_Coverage.py` | New model classes; auto-registered by the category-folder rule | Purely additive |
 | `Functions/pdb_cache.py` | new | Shared helper in `Functions/` root | Purely additive |
 
 Merge history for the reader: per `merge-with-upstream-develop.md`, `XLayersPDB.py` and
