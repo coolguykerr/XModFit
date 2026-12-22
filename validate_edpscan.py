@@ -1637,6 +1637,30 @@ def part_Y():
     d = SC.dip_of(gr, gf, 1.0, 0.0, qs)
     check('a deep minimum between two points is seen: the drop below the lower neighbour, in decades',
           d > 1.0 and d <= want + 0.05, '%.2f decades (a lower bound; a fine grid: %.2f)' % (d, want))
+    # the compiled profile comparison (2026-12-21) = the plain loop; within() = its threshold test
+    from edpscan import family as FA
+
+    def _plain(p1, p2, ms, st_):
+        best, n = np.inf, len(p1)
+        ms = min(int(ms), (n - 1) // st_ * st_)
+        for sh in range(-ms, ms + 1, st_):
+            a, b = (p1[sh:], p2[:n - sh]) if sh >= 0 else (p1[:sh], p2[-sh:])
+            best = min(best, float(np.max(np.abs(a - b))))
+        return best
+    rng = np.random.default_rng(43)
+    bad = badw = 0
+    for t in range(400):
+        n = int(rng.integers(20, 300))
+        p1 = np.cumsum(rng.standard_normal(n)) * 0.01
+        p2 = p1 + 0.01 * rng.standard_normal(n) * rng.random()
+        if t % 3 == 0:
+            p2 = np.roll(p2, int(rng.integers(-10, 10)))
+        ms, st_, tl = int(rng.integers(0, 60)), int(rng.integers(1, 9)), float(rng.random() * 0.03)
+        a = _plain(p1, p2, ms, st_)
+        bad += a != FA.aligned_deviation(p1, p2, ms, st_)
+        badw += (a <= tl) != FA.within(p1, p2, ms, st_, tl)
+    check('profile identity: the compiled aligned_deviation = the plain loop, within() = its <= tol (400 cases)',
+          bad == 0 and badw == 0, '%d / %d mismatches' % (bad, badw))
     s = RS.Settings()
     check('the dip limit defaults to 1 decade; old settings load with it', s.dip_max == 1.0 and
           RS.Settings(**{k_: v for k_, v in s.to_dict().items() if k_ != 'dip_max'}).dip_max == 1.0)
@@ -1759,6 +1783,32 @@ def part_Z():
     fits = EF.fit_family(func, func.params, res, np.arange(-30, 80, 0.5), native=(res.q, res.r, res.e), resize=True,
                          which=[i], boxes={i: pb}, per_sigma=True, refine=False)
     check('fit_family uses the box count it is given', len(fits) == 1 and fits[0].n_layers == 3, str(fits[0].n_layers))
+    # the hand-off to XLayers: the boxes' q offset and scale go with them, and the R refine starts
+    # from the screened boxes (2026-12-21: qoff stayed 0, the scale absorbed it, refined chi2 3x the box fit)
+    fr = EF.fit_family(_xlayers(q), _xlayers(q).params, res, np.arange(-30, 80, 0.5), native=(res.q, res.r, res.e),
+                       resize=True, which=[i], boxes={i: pb}, per_sigma=True, refine=True)[0]
+    check('the XLayers fit takes the boxes\' qoff and scale, and its R refine is as good as the box fit',
+          abs(fr.refined['qoff'] - pb['qoff']) < 1e-9 and fr.chi2_R_refined <= pb['chi2'] * 1.001 + 1e-6,
+          'qoff %+.5f (boxes %+.5f), yscale %.4f (boxes %.4f), chi2 %.4g (boxes %.4g)'
+          % (fr.refined['qoff'], pb['qoff'], fr.refined['yscale'], pb['yscale'], fr.chi2_R_refined, pb['chi2']))
+
+    # a kinematic solution whose factorisation builds no member still seeds a polish (2026-12-22:
+    # film17 with seams off, m 18-19 over the cap, both extreme members lost roots -> 'no Parratt endpoint')
+    from edpscan import family as FA
+    qs, rs, es, _, _ = _synthetic()
+    orig = FA.factor
+    FA.factor = lambda a, contrast, max_units=None: ([], 20, dict(not_expanded=True, warnings=[]))
+    try:
+        rn = SC.run_scan(qs, rs, es, RS.Settings(rho_top=RT, rho_bottom=RB, qmin=0.026, K_min=6, K_max=6, audit_n=0,
+                                                 exact_family=False, workers=1))
+        ok, why = True, ''
+    except Exception as ex:
+        rn, ok, why = None, False, '%s: %s' % (type(ex).__name__, ex)
+    finally:
+        FA.factor = orig
+    check('a K whose family builds no member is polished from a ramp, with a warning, not a crash',
+          ok and any(m.certified for m in rn.minima) and any(w.startswith('no homometric family member') for w in rn.warnings),
+          why or '%d minima' % len(rn.minima))
 
 if __name__ == '__main__':
     parts = _parts()

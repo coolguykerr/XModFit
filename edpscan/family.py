@@ -6,6 +6,7 @@ the SAME structure; an oversized K also reproduces a smaller-K member padded wit
 cells. Identity here is therefore translation-aligned (:func:`aligned_deviation`).
 """
 import numpy as np
+from numba import njit
 
 
 def factor(a, contrast, max_units=None):
@@ -32,17 +33,53 @@ def aligned_deviation(p1, p2, max_shift, stride=1):
     Both profiles must be sampled on the same uniform z grid with their bulk values
     reached at both ends. Grid solutions share the lattice dz, so a translate of one is
     an integer number of CELLS away: sample at dz/stride and pass ``stride``."""
-    best = np.inf
     n = len(p1)
     max_shift = min(int(max_shift), (n - 1) // stride * stride)
-    for sh in range(-max_shift, max_shift + 1, stride):
+    return float(_aligned_dev(np.ascontiguousarray(p1, dtype=np.float64), np.ascontiguousarray(p2, dtype=np.float64),
+                              int(max_shift), int(stride), np.inf))
+
+
+def within(p1, p2, max_shift, stride, tol):
+    """``aligned_deviation(p1, p2, max_shift, stride) <= tol``, answered early (2026-12-21): a
+    shift is abandoned at its first sample further than ``tol`` apart and the search stops at
+    the first shift within it. Identity clustering of ~200 distinct EDPs spent ~20 s in
+    aligned_deviation (80 000 pairs x shifts), one re-apply of a saved result taking that long."""
+    n = len(p1)
+    max_shift = min(int(max_shift), (n - 1) // stride * stride)
+    return bool(_aligned_dev(np.ascontiguousarray(p1, dtype=np.float64), np.ascontiguousarray(p2, dtype=np.float64),
+                             int(max_shift), int(stride), float(tol)) <= tol)
+
+
+@njit(cache=False)
+def _aligned_dev(p1, p2, max_shift, stride, tol):
+    """min over shifts of max |p1 - p2(shifted)|; with a finite ``tol``, any value <= tol may be
+    returned as soon as one shift is within it, and shifts further than tol are cut short."""
+    n = p1.shape[0]
+    best = np.inf
+    cut = tol if tol < np.inf else np.inf
+    sh = -max_shift
+    while sh <= max_shift:
+        v = 0.0
+        lim = best if best < cut else cut
         if sh >= 0:
-            a, b = p1[sh:], p2[:n - sh]
+            for i in range(n - sh):
+                d = abs(p1[i + sh] - p2[i])
+                if d > v:
+                    v = d
+                    if v > lim:
+                        break
         else:
-            a, b = p1[:sh], p2[-sh:]
-        v = float(np.max(np.abs(a - b)))
+            for i in range(n + sh):
+                d = abs(p1[i] - p2[i - sh])
+                if d > v:
+                    v = d
+                    if v > lim:
+                        break
         if v < best:
             best = v
+            if tol < np.inf and best <= tol:
+                return best
+        sh += stride
     return best
 
 
@@ -67,7 +104,7 @@ def cluster_profiles(profiles, tol, max_shift, stride=1):
     lab = np.full(len(profiles), -1, dtype=int)
     for i, p in enumerate(profiles):
         for ci, j in enumerate(reps):
-            if aligned_deviation(profiles[j], p, max_shift, stride) <= tol:
+            if within(profiles[j], p, max_shift, stride, tol):
                 lab[i] = ci
                 break
         else:

@@ -189,7 +189,7 @@ def _exact_families(minima, cand, n_max, q, r, e_fam, st, M, prof, max_shift, ti
     from . import exact as EX
     sig_b = (st.sig_lo, st.sig_hi)
     tol = st.dedup_tol
-    al = lambda a, b: FA.aligned_deviation(a, b, max_shift, SAMPLES_PER_CELL) <= tol
+    al = lambda a, b: FA.within(a, b, max_shift, SAMPLES_PER_CELL, tol)
     all_prof = [prof(m) for m in minima]
     # profiles known to be in a family: (profile, family, pattern); tagged minima of an earlier
     # pass (a saved result) count too
@@ -570,6 +570,7 @@ def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot
                       qq=qq, model=mm.yscale * gr.parratt_rrf(qq, mm.g, mm.sigma, mm.qoff)))
 
     capped_K = {}                    # K -> largest m of a family too large to expand
+    no_member_K = {}                 # K -> kinematic solutions whose factor built no member (ramp start)
 
     def members_of(s):
         """Polish starts from a kinematic solution: its physical members, or every member
@@ -586,6 +587,14 @@ def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot
             # only the unflipped and the fully flipped member were built (factor's cap); they
             # are still starts, so a large K is fitted instead of having nothing to polish
             capped_K[s['K']] = max(capped_K.get(s['K'], 0), m)
+        if not mem:
+            # 2026-12-22 (film17, seams off, K 38, m 18-19): over the cap the factor builds only the
+            # two extreme members, and both can fail its degree check (roots lost in grouping), which
+            # left the K with no start and the scan raising 'no Parratt endpoint'. The solution still
+            # seeds a polish, from the linear ramp between the bulks at its (sigma, qoff).
+            K_ = s['grid'].K
+            mem = [np.full(K_ + 1, float(s['grid'].contrast) / (K_ + 1))]
+            no_member_K[K_] = no_member_K.get(K_, 0) + 1
         phys = FA.physical_members(mem, st.rho_top, st.rho_lo, st.rho_hi)
         s['n_physical'] = len(phys)
         s['members'] = [(g_, False) for g_ in phys] if phys else [(g_, True) for g_ in mem]
@@ -789,6 +798,11 @@ def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot
                         'was seeded from 2 members (no flip, all flipped), so the enumeration at those K is '
                         'not exhaustive -- the audit and the exact families still apply'
                         % (st.m_cap, ', '.join(str(k) for k in sorted(capped_K)), max(capped_K.values())))
+    if no_member_K:
+        warnings.append('no homometric family member could be built for %d kinematic solution(s) at K = %s (the '
+                        'factorisation lost roots): each was polished from a linear ramp between the bulks instead, '
+                        'so its kinematic shape was not used' % (sum(no_member_K.values()),
+                                                                 ', '.join(str(k) for k in sorted(no_member_K))))
 
     # -- identity machinery --------------------------------------------------------------
     prof, max_shift = _identity(minima, kin, dz, st)
@@ -838,7 +852,7 @@ def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot
                 match = None
                 for j, pe in enumerate(enum_prof):
                     if minima[j].origin != 'audit' and \
-                            FA.aligned_deviation(pe, p, max_shift, SAMPLES_PER_CELL) <= st.dedup_tol:
+                            FA.within(pe, p, max_shift, SAMPLES_PER_CELL, st.dedup_tol):
                         match = j
                         break
                 if match is not None:
@@ -850,7 +864,7 @@ def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot
                 dup = False
                 for j in range(len(minima)):
                     if minima[j].origin == 'audit' and \
-                            FA.aligned_deviation(enum_prof[j], p, max_shift, SAMPLES_PER_CELL) <= st.dedup_tol:
+                            FA.within(enum_prof[j], p, max_shift, SAMPLES_PER_CELL, st.dedup_tol):
                         dup = True
                         break
                 if not dup:

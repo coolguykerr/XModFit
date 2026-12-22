@@ -169,7 +169,8 @@ def propose_boxes(res, i, N=None, screen=None, pool=None, per_sigma=True):
                                    d0, rho0, off, 400, bool(per_sigma))
     f = sc['fits'][n]
     return dict(N=int(n), d=np.asarray(f['d']), rho=np.asarray(f['rho']), sig=np.asarray(f['sig'], float),
-                offset=float(f['offset']), chi2=float(f['chi2']), aic=float(f['aic']), screen=sc)
+                offset=float(f['offset']), chi2=float(f['chi2']), aic=float(f['aic']), qoff=float(f['qoff']),
+                yscale=float(f['yscale']), screen=sc)
 
 
 def resized_layer_function(func, N, seed=None, fix_sig=None):
@@ -465,6 +466,7 @@ def fit_family(func, params, res, z, native=None, weighting='uniform', resize=Fa
         f = func
         nl = None
         z0 = 0.0
+        prop = None
         if resize and type(func).__name__ in AD.LAYER_MODELS:
             nb = boxes.get(i, 'aic') if isinstance(boxes, dict) else boxes
             if isinstance(nb, dict):
@@ -484,6 +486,23 @@ def fit_family(func, params, res, z, native=None, weighting='uniform', resize=Fa
             freed = free_box_parameters(f, f.params)
         else:
             freed = []
+        if f is func:
+            f = copy.deepcopy(func)
+        # the q offset and intensity scale of the EDP (or of its refitted boxes): neither enters the
+        # z-space fit, and before 2026-12-21 the model kept its own (qoff 0), so the scale absorbed
+        # the offset and the R refine started far off (DPPC: chi2/N 1.4 refined vs 0.34 for the boxes)
+        src = prop if (prop is not None and 'qoff' in prop) else None
+        for key, val in (('qoff', src['qoff'] if src else m.qoff), ('yscale', src.get('yscale', m.yscale) if src else m.yscale)):
+            if key in f.params and not f.params[key].expr and np.isfinite(val):
+                p_ = f.params[key]
+                lo_ = min(p_.min, val) if np.isfinite(p_.min) else p_.min
+                hi_ = max(p_.max, val) if np.isfinite(p_.max) else p_.max
+                p_.set(value=float(val), min=lo_, max=hi_)
+                if hasattr(f, key):
+                    try:
+                        setattr(f, key, float(val))
+                    except Exception:                # noqa: BLE001
+                        pass
         ad = AD.adapter_for(f)
         st = res.settings
         db = dict(rho=(max(st.rho_lo, 0.0), st.rho_hi), d=(1.0, 100.0), sig=(st.sig_lo, st.sig_hi))
@@ -502,8 +521,24 @@ def fit_family(func, params, res, z, native=None, weighting='uniform', resize=Fa
             except Exception as exc:          # degrade and report
                 r.notes.append('reflectivity check failed: %s' % exc)
             if refine and ad.thread_safe:
+                start = r.values
+                if src is not None:
+                    # the screened boxes were already fitted to R; the z-space fit pulls them back
+                    # toward the EDP's own shape (DPPC: R chi2/N 0.34 -> 65), so refine from
+                    # whichever of the two is better against R
+                    try:
+                        seed_vals = {k: float(f.params[k].value) for k in f.params}
+                        c_seed, ys_seed = reflectivity_check(f, seed_vals, *native)
+                        if 'yscale' in seed_vals:
+                            seed_vals['yscale'] = seed_vals['yscale'] * ys_seed
+                        if r.chi2_R is None or c_seed < r.chi2_R:
+                            start = seed_vals
+                            r.notes.append('R refine started from the screened boxes (R chi2/N %.3g; the z-space '
+                                           'fit %.3g)' % (c_seed / len(native[0]), (r.chi2_R or np.nan) / len(native[0])))
+                    except Exception as exc:          # degrade and report
+                        r.notes.append('box-fit start not checked (%s)' % exc)
                 try:
-                    r.refined, r.chi2_R_refined = refine_R(f, r.values, *native, db=db)
+                    r.refined, r.chi2_R_refined = refine_R(f, start, *native, db=db)
                 except Exception as exc:
                     r.notes.append('reflectivity refine failed: %s' % exc)
         out.append(r)

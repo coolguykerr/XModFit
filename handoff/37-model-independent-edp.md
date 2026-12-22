@@ -865,6 +865,59 @@ off.
       residuals 5e-13, verdicts identical): the Jacobian's matrix products go through BLAS,
       threaded here but single-threaded in the workers (bit for bit with one thread). Part W's
       check now asks for the same verdicts.
+  - Dialog speed with ~200 distinct EDPs (2026-12-21, the user's film17 result).
+    - **Switching EDPs: ~1.7 s -> 0.05 s.** Every switch re-aligned every profile and added
+      ~200 plot items one at a time; pyqtgraph recomputes the view range on each add. Two
+      selection signals each redrew. Now the aligned profiles, envelope and bands are cached
+      per result, the grey curves are one NaN-separated item, and a repeated signal for the
+      same EDP is skipped.
+    - **Loading or re-applying a result: 22 s -> 2.2 s,** identical acceptance and clusters.
+      Identity clustering (five passes: one at the tolerance plus four for the tolerance sweep)
+      called `aligned_deviation` ~80 000 times. It is now compiled (numba), and the threshold
+      callers use `family.within`, which abandons a shift at its first sample beyond the
+      tolerance and stops at the first shift within it. It equals the plain loop on 2 000
+      random cases; part Y checks 400.
+  - Box hand-off: qoff and yscale (2026-12-21, user report). The XLayers fit kept the model's own
+    qoff (0): neither qoff nor the scale enters the z-space fit, and the R refine leaves qoff
+    fixed. The scale then absorbed the offset. DPPC: EDP qoff -0.00043, XLayers qoff 0 with
+    yscale 1.16, refined chi2/N 1.38 against 0.34 for the screened boxes.
+    - `fit_family` now seeds qoff and yscale from the refitted boxes (`propose_boxes` returns
+      them), or from the EDP when there is no screen.
+    - The R refine starts from whichever is better against R, the screened boxes or the
+      z-space fit. The z-space fit pulls the boxes back toward the EDP's shape (R chi2/N 0.34
+      -> 65).
+    - Now the refined XLayers fit equals the box fit (0.344, same qoff and scale). Part Z checks
+      it.
+    - Also fixed: the skipped repeat redraw left the preview showing when coming back to the
+      result's dataset (dialog G3 check); the "last drawn" key is reset there.
+  - film17 scale diagnostic (2026-12-21, blind). The user's saved run had all 198 distinct EDPs
+    with the scale on its upper bound (1.10), interior rails in 189, and cells on ρ max 0.62 in
+    154.
+    - Same settings with the scale bounds widened to 0.8-1.6 at K 38: 24 distinct, every scale
+      again on the upper bound (1.6), interior rails in 18, best chi2 -18 %.
+    - The user trusts the normalisation at low q. The default fit window starts at 1.15 q_c,
+      so the plateau that pins the scale is not fitted, and the scale trades against density
+      contrast.
+    - Next diagnostic to try: the scale fixed near 1, or q min lowered into the critical edge.
+    - 2026-12-22 follow-up (blind, K 38, audit 16, no families):
+      - Scale 0.99-1.01: chi2 +15 % against the saved run and +40 % against the wide run.
+        Interior rails in all 23 distinct EDPs.
+      - The same with the density ceiling raised to 1.0 or 1.5: the ρ-max rails go away
+        (20 → 1 → 0), but chi2 hardly moves (+13 %). Every EDP still has cells on the floor
+        (-0.02, just below vacuum) inside the film. The ceiling was not the binding limit.
+      - Under the user's seam covariance (seams on, step estimated from the data), every best
+        fit lies below the data at about 99 % of points (1-3 σ). This held at every scale bound.
+        With seams off the residual signs are balanced (about half above per q fifth). The
+        covariance had been absorbing a uniform offset.
+      - With seams off the scale still rails: chi2/N 9.5 with the scale up to 1.6, 13.0 with
+        it held at 1. The pull is in the data, not the covariance.
+      - Open question for the user: the run used the default bulks (0 / 0.334, 10 keV). If
+        Film17.txt was normalised to R/R_F with a different R_F, the ratio of the two R_F is
+        roughly constant at high q and shows up as exactly this scale pull.
+      - Bug found and fixed in passing (`scan.members_of`): over the cap (m 18-19 > 14) the
+        factor built neither extreme member (degree check, lost roots). That K then had no
+        start, and the scan raised 'no Parratt endpoint'. Such a solution now seeds a polish
+        from the linear ramp between the bulks, with a warning. Validator part Z +1 check.
   - **Validators (2026-12-21):** parts Y (13) and Z (8); part U +2 (inversion Jacobian, family
     with it = with differences). Dialog: G6a (Result box, dip column, multi-select) and G7
     (screen, chosen N, fit with the tool's own XLayers while the main window has Gaussian, then

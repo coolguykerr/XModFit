@@ -240,6 +240,7 @@ class EDPEnumerator(QDialog):
         return q, r, e
 
     def _draw_preview(self, *_):
+        self._drawn = None
         """Before a run: the R/R_F the scan will fit (window, seams) and its Patterson with the
         span, which sets the starting grid size. Not drawn while a run is going, nor over the
         result of the selected dataset."""
@@ -1185,6 +1186,7 @@ class EDPEnumerator(QDialog):
 
     def _show_result(self):
         self._preview_shown = False
+        self._drawn = None                       # the views must be drawn again (not skipped as a repeat)
         self.famResBtn.setEnabled(self.res is not None and not self.cancelBtn.isEnabled())
         self._sync_result_box()
         self._fill_table()
@@ -1196,30 +1198,57 @@ class EDPEnumerator(QDialog):
         i = self._current_index()
         if i is None or self.res is None:
             return
+        key = (id(self.res), i)
+        if key == getattr(self, '_drawn', None):
+            return                           # the other selection signal of the same click
+        self._drawn = key
         self._draw_edps(i)
         self._draw_reflectivity(i)
         self._update_box_panel()
 
+    def _profile_cache(self):
+        """Per result: the z grid, every distinct EDP aligned onto the best one, the envelope, the
+        grey curves as one NaN-separated line, and the bands computed so far."""
+        res = self.res
+        c = getattr(self, '_pcache', None)
+        if c is not None and c['res'] is res:
+            return c
+        z = self._zgrid()
+        al = self._aligned_profiles(list(res.reps), z)
+        prof = {i: self._shifted(p, sh) for i, (p, sh) in al.items()}
+        acc = [prof[i] for i in res.reps]
+        c = dict(res=res, z=z, al=al, prof=prof, band={},
+                 lo=np.min(acc, axis=0) if acc else None, hi=np.max(acc, axis=0) if acc else None)
+        self._pcache = c
+        return c
+
     def _draw_edps(self, sel):
         res = self.res
         self.edpPlot.clear()
-        z = self._zgrid()
-        idx = list(res.reps)
-        if sel not in idx:
-            idx = idx + [sel]
-        al = self._aligned_profiles(idx, z)
-        prof = {i: self._shifted(p, sh) for i, (p, sh) in al.items()}
-        acc = [prof[i] for i in res.reps if i in prof]
-        if acc:
-            lo = np.min(acc, axis=0); hi = np.max(acc, axis=0)
-            c1 = self.edpPlot.plot(z, lo, pen=None); c2 = self.edpPlot.plot(z, hi, pen=None)
+        c = self._profile_cache()
+        z = c['z']
+        prof, al = c['prof'], c['al']
+        if sel not in prof:                  # an endpoint outside the distinct set ("show every")
+            ref = prof[res.reps[0]] if res.reps else None
+            p = ES_SCAN.profile_of(res, res.minima[sel], z)
+            ms = ES_SCAN.SAMPLES_PER_CELL * (max(m.K for m in res.minima) + 1)
+            sh = ES_FAM.best_shift(ref, p, ms, ES_SCAN.SAMPLES_PER_CELL) if ref is not None else 0
+            al = dict(al); al[sel] = (p, sh)
+            prof = dict(prof); prof[sel] = self._shifted(p, sh)
+        if c['lo'] is not None:
+            c1 = self.edpPlot.plot(z, c['lo'], pen=None); c2 = self.edpPlot.plot(z, c['hi'], pen=None)
             self.edpPlot.addItem(pg.FillBetweenItem(c1, c2, brush=pg.mkBrush(120, 120, 200, 50)))
-        for i in res.reps:
-            if i != sel:
-                self.edpPlot.plot(z, prof[i], pen=pg.mkPen(150, 150, 150, 160, width=1))
+        others = [i for i in res.reps if i != sel]
+        if others:
+            # one item for all the grey curves (NaN-separated): ~200 items added one by one made
+            # each switch take ~1.7 s, pyqtgraph recomputing the view range on every add
+            xs = np.concatenate([np.r_[z, np.nan] for _ in others])
+            ys = np.concatenate([np.r_[prof[i], np.nan] for i in others])
+            self.edpPlot.plot(xs, ys, pen=pg.mkPen(150, 150, 150, 160, width=1), connect='finite')
         m = res.minima[sel]
-        band = ES_SCAN.band_of(res, m, z)
-        band = self._shifted(band, al[sel][1])
+        if sel not in c['band']:
+            c['band'][sel] = self._shifted(ES_SCAN.band_of(res, m, z), al[sel][1])
+        band = c['band'][sel]
         pb1 = self.edpPlot.plot(z, prof[sel] - band, pen=None)
         pb2 = self.edpPlot.plot(z, prof[sel] + band, pen=None)
         self.edpPlot.addItem(pg.FillBetweenItem(pb1, pb2, brush=pg.mkBrush(230, 80, 40, 80)))
