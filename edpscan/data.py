@@ -41,6 +41,8 @@ class Prepared:
     C_native: Optional[np.ndarray] = None   # the same in the model's own units (for the R check/refine)
     cov_source: str = ''
     sidecar: str = ''                       # a sidecar attached to, or lying next to, the data file ('' = none)
+    cov_native: Optional[object] = None     # f -> C_native with the multiplicative terms loaded by the curve f (the
+                                            # model's own units, same points as C_native): model mode (Settings.cov_mode)
 
 
 def joint_fit_active(host):
@@ -195,6 +197,25 @@ def covariance_for(cov, x, y, idx):
     return C, d, note
 
 
+def covariance_model_for(cov, x, y, idx):
+    """``f -> C``: the covariance of rows ``idx`` (as :func:`covariance_for`) with its
+    multiplicative terms loaded by the curve ``f`` on those rows instead of the data -- the main
+    fit's model mode (spec 17 4.4), which avoids Peelle's bias. None when the covariance does not
+    belong to these data."""
+    import covariance_core as cc
+    x = np.asarray(x, float)
+    if cov.match_problems(x, y) or cov.n != len(x):
+        return None
+    yf = np.asarray(cov.y_for_fit(np.asarray(y, float)), float)
+    sub = cov.subset(np.asarray(idx))
+    d = yf[np.asarray(idx)]
+    sig = np.asarray(sub.sigma_meas, float)
+
+    def build(f):
+        return cc.assemble([cc.Block(sub, d, sig, np.asarray(f, float), name='')], 'Linear')[0]
+    return build
+
+
 def normalise(q, r, e, rho_top, rho_bottom, E):
     rf = P.fresnel(q, rho_top, rho_bottom, P.lam_from_E(E))
     return r / rf, e / rf
@@ -254,7 +275,7 @@ def from_host(host, use_covariance=True):
                          float(np.median(np.asarray(y, float)[np.asarray(q, float) >= q.min() + 0.5 * (q.max() - q.min())])),
                          RAW_R_HIGH_Q_MAX))
         raw = False
-    C = C_native = None
+    C = C_native = cov_native = None
     cov_source = ''
     cov = None
     attached = (getattr(host, 'covariances', None) or {}).get(fname) or getattr(fit, 'cov', None)
@@ -271,13 +292,14 @@ def from_host(host, use_covariance=True):
             idx = active_index(fit, host.xmin[fname], host.xmax[fname])
             C_native, y_fit, note = covariance_for(cov, fit.x, fit.y, idx)
             notes.append(note)
+            cov_native = covariance_model_for(cov, fit.x, fit.y, idx) if C_native is not None else None
             if C_native is not None:
                 y = y_fit
                 err = np.sqrt(np.diag(C_native))
                 cov_source = os.path.basename(getattr(cov, 'source', '') or '')
         except Exception as exc:                 # degrade and report
             notes.append('covariance not used (%s): independent errors' % exc)
-            C_native = None
+            C_native = cov_native = None
     if raw:
         rf = P.fresnel(q, rt, rb, P.lam_from_E(E))
         y, err = y / rf, err / rf
@@ -290,4 +312,5 @@ def from_host(host, use_covariance=True):
     return Prepared(q=np.asarray(q, float), r=np.asarray(y, float), e=e, dataset=fname,
                     path=fname.split('<>')[-1], model=model, rho_top=rt, rho_bottom=rb, E=E,
                     normalised_here=bool(raw), lateral=lateral_default(func) if func is not None else 'coherent',
-                    notes=notes, C=C, C_native=C_native, cov_source=cov_source, sidecar=sidecar)
+                    notes=notes, C=C, C_native=C_native, cov_source=cov_source, sidecar=sidecar,
+                    cov_native=cov_native)

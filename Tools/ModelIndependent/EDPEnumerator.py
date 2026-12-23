@@ -347,6 +347,14 @@ class EDPEnumerator(QDialog):
         gs.addRow(self.seamChk)
         gs.addRow('seams (q)', self._pair(self.seamEdit, self.seamBtn))
         gs.addRow('step per seam (%)', self._pair(self.seamStep, self.seamAuto))
+        self.covMode = QComboBox()
+        self.covMode.addItems(['the model (recommended)', 'the data'])
+        self.covMode.setToolTip('How the multiplicative stitch term (modelled seams, or a covariance sidecar) is '
+                                'scaled. By the data, a GLS fit is pulled below the data points (Peelle\'s '
+                                'Pertinent Puzzle). By the model: a pilot scan with independent errors, then the '
+                                'scan with the covariance loaded by its best fit, repeated until that fit\'s chi2 '
+                                'moves by < 1 (about one extra short scan of run time).')
+        gs.addRow('stitch term loaded by', self.covMode)
         self.seamGroup = g
         v.addWidget(g)
 
@@ -862,6 +870,7 @@ class EDPEnumerator(QDialog):
                                exact_family=self.famChk.isChecked(), family_parents=self.famSpin.value(),
                                seams=self._seams(), seam_step=self.seamStep.value() / 100.0,
                                seam_step_auto=self.seamAuto.isChecked(),
+                               cov_mode='model' if self.covMode.currentIndex() == 0 else 'data',
                                sig_lo=self.sigLo.value(), sig_hi=self.sigHi.value(),
                                qoff_max=self.qoffSpin.value(), rho_lo=self.rhoLo.value(), rho_hi=self.rhoHi.value(),
                                accept_T=self.acceptSpin.value(), dedup_tol=self.tolSpin.value(),
@@ -1033,12 +1042,23 @@ class EDPEnumerator(QDialog):
             r, e = r * f, e * f
             if C is not None:
                 C = C * f[:, None] * f[None, :]
+        cov_model = None
+        if C is not None and getattr(p, 'cov_native', None) is not None:
+            # model mode (Settings.cov_mode): the sidecar's multiplicative terms loaded by a curve in the
+            # scan's R/R_F units -- times R_F back to the native units when R was divided here
+            from edpscan import parratt as PP
+            rf_run = PP.fresnel(q, st.rho_top, st.rho_bottom, PP.lam_from_E(st.E)) if p.normalised_here else None
+
+            def cov_model(fv, rf_run=rf_run, build=p.cov_native):
+                if rf_run is None:
+                    return build(fv)
+                return build(np.asarray(fv) * rf_run) / rf_run[:, None] / rf_run[None, :]
         name = os.path.basename(p.path)
         self._run_path = p.path
         self.fits = []
         self._reset_live()
         self._start_thread(lambda prog, canc, snap: ES_SCAN.run_scan(q, r, e, st, dataset=name, progress=prog, C=C,
-                                                                     cancel=canc, snapshot=snap),
+                                                                     cancel=canc, snapshot=snap, cov_model=cov_model),
                            self._scan_done, 'Enumeration')
 
     def _families_on_result(self):
@@ -1460,12 +1480,30 @@ class EDPEnumerator(QDialog):
         st = self.res.settings
         qmin = st.qmin if st.qmin is not None else self.res.q.min()
         k = (q >= qmin - 1e-12) & (q <= self.res.q.max() + 1e-12)
-        p = self.prep
-        if getattr(self.res, 'C', None) is not None and p is not None and p.C_native is not None \
-                and len(p.C_native) == len(q):
+        Cn = self._native_cov(q)
+        if Cn is not None:
             from edpscan.grid import Noise
-            return q[k], y[k], Noise(C=p.C_native[np.ix_(k, k)])
+            return q[k], y[k], Noise(C=Cn[np.ix_(k, k)])
         return q[k], y[k], np.maximum(e[k], 1e-12)
+
+    def _native_cov(self, q):
+        """The covariance of the active points ``q`` in the model's own units for the reflectivity
+        check and refine: with a model-mode result the sidecar loaded by the scan's best fit (the
+        scan's own frozen C, so the refine is ranked the way the scan was), else the data-loaded
+        C_native; None without a covariance."""
+        p, res = self.prep, self.res
+        if getattr(res, 'C', None) is None or p is None or p.C_native is None or len(p.C_native) != len(q):
+            return None
+        if (getattr(res, 'cov_info', None) or {}).get('mode') == 'model' and getattr(p, 'cov_native', None) is not None:
+            m = res.best_fit or res.best_minimum
+            if m is not None:
+                st = res.settings
+                f = ES_SCAN.model_of(res, m, q=np.asarray(q, float))
+                if p.normalised_here:
+                    from edpscan import parratt as PP
+                    f = f * PP.fresnel(np.asarray(q, float), st.rho_top, st.rho_bottom, PP.lam_from_E(st.E))
+                return p.cov_native(f)
+        return p.C_native
 
     def _fit_all(self):
         if self.res is None:
@@ -1765,11 +1803,10 @@ class EDPEnumerator(QDialog):
             fname = self.host.sfnames[-1]
             q, y, e = active_arrays(self.host.fit, self.host.xmin[fname], self.host.xmax[fname])
             noise = np.maximum(e, 1e-12)
-            p = self.prep
-            if getattr(self.res, 'C', None) is not None and p is not None and p.C_native is not None \
-                    and len(p.C_native) == len(q):
+            Cn = self._native_cov(q)
+            if Cn is not None:
                 from edpscan.grid import Noise
-                noise = Noise(C=p.C_native)
+                noise = Noise(C=Cn)
             f = copy.deepcopy(ft.func)
             hf = self._func()
             if hf is not None and hasattr(hf, 'rrf') and hasattr(f, 'rrf'):

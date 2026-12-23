@@ -911,9 +911,87 @@ off.
         covariance had been absorbing a uniform offset.
       - With seams off the scale still rails: chi2/N 9.5 with the scale up to 1.6, 13.0 with
         it held at 1. The pull is in the data, not the covariance.
-      - Open question for the user: the run used the default bulks (0 / 0.334, 10 keV). If
-        Film17.txt was normalised to R/R_F with a different R_F, the ratio of the two R_F is
-        roughly constant at high q and shows up as exactly this scale pull.
+      - The run used the default bulks (0 / 0.334, 10 keV). A different R_F in the file would
+        show up as exactly this scale pull. Ruled out by the re-reduction below.
+      - Re-reduced film17 (LSS_Reader2 R/R_F + sidecar, 2026-12-22, blind). The plateau below
+        0.95 q_c sits 1.06 % below 1 (±0.07 %), so the normalisation is right. The R/R_F file
+        is R / R_F(0, 0.9954 × 0.334) to 1e-5. K 38, audit 16, scale 0.8-1.6:
+        - window from 1.15 q_c, independent errors: χ²/N 3.5, residuals balanced, scale > 1.3;
+        - the same with the sidecar (GLS, data mode): diag χ²/N 26.6, model below the data at
+          105 of 110 points, scale > 1.3;
+        - plateau included (q min = first point), independent errors: χ²/N 7.1, residuals
+          balanced, scale back in 0.95-1.10, every distinct EDP railed on both ρ limits;
+        - plateau included, GLS data mode: χ²/N 369, model below the data at 111 of 120
+          points, scale < 0.95.
+        Data-mode loading of the multiplicative stitch term is Peelle's Pertinent Puzzle
+        (spec 17 §185). edpscan had no model mode then; the main fit's `outer_iterate` was the
+        remedy, and the next bullet adds the equivalent. Separately, at a scale of 1 no coherent box profile within the bounds fits
+        the film well: the window-only fits used the scale to buy contrast.
+      - **Model-loaded covariance (2026-12-22, `Settings.cov_mode`, default 'model').** This is
+        the scan-level analogue of the main fit's `covariance_core.outer_iterate`
+        (`scan._run_model_mode`):
+        - A pilot runs first: a reduced scan with independent errors (no audit, no families).
+        - Then a full scan with C loaded by the pilot's best fit.
+        - C is rebuilt at the new best fit, and another full scan follows until that fit's χ²
+          moves by < 1 (`COV_DCHI2`), at most `cov_rounds` (3) full scans.
+        - It covers both multiplicative sources: the tool's own modelled seams (the step is
+          estimated with model loading, `seams.estimate_step(load=)`) and a sidecar. For the
+          sidecar, `run_scan(cov_model=)` takes the builder from `data.covariance_model_for`
+          (fork); the dialog converts units with R_F when R was divided here.
+        - The result keeps the C of its last scan and `cov_info` (rounds, converged, Δχ²,
+          pilot K). The dialog's reflectivity check and refine use the same model-loaded C
+          (`_native_cov`). Files saved before this load as 'data'.
+        - Run time: the pilot plus 1-3 full scans, against one scan in data mode.
+        - Dialog: "stitch term loaded by" (the model / the data) in the seam box.
+        - Synthetic checks (validator part Z +5 checks, fork +2):
+          - textbook Peelle: two segments with a 10 % scale uncertainty each, the upper one 10 %
+            high. Data mode puts the fit below both segments (data/model 1.044 and 1.149);
+            model mode puts it between them (0.952 and 1.047);
+          - the tool's seams anchor segment 0, so a 4 % step at a seam is attributed to the
+            stitch in both modes, and 83 % of points stay above the fit. That is correct, not
+            bias;
+          - an estimated step needed 3 rounds to converge, a fixed one 2.
+        - **On film17 model loading changes little: its one-sided misfit is NOT Peelle**
+          (correcting the diagnosis above, blind, quick scans, scale 0.8-1.6):
+          - window from 1.15 q_c: 97/110 points above the fit, against 105 in data mode; diag
+            χ²/N 16.9 against 26.6; converged in 3 rounds;
+          - plateau included: 109/120 above; GLS χ²/N 372 against 369; not converged.
+          - With the plateau in, 95 % of the GLS χ² comes from the lowest q fifth, the plateau
+            and the critical edge (53 % with independent errors).
+          - There σ_meas equals the error column: the first scan is the stitch reference and
+            carries no stitch share. Further out, σ_meas is 0.3-0.65 of it.
+          - So the fit follows the edge points, which have the smallest errors and no slack,
+            and the later scans float above it through the stitch term.
+          - The unsmeared forward model at the critical edge was suspected. Tested 2026-12-23,
+            blind, by refitting the best plateau-included EDP (cells, σ, qoff; scale profiled)
+            with a Gaussian q average (`smear_edge.py`, `smear_sweep.py`, `qoff_zero.py` in
+            the stock `edpscan_tests/runs/film17/`):
+            - **Resolution is not the fix.** With independent errors, σ_q up to 2e-4 changes
+              nothing (χ²/N 6.4), and 3.8e-4 doubles it (14.4, lowest-fifth share
+              0.59 → 0.84). The measured edge is at least as sharp as the unsmeared model.
+            - **The GLS χ²/N 368 was a q-offset cusp.** The model is R(q + qoff)/R_F(q), so a
+              nonzero qoff puts the model's critical edge away from R_F's, and R/R_F spikes in
+              between. Any smear (σ_q 5e-5 already) or qoff fixed at 0 brings it to 30-33.
+              LSS_Reader2 had already corrected q, so qoff = 0 is right for these files.
+            - Fixing qoff at 0 under independent errors costs χ²/N 6.4 → 10.9: the fit used a
+              small offset for the edge.
+            - With the window from 1.15 q_c, qoff is on its bound (±1e-3) in every distinct EDP
+              (17/17, 16/16); with the plateau in, in none. The window-only fits trade qoff, the
+              scale (> 1.3) and contrast.
+            - The model-loaded GLS fit still sits below the data at about 100 of 121 points
+              (χ²/N about 33, against 6-11 with independent errors). No profile at scale 1 fits
+              to the noise level. The strong low-rank stitch term then lets GLS absorb the shape
+              misfit as segment offsets. That is a symptom of the misfit, not its cause.
+            - Scans with qoff fixed at 0 (`qoff_max=0`; the polish then holds it to ±1e-12)
+              and the plateau in, K auto, audit 16, no families, scale 0.8-1.6:
+              - independent errors: 137 s. Best K 39, χ²/N 11.5, scale 0.95-1.10. Residuals
+                balanced except the top q fifth (19/24 above). 27 distinct EDPs, every one with
+                cells on the density window inside the film; 1 of 42 dips too far;
+              - model-loaded sidecar: 1577 s (pilot 250 s, then 3 full scans). Not converged
+                (Δχ² 2.65). Best K 46, GLS χ²/N 19.0 (diag 23.2). The fit is below the data at
+                92 of 96 points beyond the lowest fifth. 5 distinct; 61 of 103 dip too far.
+              - Model mode costs about 10× the run time here, because K moves between rounds.
+                Its convergence test does not cope with K changing from round to round.
       - Bug found and fixed in passing (`scan.members_of`): over the cap (m 18-19 > 14) the
         factor built neither extreme member (degree check, lost roots). That K then had no
         start, and the scan raised 'no Parratt endpoint'. Such a solution now seeds a polish

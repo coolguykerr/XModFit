@@ -392,18 +392,133 @@ def _interior_rails(cells, st, tol=1e-4):
 
 
 def run_scan(q, r, e, settings=None, dataset='', progress=None, cancel=None, verbose=False, C=None,
-             snapshot=None):
+             snapshot=None, cov_model=None):
     """Run the grid route on ``(q, R/R_F, err)`` (see ``_run_scan``); the polish pool, if any, is
-    always shut down on return, error or Cancel."""
+    always shut down on return, error or Cancel.
+
+    ``cov_model(f)``: the covariance (N x N, aligned with the inputs, R/R_F units) with its
+    multiplicative terms loaded by the curve ``f`` on the input points -- an LSS_Reader2 sidecar's
+    stitch term, say. With ``settings.cov_mode == 'model'`` and either ``cov_model`` or modelled
+    scan seams, the covariance is loaded by the MODEL, not the data (:func:`_run_model_mode`):
+    loading a multiplicative term by the measured values is Peelle's Pertinent Puzzle, and puts the
+    GLS fit below the data (re-reduced film17, 2026-12-22: 105 of 110 points above the best fit,
+    chi2/N 369 with the plateau in the window). ``C`` alone is a fixed, data-loaded covariance."""
+    st = settings or Settings()
     machines = []
     try:
-        return _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot, machines)
+        if str(getattr(st, 'cov_mode', 'data')) == 'model' and (cov_model is not None or (C is None and st.seams)):
+            return _run_model_mode(q, r, e, st, dataset, progress, cancel, verbose, cov_model, snapshot, machines)
+        res = _run_scan(q, r, e, st, dataset, progress, cancel, verbose, C, snapshot, machines)
+        return res
     finally:
         for M_ in machines:
             M_.close()
 
 
-def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot, machines):
+COV_DCHI2 = 1.0               # model mode: converged when the best fit's chi2 moves by less than this with C
+                              # rebuilt at it (a change that cannot reorder the AIC acceptance window)
+
+
+def _run_model_mode(q, r, e, st, dataset, progress, cancel, verbose, cov_model, snapshot, machines):
+    """Model-loaded covariance (Settings.cov_mode 'model'), the scan-level analogue of the main
+    fit's ``covariance_core.outer_iterate``:
+
+    1. pilot: a reduced scan (no audit, no exact families) with independent errors ``e``, whose
+       best fit is a model curve the covariance has not biased;
+    2. a full scan with C loaded by that curve (the scan-seam step, when estimated, is estimated
+       with the same loading);
+    3. C rebuilt at the new best fit; when the best fit's chi2 moves by >= COV_DCHI2, another full
+       scan with it, up to ``st.cov_rounds`` full scans.
+
+    The result carries the C of its last scan (frozen at one curve, so every endpoint is ranked
+    with the same covariance; the box screen and refines use it too) and ``cov_info``."""
+    from . import seams as SM
+    q_in, r_in, e_in = np.asarray(q, float), np.asarray(r, float), np.asarray(e, float)
+    seams = None if cov_model is not None else list(st.seams or [])
+    idx = _window_index(q_in, r_in, e_in, st)[0]
+    t0 = time.time()
+    span = dict(lo=0.0, hi=0.15, prefix='covariance pilot (independent errors): ', last=0.0)
+
+    def prog(frac, msg):
+        f = span['lo'] + (span['hi'] - span['lo']) * float(frac)
+        span['last'] = f = max(f, span['last'])
+        if progress is not None:
+            progress(f, span['prefix'] + msg)
+        elif verbose:
+            print('[%5.1f%%] %s' % (100 * f, span['prefix'] + msg), flush=True)
+
+    def close_pools():
+        for M_ in machines:
+            M_.close()
+        del machines[:]
+
+    def step_for(f):
+        if seams and st.seam_step_auto:
+            s_, info = SM.estimate_step(q_in[idx], r_in[idx], e_in[idx], seams, f[idx], load=f[idx])
+            return float(s_), info
+        return float(st.seam_step), None
+
+    def build(f, step):
+        if cov_model is not None:
+            return np.asarray(cov_model(f), float)
+        return SM.stitch_covariance(q_in, f, e_in, seams, step)
+
+    pilot = _run_scan(q_in, r_in, e_in, replace(st, seams=None, audit_n=0, exact_family=False), dataset,
+                      prog, cancel, False, None, None, machines)
+    close_pools()
+    pb = pilot.best_fit or pilot.best_minimum
+    if pb is None:
+        # nothing to load the covariance by: the data-loaded scan, with the reason
+        span.update(lo=span['last'], hi=1.0, prefix='')
+        C0 = None if cov_model is None else np.asarray(cov_model(r_in), float)
+        res = _run_scan(q_in, r_in, e_in, replace(st, cov_mode='data'), dataset, prog, cancel, False, C0,
+                        snapshot, machines)
+        res.warnings.append('model-loaded covariance not possible (the independent-errors pilot found no '
+                            'certified fit): the covariance was loaded by the data (Peelle bias possible)')
+        return res
+    f = model_of(pilot, pb, q=q_in)
+    rounds, converged, dchi2, res, step, sinfo = 0, False, float('nan'), None, None, None
+    for rounds in range(1, max(1, int(st.cov_rounds)) + 1):
+        step, sinfo = step_for(f)
+        Ck = build(f, step)
+        span.update(lo=span['last'], hi=1.0 if rounds == 1 else span['last'] + 0.5 * (1.0 - span['last']),
+                    prefix='' if rounds == 1 else 'model round %d: ' % rounds)
+        res = _run_scan(q_in, r_in, e_in, replace(st, seam_step=step) if seams else st, dataset, prog, cancel,
+                        False, Ck, snapshot, machines, cov_label='model-loaded')
+        close_pools()
+        m = res.best_fit or res.best_minimum
+        if m is None:
+            break
+        f_new = model_of(res, m, q=q_in)
+        C_new = build(f_new, step_for(f_new)[0])[np.ix_(idx, idx)]
+        rr = res.r - model_of(res, m)
+        dchi2 = float(rr @ np.linalg.solve(C_new, rr)) - float(m.chi2)
+        f = f_new
+        if abs(dchi2) < COV_DCHI2:
+            converged = True
+            break
+    res.cov_info = dict(mode='model', rounds=int(rounds), converged=bool(converged), dchi2=float(dchi2),
+                        pilot_K=int(pb.K), pilot_s=float(pilot.timings.get('total', 0.0)),
+                        source='sidecar' if cov_model is not None else 'scan seams')
+    res.timings['covariance_pilot'] = float(pilot.timings.get('total', 0.0))
+    res.timings['total_model_mode'] = time.time() - t0
+    note = ('covariance loaded by the MODEL, not the data (Peelle: data loading puts a GLS fit below the data): '
+            'pilot with independent errors (best K %d), then %d full scan(s); rebuilt at the best fit its chi2 '
+            'moved by %.2f%s' % (pb.K, rounds, dchi2, '' if converged else
+                                 ' -- NOT converged (>= %g after %d scans): read the chi2 with care' % (COV_DCHI2, rounds)))
+    res.warnings = [w for w in res.warnings if not w.startswith('fitted with the full covariance')] + [note]
+    if seams:
+        res.audit['seam_step'] = dict(prior=float(st.seam_step), estimated=float(step),
+                                      at_bound=bool((sinfo or {}).get('at_bound')), load='model')
+        res.warnings.append('scan seams modelled as a stitch covariance: %d seam(s) at q = %s, step %.2f %% per join '
+                            '(%s, loaded by the model; no sidecar)'
+                            % (len(seams), ', '.join('%.4f' % s_ for s_ in seams), 100 * step,
+                               'estimated from the data' if sinfo is not None else 'fixed'))
+    return res
+
+
+def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot, machines,
+              cov_label='data mode'):
     """Run the grid route on ``(q, R/R_F, err)``. Returns a :class:`ScanResult`.
 
     ``C`` (N x N, aligned with the input arrays, R/R_F units): the full covariance, e.g. an
@@ -911,7 +1026,7 @@ def _run_scan(q, r, e, settings, dataset, progress, cancel, verbose, C, snapshot
     if seam_note:
         warnings.append(seam_note)
     elif Cw is not None:
-        warnings.append('fitted with the full covariance (GLS, data mode): chi2 is r^T C^-1 r')
+        warnings.append('fitted with the full covariance (GLS, %s): chi2 is r^T C^-1 r' % cov_label)
     warnings.extend(_lateral_warning(st))
     timings['total'] = time.time() - t_start
     tick(1.0, 'done')

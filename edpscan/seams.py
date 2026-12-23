@@ -87,7 +87,8 @@ def _stitch_term(q, r, seams):
 
 def stitch_covariance(q, r, e, seams, step=DEFAULT_STEP):
     """C (N x N, aligned with the inputs) for independent errors ``e`` plus a random-walk
-    stitch term with one log step of size ``step`` at every seam (data mode)."""
+    stitch term with one log step of size ``step`` at every seam, loaded by ``r``: the data in
+    data mode, the model curve in model mode (``scan.run_scan``, Settings.cov_mode)."""
     e = np.asarray(e, float)
     return np.diag(e ** 2) + float(step) ** 2 * _stitch_term(q, r, seams)
 
@@ -95,7 +96,7 @@ def stitch_covariance(q, r, e, seams, step=DEFAULT_STEP):
 STEP_BOUNDS = (0.001, 0.10)
 
 
-def estimate_step(q, r, e, seams, model, bounds=STEP_BOUNDS):
+def estimate_step(q, r, e, seams, model, bounds=STEP_BOUNDS, load=None):
     """``(step, info)``: the per-seam log step that maximises the Gaussian likelihood of the
     residual ``r - model`` under C(step) = diag(e^2) + step^2 B (B: :func:`_stitch_term`).
 
@@ -104,12 +105,15 @@ def estimate_step(q, r, e, seams, model, bounds=STEP_BOUNDS):
     the TIM/bilayer files, so seam-mode chi2/N near 1 hid misfits of 3-22 on the error column
     (P3, real-data campaign 2026-12-11). The residual should come from a fit made with the
     seams modelled (any reasonable step): that keeps the model from bending into the steps.
-    ``info['at_bound']`` marks an estimate on either bound."""
+    ``info['at_bound']`` marks an estimate on either bound.
+
+    ``load``: the intensity the multiplicative step is loaded by (None: the data ``r``, data mode;
+    the model curve in model mode, which avoids Peelle's bias -- see ``scan.run_scan``)."""
     from scipy.linalg import cho_factor, cho_solve
     from scipy.optimize import minimize_scalar
     q = np.asarray(q, float); r = np.asarray(r, float); e = np.asarray(e, float)
     res = r - np.asarray(model, float)
-    B = _stitch_term(q, r, seams)
+    B = _stitch_term(q, r if load is None else np.asarray(load, float), seams)
     D = np.diag(e ** 2)
 
     def nll(ls):

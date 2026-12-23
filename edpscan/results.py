@@ -65,6 +65,13 @@ class Settings:
     dip_max: float = 1.0                 # decades: an endpoint whose model R/R_F drops further than this between
                                          # two neighbouring data points is not accepted and does not set K
                                          # (0 = off; scan.dip_of). Applies to a finished result (scan.reapply)
+    cov_mode: str = 'model'              # how a multiplicative covariance term (sidecar stitch term, modelled scan
+                                         # seams) is loaded: 'model' (C from the fitted curve, scan.run_scan; avoids
+                                         # Peelle's bias, the GLS fit sitting below the data) or 'data' (C from the
+                                         # measured values, the behaviour before 2026-12-22)
+    cov_rounds: int = 3                  # model mode: full scans after the pilot, at most (stops when the best
+                                         # fit's chi2 moves by < 1 with C rebuilt at it; an estimated seam step
+                                         # took 3 on the synthetic check, a fixed one 2)
 
     def to_dict(self):
         return asdict(self)
@@ -129,6 +136,7 @@ class ScanResult:
     timings: dict
     nu: int = 0
     C: Optional[np.ndarray] = None       # covariance of the fitted points (None: independent errors e)
+    cov_info: Optional[dict] = None      # model-mode covariance: rounds, convergence, pilot (None: data mode / none)
 
     @staticmethod
     def aic(m):
@@ -240,7 +248,8 @@ def save(res, path):
                    patterson_z=res.patterson_z, patterson_G=res.patterson_G, kin=kin,
                    minima=[_min_to_dict(m) for m in res.minima], accepted=res.accepted,
                    reps=res.reps, audit=res.audit, warnings=res.warnings, timings=res.timings,
-                   nu=res.nu, C=None if getattr(res, 'C', None) is None else np.asarray(res.C))
+                   nu=res.nu, C=None if getattr(res, 'C', None) is None else np.asarray(res.C),
+                   cov_info=getattr(res, 'cov_info', None))
     with open(path, 'w') as f:
         json.dump(_jsonable(payload), f)
     return path
@@ -251,7 +260,9 @@ def load(path):
         d = json.load(f)
     if d.get('format') != 'edpscan':
         raise ValueError('%s is not an .edpscan file' % path)
-    st = Settings(**d['settings'])
+    sd = dict(d['settings'])
+    sd.setdefault('cov_mode', 'data')       # files before 2026-12-22 were fitted with data-loaded covariances
+    st = Settings(**sd)
     mins = []
     for m in d['minima']:
         m = dict(m)
@@ -268,7 +279,8 @@ def load(path):
                       patterson_z=np.asarray(d['patterson_z']), patterson_G=np.asarray(d['patterson_G']),
                       kin=kin, minima=mins, accepted=d['accepted'], reps=d['reps'], audit=d['audit'],
                       warnings=d['warnings'], timings=d['timings'], nu=d.get('nu', 0),
-                      C=None if d.get('C') is None else np.asarray(d['C'], float))
+                      C=None if d.get('C') is None else np.asarray(d['C'], float),
+                      cov_info=d.get('cov_info'))
 
 
 def default_path(dataset_path):

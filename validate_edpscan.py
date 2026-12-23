@@ -1810,6 +1810,81 @@ def part_Z():
           ok and any(m.certified for m in rn.minima) and any(w.startswith('no homometric family member') for w in rn.warnings),
           why or '%d minima' % len(rn.minima))
 
+    # model-loaded covariance (Settings.cov_mode, 2026-12-22): a data-loaded multiplicative term is
+    # Peelle's Pertinent Puzzle -- the GLS fit sits below the data (re-reduced film17: 105 of 110 points
+    # above the best fit). The textbook case on a known film: two segments, each with a 10 % scale
+    # uncertainty, the upper one measured 10 % high.
+    from edpscan import seams as SM, grid as GR
+    rng = np.random.default_rng(3)
+    qm = np.linspace(0.026, 0.55, 110)
+    tgm = GR.Grid(2, 1.0, RT, RB); tgm.zpos = np.array([0.0, 15.0, 23.5]); tgm.K = 2
+    r0m = tgm.parratt_rrf(qm, np.array([0.30, 0.16, -0.126]), 3.2, 0.0)
+    em = 0.004 * r0m + 1e-6
+    seam = 0.2
+    labm = (qm >= seam).astype(int)
+    Wm = np.eye(2)[labm]
+    rp = (r0m + rng.normal(0, em)) * np.where(labm == 1, 1.10, 1.0)
+    Cof = lambda f: np.diag(em ** 2) + 0.01 * (f[:, None] * Wm) @ (f[:, None] * Wm).T
+    bp = dict(rho_top=RT, rho_bottom=RB, qmin=0.026, K_min=6, K_max=6, audit_n=0, exact_family=False, workers=1)
+    pd_ = SC.run_scan(qm, rp, em, RS.Settings(cov_mode='data', **bp), C=Cof(rp))
+    pm_ = SC.run_scan(qm, rp, em, RS.Settings(cov_mode='model', **bp), C=Cof(rp), cov_model=Cof)
+    seg = lambda res, k: float(np.median((res.r / SC.model_of(res, res.best_fit))[labm == k]))
+    check('Peelle: loaded by the data the GLS fit sits below both segments, by the model between them',
+          seg(pd_, 0) > 1.0 and seg(pd_, 1) > 1.0 and seg(pm_, 0) < 1.0 < seg(pm_, 1)
+          and abs(np.log(seg(pm_, 0)) + np.log(seg(pm_, 1))) < 0.02,
+          'data/model per segment: data mode %.4f %.4f, model mode %.4f %.4f'
+          % (seg(pd_, 0), seg(pd_, 1), seg(pm_, 0), seg(pm_, 1)))
+    # the scan's own seams (random walk, segment 0 anchored): a 4 % step is a real stitch error, left above
+    rm = (r0m + rng.normal(0, em)) * np.where(qm >= seam, 1.04, 1.0)
+    bm = dict(bp, seams=[seam])
+    rd = SC.run_scan(qm, rm, em, RS.Settings(cov_mode='data', **bm))
+    rmo = SC.run_scan(qm, rm, em, RS.Settings(cov_mode='model', **bm))
+    above = lambda res: float(np.mean(res.r > SC.model_of(res, res.best_fit)))
+    ci = rmo.cov_info or {}
+    check('model mode records its rounds and converges, and says so in place of the data-mode note',
+          ci.get('mode') == 'model' and ci.get('converged') and ci.get('rounds', 0) >= 1
+          and any(w.startswith('covariance loaded by the MODEL') for w in rmo.warnings)
+          and not any('GLS, data mode' in w for w in rmo.warnings)
+          and rd.cov_info is None and rmo.audit.get('seam_step', {}).get('load') == 'model', str(ci))
+    # a covariance builder handed to the scan is the same thing as the scan's own seams (fixed step)
+    stp = 0.03
+    ra = SC.run_scan(qm, rm, em, RS.Settings(cov_mode='model', seam_step=stp, seam_step_auto=False, **bm))
+    rb = SC.run_scan(qm, rm, em, RS.Settings(cov_mode='model', **dict(bm, seams=None)),
+                     cov_model=lambda f: SM.stitch_covariance(qm, f, em, [seam], stp))
+    check('a cov_model builder gives the same model-mode scan as the modelled seams',
+          abs(ra.best_fit.chi2 - rb.best_fit.chi2) < 1e-6 * max(1.0, ra.best_fit.chi2) and np.allclose(ra.C, rb.C),
+          'chi2 %.6g vs %.6g' % (ra.best_fit.chi2, rb.best_fit.chi2))
+    import tempfile
+    tmp = os.path.join(tempfile.mkdtemp(), 'mm.edpscan')
+    RS.save(rmo, tmp)
+    back = RS.load(tmp)
+    import json as _json
+    dd_ = _json.load(open(tmp)); dd_['settings'].pop('cov_mode', None); _json.dump(dd_, open(tmp, 'w'))
+    old_ = RS.load(tmp)
+    check('cov_info survives save/load, and a file from before cov_mode loads as data mode',
+          back.cov_info == rmo.cov_info and back.settings.cov_mode == 'model' and old_.settings.cov_mode == 'data')
+    # the sidecar builder: loaded by the data it is the data-mode C; the multiplicative part scales as f^2
+    path = os.path.join(FIXTURES, 'new_rrf.txt')
+    if os.path.isfile(path) and os.path.isfile(os.path.join(FIXTURES, 'new_rrf.cov.json')):
+        import covariance_core as cc
+        from edpscan import data as DA
+        dn = np.loadtxt(path)
+        cv = cc.load_covariance(os.path.join(FIXTURES, 'new_rrf.cov.json'))
+        ix = np.arange(len(dn))
+        C0, y0, _ = DA.covariance_for(cv, dn[:, 0], dn[:, 1], ix)
+        bld = DA.covariance_model_for(cv, dn[:, 0], dn[:, 1], ix)
+        meas = np.diag(np.asarray(cv.subset(ix).sigma_meas, float) ** 2)
+        check('the sidecar builder: loaded by the data it is the data-mode C, and its stitch part scales as f^2',
+              bld is not None and np.allclose(bld(y0), C0, rtol=1e-12, atol=0)
+              and np.allclose(bld(2 * y0) - meas, 4 * (C0 - meas), rtol=1e-10, atol=1e-30))
+        rs_d = SC.run_scan(dn[:, 0], dn[:, 1], dn[:, 2], RS.Settings(rho_top=RT, rho_bottom=RB, audit_n=0, max_polish=60,
+                                                                     exact_family=False, cov_mode='data'), C=C0)
+        rs_m = SC.run_scan(dn[:, 0], dn[:, 1], dn[:, 2], RS.Settings(rho_top=RT, rho_bottom=RB, audit_n=0, max_polish=60,
+                                                                     exact_family=False), C=C0, cov_model=bld)
+        check('NX with the sidecar in model mode: certified minima, recorded as model-loaded, no further below '
+              'the data than in data mode', len(rs_m.accepted) > 0 and (rs_m.cov_info or {}).get('source') == 'sidecar'
+              and above(rs_m) <= above(rs_d) + 0.02, 'above the best fit: data %.2f, model %.2f' % (above(rs_d), above(rs_m)))
+
 if __name__ == '__main__':
     parts = _parts()
     res = None
