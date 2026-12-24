@@ -688,13 +688,20 @@ class JointFit(QObject):
         is expressed at master level instead.
         """
         for mkey, targets in self.param_map.items():
-            v = params[mkey].value
+            mp = params[mkey]
+            v = mp.value
             for (idx, lkey) in targets:
                 func = self.objectives[idx]["func"]
                 func.__dict__[lkey] = v            # scalar attribute path
                 lp = func.params[lkey]
                 if lp.expr:
                     lp.expr = None
+                if not (lp.min <= v <= lp.max):
+                    # lmfit's value setter clips to the LOCAL bounds; a master bound widened after
+                    # build_master_params would otherwise be ignored silently (the master reports v,
+                    # the model sits at the old bound). Widen the local bounds to the master's
+                    # (validate_push_params_bounds.py, 2026-12-23).
+                    lp.set(min=min(lp.min, mp.min), max=max(lp.max, mp.max))
                 lp.value = v                       # multipar path (update_parameters)
 
     def evaluate(self):

@@ -535,6 +535,16 @@ which upstream also touched for its new MCMC framework (`merge-with-upstream-dev
     **2026-11-09 (audit gap AG.4, `21dbd75`):** the orchestration copy warns too, into
     `JointFit.warnings` from `build_jointfit_from_selection`, or through `warnings.warn`
     from a bare `_primary_curve` call (`validate_joint_ws1.py` T4c').
+15. **FIXED 2026-12-23 (fix list A1.24): a master bound widened after `build_master_params` never reached
+    the model.** Item 8's fix unifies bounds once, at build time. `push_params` then wrote each master value
+    with `lp.value = v`, and lmfit clips that to the LOCAL Parameter's min/max, so a script that widened a
+    master bound afterwards got a model stuck at the old bound while the master reported the new value
+    (chi2 exactly flat beyond the bound; the fit could not leave it, and on a synthetic line the master
+    drifted to 3.14 while the model sat at 2.0). Found lifting the headgroup bounds of the bilayer
+    production fit. `push_params` now widens a local Parameter to the master's bounds when the value lies
+    outside it; values inside leave local bounds untouched. Regression: `validate_push_params_bounds.py`
+    (B1-B3, RED before the fix). Fits whose master and local bounds agree (everything compiled from a
+    spec or `.jpar`) are unchanged.
 
 ## 7. Claims to verify (audit hooks)
 
